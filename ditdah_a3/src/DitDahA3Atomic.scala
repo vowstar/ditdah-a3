@@ -28,9 +28,10 @@ class DitDahA3AtomicIO(parameter: DitDahA3Parameter) extends HWBundle(parameter)
   val start        = Flipped(Bool())
   val coreFlush    = Flipped(Bool())
   val trapFlush    = Flipped(Bool())
-  val retStoreValid = Flipped(Bool())
-  val retStoreAddr  = Flipped(UInt(64))
-  val lsqWbValid   = Flipped(Bool())
+  val retStoreValid    = Flipped(Bool())
+  val retStoreAddr     = Flipped(UInt(64))
+  val retVecStoreValid = Flipped(Bool())
+  val lsqWbValid       = Flipped(Bool())
 
   val memReq  = Aligned(new Decoupled(new DCacheReq(parameter.physicalAddressBits, lsuIdxB)))
   val memResp = Flipped(new Decoupled(new DCacheResp(lsuIdxB)))
@@ -246,7 +247,8 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
           state := 5.U(3)
         }.otherwise {
           when(startSc) {
-            val scOk = resValid & !extInvHit & !retStoreHitRes & (io.paddr === resAddr) & (io.headLsu.memSize === resSize)
+            val scOk = resValid & !extInvHit & !retStoreHitRes & !io.retVecStoreValid &
+              (io.paddr === resAddr) & (io.headLsu.memSize === resSize)
             resValid := false.B
             when(scOk) {
               retValReg := 0.U(64)
@@ -319,18 +321,20 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         }
       }
     }
-    when(io.trapFlush | retStoreHitRes | extInvHit) { resValid := false.B }
+    when(io.trapFlush | retStoreHitRes | io.retVecStoreValid | extInvHit) { resValid := false.B }
 
     // Embedded Formal SVA Layers (Assume / Safety / Cover).
-    val prevTrapFlush = RegInit(false.B)
-    val prevReqStall  = RegInit(false.B)
-    val prevReqIsWr   = RegInit(false.B)
-    val prevReqIsSc   = RegInit(false.B)
-    val prevReqAddr   = RegInit(0.U(paB))
-    val prevReqWmask  = RegInit(0.U(8))
-    val prevReqWdata  = RegInit(0.U(64))
-    val prevScFail    = RegInit(false.B)
-    prevTrapFlush := io.trapFlush
+    val prevTrapFlush   = RegInit(false.B)
+    val prevRetVecStore = RegInit(false.B)
+    val prevReqStall    = RegInit(false.B)
+    val prevReqIsWr     = RegInit(false.B)
+    val prevReqIsSc     = RegInit(false.B)
+    val prevReqAddr     = RegInit(0.U(paB))
+    val prevReqWmask    = RegInit(0.U(8))
+    val prevReqWdata    = RegInit(0.U(64))
+    val prevScFail      = RegInit(false.B)
+    prevTrapFlush   := io.trapFlush
+    prevRetVecStore := io.retVecStoreValid
     prevReqStall  := io.memReq.valid & !io.memReq.ready & !io.coreFlush
     prevReqIsWr   := io.memReq.bits.isWrite
     prevReqIsSc   := io.memReq.bits.isSc
@@ -353,6 +357,7 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       DitDahA3Formal.assertActive(ownsCache === ((state >= 1.U(3)) & (state <= 4.U(3))), "amo_owns_cache_match")
       DitDahA3Formal.assertActive(!io.wb.valid | ((state === 5.U(3)) & !io.lsqWbValid & !io.coreFlush), "amo_wb_state_valid")
       DitDahA3Formal.assertActive(!prevTrapFlush | !resValid, "amo_trap_clears_res")
+      DitDahA3Formal.assertActive(!prevRetVecStore | !resValid, "amo_vec_store_clears_res")
       DitDahA3Formal.assertActive(!io.memReq.bits.isSc | (io.memReq.bits.isWrite & isScOp), "amo_req_is_sc_valid")
       DitDahA3Formal.assertActive(!scAbort | !io.memReq.valid, "amo_sc_abort_blocks_req")
       DitDahA3Formal.assertActive(!prevScFail | (retValReg === 1.U(64)), "amo_sc_fail_returns_one")
@@ -371,4 +376,5 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       DitDahA3Formal.coverActive(io.wb.valid & !trapReg & (opReg === 0x03.U(5)) & (retValReg === 1.U(64)), "cover_amo_sc_fail")
       DitDahA3Formal.coverActive(io.wb.valid & !trapReg & (opReg === 0x00.U(5)), "cover_amo_add")
       DitDahA3Formal.coverActive(io.wb.valid & trapReg, "cover_amo_trap")
+      DitDahA3Formal.coverActive(resValid & io.retVecStoreValid, "cover_amo_vec_store_inv")
     }

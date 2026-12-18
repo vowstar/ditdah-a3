@@ -39,6 +39,11 @@ TOP_GENERATORS = {
     "DitDahA3Mmu": "DitDahA3Mmu",
     "DitDahA3Csr": "DitDahA3Csr",
     "DitDahA3FpuPipe": "DitDahA3Fpu",
+    "DitDahA3VectorRename": "DitDahA3VectorRename",
+    "DitDahA3VectorVrf": "DitDahA3VectorVrf",
+    "DitDahA3VectorInt": "DitDahA3VectorInt",
+    "DitDahA3VectorFp": "DitDahA3VectorFp",
+    "DitDahA3VectorTop": "DitDahA3VectorTop",
     "DitDahA3ChiLink": "DitDahA3ChiLink",
     "DitDahA3ChiRnf": "DitDahA3ChiRnf",
     "DitDahA3ChiHnf": "DitDahA3ChiHnf",
@@ -172,7 +177,7 @@ def build_chi_unit_params(top: str, formal_layers: bool, config_path: Path | Non
     raise ValueError(f"Unsupported CHI unit top: {top}")
 
 
-def emit_fpu_library(out_dir: Path) -> None:
+def emit_fpu_library(out_dir: Path, include_scalar: bool = True, include_vector: bool = False) -> None:
     library = REPO_ROOT / "rtl" / "ieee754"
 
     def inline_headers(path: Path) -> str:
@@ -187,7 +192,10 @@ def emit_fpu_library(out_dir: Path) -> None:
 
         return re.sub(r'`include\s+"([^"]+)"', replace_inc, path.read_text(encoding="utf-8"))
 
-    (out_dir / "DitDahA3Fpu.sv").write_bytes((REPO_ROOT / "rtl" / "DitDahA3Fpu.sv").read_bytes())
+    if include_scalar:
+        (out_dir / "DitDahA3Fpu.sv").write_bytes((REPO_ROOT / "rtl" / "DitDahA3Fpu.sv").read_bytes())
+    if include_vector:
+        (out_dir / "DitDahA3VectorFpu.sv").write_bytes((REPO_ROOT / "rtl" / "DitDahA3VectorFpu.sv").read_bytes())
     float_lib = "\n".join(inline_headers(p) for p in sorted(library.rglob("*.v")))
     (out_dir / "DitDahA3FloatLibrary.sv").write_text(float_lib + "\n", encoding="utf-8")
 
@@ -337,8 +345,10 @@ def main() -> int:
                 if entries:
                     (formal_dir / list_name).write_text("\n".join(entries) + "\n", encoding="utf-8")
 
-        if (out_dir / "DitDahA3FpuPipe.sv").is_file():
-            emit_fpu_library(out_dir)
+        has_scalar_fpu = (out_dir / "DitDahA3FpuPipe.sv").is_file()
+        has_vec_fpu = (out_dir / "DitDahA3VectorFp.sv").is_file() or (out_dir / "DitDahA3VectorTop.sv").is_file()
+        if has_scalar_fpu or has_vec_fpu:
+            emit_fpu_library(out_dir, include_scalar=has_scalar_fpu, include_vector=has_vec_fpu)
 
         rtl_files = sorted(p.name for p in out_dir.glob("*.sv"))
         if f"{args.top}.sv" not in rtl_files:

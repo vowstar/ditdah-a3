@@ -75,6 +75,8 @@ class DitDahA3CsrIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val interruptPending = Aligned(Bool())
   val interruptCause   = Aligned(UInt(64))
   val pmp              = Option.when(parameter.pmpEntries > 0)(Aligned(new PmpState(parameter)))
+  val vecView          = Option.when(parameter.enableVector)(Aligned(new VectorCsrView(parameter)))
+  val vecUpdate        = Option.when(parameter.enableVector)(Flipped(new VectorCsrUpdate(parameter)))
 
 @generator
 object DitDahA3Csr
@@ -88,6 +90,19 @@ object DitDahA3Csr
     fpEnabled: Referable[Bool],
     fpStatus: Referable[UInt],
     vsFpStatus: Referable[UInt]
+  )
+
+  private case class VecBundle(
+    vs: Referable[UInt],
+    vsVs: Option[Referable[UInt]],
+    vstart: Referable[UInt],
+    vxsat: Referable[Bool],
+    vxrm: Referable[UInt],
+    vl: Referable[UInt],
+    vtype: Referable[UInt],
+    vectorEnabled: Referable[Bool],
+    vecStatus: Referable[UInt],
+    vsVecStatus: Referable[UInt]
   )
 
   private case class CounterBundle(
@@ -191,6 +206,130 @@ object DitDahA3Csr
       io.fflags    := 0.U(5)
 
     FpBundle(fs, vsFs, fcsr, fpEnabled, fpStatus, vsFpStatus)
+
+  private def wireVecCsrs(
+    parameter: DitDahA3Parameter,
+    io: Interface[DitDahA3CsrIO],
+    readAddr: Referable[UInt],
+    writeAddr: Referable[UInt],
+    csrWriteEn: Referable[Bool],
+    virtualMode: Referable[Bool],
+    fp: FpBundle,
+    readData: Wire[UInt],
+    implementedLegal: Wire[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): VecBundle =
+    val vs            = RegInit(0.U(2))
+    val vsVs          = Option.when(parameter.enableHypervisor)(RegInit(0.U(2)))
+    val vstart        = RegInit(0.U(parameter.vectorVstartBits))
+    val vxsat         = RegInit(false.B)
+    val vxrm          = RegInit(0.U(2))
+    val vl            = RegInit(0.U(parameter.vectorVlBits))
+    val vtype         = RegInit((BigInt(1) << 63).U(64))
+    val vecStatus     = Wire(UInt(64))
+    val vsVecStatus   = Wire(UInt(64))
+    val vectorEnabled = Wire(Bool())
+
+    if parameter.enableVector then
+      vecStatus     := ((vs === 3.U(2)).asBits ## 0.B(52) ## vs.asBits ## 0.B(9)).asUInt
+      vsVecStatus   := ((vsVs.getOrElse(0.U(2)) === 3.U(2)).asBits ## 0.B(52) ## vsVs.getOrElse(0.U(2)).asBits ## 0.B(9)).asUInt
+      vectorEnabled := (vs =/= 0.U(2)) & (!virtualMode | (vsVs.getOrElse(0.U(2)) =/= 0.U(2)))
+
+      val statusWrite = csrWriteEn & ((writeAddr === 0x300.U(12)) |
+        (parameter.enableSupervisor.B & (writeAddr === 0x100.U(12))))
+      when(statusWrite) { vs := io.writeData.asBits.bits(10, 9).asUInt }
+      vsVs.foreach { gvs =>
+        when(csrWriteEn & (writeAddr === 0x200.U(12))) { gvs := io.writeData.asBits.bits(10, 9).asUInt }
+      }
+
+      val view = io.vecView.get
+      view.vstart        := vstart
+      view.vxsat         := vxsat
+      view.vxrm          := vxrm
+      view.vl            := vl
+      view.vtype         := vtype
+      view.vlenb         := parameter.vectorVlenBytes.U(16)
+      view.vsState       := virtualMode.?(vsVs.getOrElse(vs), vs)
+      view.fsState       := virtualMode.?(fp.vsFs.getOrElse(fp.fs), fp.fs)
+      view.fflags        := fp.fcsr.asBits.bits(4, 0).asUInt
+      view.vectorEnabled := vectorEnabled
+      view.fpEnabled     := fp.fpEnabled
+      view.frm           := fp.fcsr.asBits.bits(7, 5).asUInt
+
+      // Architectural vector CSR updates on commit/trap (gated by VS != Off).
+      val upd = io.vecUpdate.get
+      when(upd.valid & vectorEnabled) {
+        when(upd.writeVtypeVl) {
+          vl    := upd.nextVl
+          vtype := upd.nextVtype
+        }
+        when(upd.writeVstart) { vstart := upd.nextVstart }
+        when(upd.setVxsat) { vxsat := true.B }
+        when(upd.setVsDirty) {
+          vs := 3.U(2)
+          vsVs.foreach(gvs => when(virtualMode) { gvs := 3.U(2) })
+        }
+      }
+
+      // RVV 1.0 CSRs: 0x008 vstart, 0x009 vxsat, 0x00a vxrm, 0x00f vcsr, 0xc20 vl, 0xc21 vtype, 0xc22 vlenb.
+      val vstartPad = 64 - parameter.vectorVstartBits
+      val vlPad     = 64 - parameter.vectorVlBits
+      when(readAddr === 0x008.U(12)) {
+        readData         := (0.B(vstartPad) ## vstart.asBits).asUInt
+        implementedLegal := vectorEnabled
+      }
+      when(readAddr === 0x009.U(12)) {
+        readData         := (0.B(63) ## vxsat.asBits).asUInt
+        implementedLegal := vectorEnabled
+      }
+      when(readAddr === 0x00a.U(12)) {
+        readData         := (0.B(62) ## vxrm.asBits).asUInt
+        implementedLegal := vectorEnabled
+      }
+      when(readAddr === 0x00f.U(12)) {
+        readData         := (0.B(61) ## vxrm.asBits ## vxsat.asBits).asUInt
+        implementedLegal := vectorEnabled
+      }
+      when(readAddr === 0xc20.U(12)) {
+        readData         := (0.B(vlPad) ## vl.asBits).asUInt
+        implementedLegal := vectorEnabled
+      }
+      when(readAddr === 0xc21.U(12)) {
+        readData         := vtype
+        implementedLegal := vectorEnabled
+      }
+      when(readAddr === 0xc22.U(12)) {
+        readData         := parameter.vectorVlenBytes.U(64)
+        implementedLegal := vectorEnabled
+      }
+
+      val vecCsrWr = csrWriteEn & vectorEnabled
+      when(vecCsrWr & (writeAddr === 0x008.U(12))) {
+        vstart := io.writeData.asBits.bits(parameter.vectorVstartBits - 1, 0).asUInt
+        vs     := 3.U(2)
+        vsVs.foreach(gvs => when(virtualMode) { gvs := 3.U(2) })
+      }
+      when(vecCsrWr & (writeAddr === 0x009.U(12))) {
+        vxsat := io.writeData.asBits.bit(0)
+        vs    := 3.U(2)
+        vsVs.foreach(gvs => when(virtualMode) { gvs := 3.U(2) })
+      }
+      when(vecCsrWr & (writeAddr === 0x00a.U(12))) {
+        vxrm := io.writeData.asBits.bits(1, 0).asUInt
+        vs   := 3.U(2)
+        vsVs.foreach(gvs => when(virtualMode) { gvs := 3.U(2) })
+      }
+      when(vecCsrWr & (writeAddr === 0x00f.U(12))) {
+        vxsat := io.writeData.asBits.bit(0)
+        vxrm  := io.writeData.asBits.bits(2, 1).asUInt
+        vs    := 3.U(2)
+        vsVs.foreach(gvs => when(virtualMode) { gvs := 3.U(2) })
+      }
+    else
+      vecStatus     := 0.U(64)
+      vsVecStatus   := 0.U(64)
+      vectorEnabled := false.B
+
+    VecBundle(vs, vsVs, vstart, vxsat, vxrm, vl, vtype, vectorEnabled, vecStatus, vsVecStatus)
 
   private def wireCountersAndEnv(
     parameter: DitDahA3Parameter,
@@ -555,6 +694,7 @@ object DitDahA3Csr
     virtualMode: Referable[Bool],
     status: Referable[UInt],
     fp: FpBundle,
+    vec: VecBundle,
     pmpOpt: Option[PmpRegs],
     supervisorTrap: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree]): Unit =
@@ -597,6 +737,29 @@ object DitDahA3Csr
         )
         val isFpAddr = (io.readAddress === 1.U(12)) | (io.readAddress === 2.U(12)) | (io.readAddress === 3.U(12))
         DitDahA3Formal.assertActive(!((fp.fs === 0.U(2)) & isFpAddr) | !io.legal, "csr_fs_off_illegal_read")
+
+      // When mstatus.VS == 0, vector CSR accesses trap and vector CSR state cannot change.
+      if parameter.enableVector then
+        val prevVs     = RegInit(0.U(2))
+        val prevVstart = RegInit(0.U(parameter.vectorVstartBits))
+        val prevVxsat  = RegInit(false.B)
+        val prevVxrm   = RegInit(0.U(2))
+        val prevVl     = RegInit(0.U(parameter.vectorVlBits))
+        val prevVtype  = RegInit((BigInt(1) << 63).U(64))
+        prevVs     := vec.vs
+        prevVstart := vec.vstart
+        prevVxsat  := vec.vxsat
+        prevVxrm   := vec.vxrm
+        prevVl     := vec.vl
+        prevVtype  := vec.vtype
+        val vecUnchanged = (vec.vstart === prevVstart) & (vec.vxsat === prevVxsat) & (vec.vxrm === prevVxrm) &
+          (vec.vl === prevVl) & (vec.vtype === prevVtype)
+        DitDahA3Formal.assertActive(!(hasPrev & (prevVs === 0.U(2))) | vecUnchanged, "csr_vs_off_blocks_vec_write")
+        val isVecRoAddr = (io.readAddress === 0xc20.U(12)) | (io.readAddress === 0xc21.U(12)) | (io.readAddress === 0xc22.U(12))
+        val isVecAddr = (io.readAddress === 0x008.U(12)) | (io.readAddress === 0x009.U(12)) |
+          (io.readAddress === 0x00a.U(12)) | (io.readAddress === 0x00f.U(12)) | isVecRoAddr
+        DitDahA3Formal.assertActive(!((vec.vs === 0.U(2)) & isVecAddr) | !io.legal, "csr_vs_off_illegal_read")
+        DitDahA3Formal.assertActive(!isVecRoAddr | !io.writeLegal, "csr_vec_ro_no_write")
 
       // Locked PMP entries (and TOR predecessor of a locked TOR entry) remain immutable.
       pmpOpt.foreach { p =>
@@ -662,6 +825,12 @@ object DitDahA3Csr
       }
       if parameter.enableF then
         DitDahA3Formal.coverActive((fp.fs === 3.U(2)) & (fp.fcsr.asBits.bits(4, 0) =/= 0.B(5)), "cov_csr_fp_dirty")
+      if parameter.enableVector then
+        DitDahA3Formal.coverActive((vec.vs === 3.U(2)) & vec.vxsat, "cov_csr_vec_dirty")
+        DitDahA3Formal.coverActive(
+          (vec.vs =/= 0.U(2)) & !vec.vtype.asBits.bit(63) & (vec.vl =/= 0.U(parameter.vectorVlBits)),
+          "cov_csr_vec_vtype_vl"
+        )
 
   def architecture(parameter: DitDahA3Parameter) =
     val io = summon[Interface[DitDahA3CsrIO]]
@@ -732,8 +901,9 @@ object DitDahA3Csr
     readData         := 0.U(64)
     implementedLegal := false.B
 
-    // Subsystems: FP, Counters/Envcfg, PMP.
+    // Subsystems: FP, Vector, Counters/Envcfg, PMP.
     val fp       = wireFpCsrs(parameter, io, readAddr, writeAddr, csrWriteEn, virtualMode, readData, implementedLegal)
+    val vec      = wireVecCsrs(parameter, io, readAddr, writeAddr, csrWriteEn, virtualMode, fp, readData, implementedLegal)
     val counters = wireCountersAndEnv(parameter, io, readAddr, writeAddr, csrWriteEn, privilege, virtualMode, readData, implementedLegal)
     val pmpOpt   = wirePmpCsrs(parameter, io, readAddr, writeAddr, csrWriteEn, readData, implementedLegal)
 
@@ -748,7 +918,8 @@ object DitDahA3Csr
       8  -> true,
       12 -> parameter.enableM,
       18 -> parameter.enableSupervisor,
-      20 -> parameter.enableSupervisor
+      20 -> parameter.enableSupervisor,
+      21 -> parameter.enableVector
     ).foldLeft(BigInt(2) << 62) { case (acc, (bit, en)) => if en then acc.setBit(bit) else acc }
     when(readAddr === 0x301.U(12)) { readData := misaBits.U(64); implementedLegal := true.B }
     for idAddr <- Seq(0xf11, 0xf12, 0xf13, 0xf15) do
@@ -860,7 +1031,7 @@ object DitDahA3Csr
     // mstatus (0x300), sstatus (0x100), medeleg (0x302), mideleg (0x303).
     val fixedMstatus = if parameter.enableSupervisor then BigInt("a00000000", 16) else BigInt(0x1800)
     when(readAddr === 0x300.U(12)) {
-      readData         := (status.asBits | fixedMstatus.B(64) | fp.fpStatus.asBits).asUInt
+      readData         := (status.asBits | fixedMstatus.B(64) | fp.fpStatus.asBits | vec.vecStatus.asBits).asUInt
       implementedLegal := true.B
     }
     when(csrWriteEn & (writeAddr === 0x300.U(12))) {
@@ -875,7 +1046,7 @@ object DitDahA3Csr
     if parameter.enableSupervisor then
       val sStatusMask = BigInt(0xc0122)
       when(readAddr === 0x100.U(12)) {
-        readData         := ((status.asBits & sStatusMask.B(64)) | BigInt("200000000", 16).B(64) | fp.fpStatus.asBits).asUInt
+        readData         := ((status.asBits & sStatusMask.B(64)) | BigInt("200000000", 16).B(64) | fp.fpStatus.asBits | vec.vecStatus.asBits).asUInt
         implementedLegal := true.B
       }
       when(csrWriteEn & (writeAddr === 0x100.U(12))) {
@@ -902,7 +1073,7 @@ object DitDahA3Csr
       )
       for (addr, reg, wMask, fixed, addFp) <- hCsrs do
         when(readAddr === addr.U(12)) {
-          val fpBits = if addFp then fp.vsFpStatus.asBits else 0.B(64)
+          val fpBits = if addFp then (fp.vsFpStatus.asBits | vec.vsVecStatus.asBits) else 0.B(64)
           readData         := (reg.asBits | fixed.B(64) | fpBits).asUInt
           implementedLegal := true.B
         }
@@ -1042,4 +1213,4 @@ object DitDahA3Csr
     io.writeLegal := io.legal & (io.readAddress.asBits.bits(11, 10) =/= 3.B(2))
 
     if parameter.enableFormalLayers then
-      wireFormal(parameter, io, privilege, virtualMode, status, fp, pmpOpt, supervisorTrap)
+      wireFormal(parameter, io, privilege, virtualMode, status, fp, vec, pmpOpt, supervisorTrap)

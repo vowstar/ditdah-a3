@@ -33,12 +33,20 @@ object DitDahA3Config:
       (if p.enableA then Seq("A") else Seq.empty) ++
       (if p.enableF then Seq("F") else Seq.empty) ++
       (if p.enableD then Seq("D") else Seq.empty) ++
-      (if p.enableC then Seq("C") else Seq.empty) ++
+      (if p.enableC then Seq("C", "Zcmop") else Seq.empty) ++
+      Seq("Zimop", "Zawrs") ++
       (if p.enableBitManip then Seq("Zba", "Zbb", "Zbs") else Seq.empty) ++
       (if p.enableZicond then Seq("Zicond") else Seq.empty) ++
       (if p.enableZcb then Seq("Zcb") else Seq.empty) ++
       (if p.enableZfa then Seq("Zfa") else Seq.empty) ++
       (if p.enableZfhmin then Seq("Zfhmin") else Seq.empty) ++
+      (if p.enableVector then Seq("V") else Seq.empty) ++
+      (if p.enableZvfhmin then Seq("Zvfhmin") else Seq.empty) ++
+      (if p.enableZvfh then Seq("Zvfh") else Seq.empty) ++
+      (if p.enableZvfbfmin then Seq("Zvfbfmin") else Seq.empty) ++
+      (if p.enableZvfbfwma then Seq("Zvfbfwma") else Seq.empty) ++
+      (if p.enableZvbb then Seq("Zvbb") else Seq.empty) ++
+      (if p.enableZvkt then Seq("Zvkt") else Seq.empty) ++
       (if p.enableHypervisor then Seq("H") else Seq.empty) ++
       (if p.virtualAddressBits != 0 then
          Seq("Svade") ++
@@ -71,8 +79,15 @@ object DitDahA3Config:
         "robEntries" -> p.robEntries,
         "intPrfEntries" -> p.intPrfEntries,
         "fpPrfEntries" -> p.fpPrfEntries,
+        "vectorPrfEntries" -> p.vectorPrfEntries,
         "intIqEntries" -> p.intIqEntries,
         "fpIqEntries" -> p.fpIqEntries,
+        "enableVector" -> p.enableVector,
+        "vectorVlen" -> p.vectorVlen,
+        "vectorDlen" -> p.vectorDlen,
+        "vectorQueueEntries" -> p.vectorQueueEntries,
+        "vectorMemBits" -> p.vectorMemBits,
+        "vectorFmaPipes" -> p.vectorFmaPipes,
         "pmpEntries" -> p.pmpEntries,
         "branchCheckpoints" -> p.branchCheckpoints,
         "enableC" -> p.enableC,
@@ -170,6 +185,48 @@ object DitDahA3Config:
     rejects { DitDahA3Parameter(enableF = false, enableD = true); () }
     rejects { DitDahA3Parameter(enableC = false, enableZcb = true); () }
     rejects { DitDahA3Parameter(pmpEntries = 8); () }
+    val defaultExts = document(defaultCfg)("implementation")("extensions").arr.map(_.str).toSet
+    for ext <- Seq("V", "Zvfhmin", "Zvfh", "Zvfbfmin", "Zvbb", "Zvkt") do
+      assert(defaultExts.contains(ext), s"Default configuration missing extension $ext")
+    for (vlen, dlen, memBits, pipes, vprf) <- Seq(
+      (128, 128, 128, 2, 64),
+      (256, 128, 128, 2, 96),
+      (512, 256, 256, 2, 128),
+      (512, 512, 512, 1, 40)
+    ) do
+      val vecCfg = DitDahA3Parameter(
+        vectorVlen = vlen,
+        vectorDlen = dlen,
+        vectorMemBits = memBits,
+        vectorFmaPipes = pipes,
+        vectorPrfEntries = vprf
+      )
+      vecCfg.validateRtl()
+      assert(parameter(document(vecCfg)) == vecCfg)
+    val noVecCfg = DitDahA3Parameter(
+      enableVector = false,
+      enableZvfhmin = false,
+      enableZvfh = false,
+      enableZvfbfmin = false,
+      enableZvfbfwma = false,
+      enableZvbb = false,
+      enableZvkt = false
+    )
+    noVecCfg.validateRtl()
+    assert(parameter(document(noVecCfg)) == noVecCfg)
+    rejects { DitDahA3Parameter(vectorVlen = 64); () }
+    rejects { DitDahA3Parameter(vectorVlen = 128, vectorDlen = 256); () }
+    rejects { DitDahA3Parameter(vectorDlen = 128, vectorMemBits = 256); () }
+    rejects { DitDahA3Parameter(vectorQueueEntries = 2); () }
+    rejects { DitDahA3Parameter(vectorFmaPipes = 3); () }
+    rejects { DitDahA3Parameter(vectorPrfEntries = 32); () }
+    rejects { DitDahA3Parameter(vectorPrfEntries = 16); () }
+    rejects { DitDahA3Parameter(enableD = false, enableVector = true); () }
+    rejects { DitDahA3Parameter(enableVector = false, enableZvfhmin = true); () }
+    rejects { DitDahA3Parameter(enableVector = false, enableZvfh = true, enableZvfhmin = false); () }
+    rejects { DitDahA3Parameter(enableVector = false, enableZvfbfmin = true, enableZvfhmin = false, enableZvfh = false); () }
+    rejects { DitDahA3Parameter(enableVector = false, enableZvbb = true, enableZvfhmin = false, enableZvfh = false, enableZvfbfmin = false); () }
+    rejects { DitDahA3Parameter(enableVector = false, enableZvkt = true, enableZvfhmin = false, enableZvfh = false, enableZvfbfmin = false, enableZvbb = false); () }
     rejects { parameter(ujson.Obj("unknownField" -> 1)); () }
     println("DitDah-A3 configuration contracts passed")
 

@@ -7,7 +7,7 @@ import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 
-class RobAllocEntry(physBits: Int, fpPhysBits: Int) extends Bundle:
+class RobAllocEntry(physBits: Int, fpPhysBits: Int, vecPhysBits: Int = 6) extends Bundle:
   val valid       = Aligned(Bool())
   val done        = Aligned(Bool())
   val pc          = Aligned(UInt(64))
@@ -22,6 +22,12 @@ class RobAllocEntry(physBits: Int, fpPhysBits: Int) extends Bundle:
   val writesFrd   = Aligned(Bool())
   val fpPdst      = Aligned(UInt(fpPhysBits))
   val fpOldPdst   = Aligned(UInt(fpPhysBits))
+  val isVector     = Aligned(Bool())
+  val vecIsStore   = Aligned(Bool())
+  val vecWritesVd  = Aligned(Bool())
+  val vecVd        = Aligned(UInt(5))
+  val vecPhysVd    = Aligned(UInt(vecPhysBits))
+  val vecOldPhysVd = Aligned(UInt(vecPhysBits))
   val isBranch    = Aligned(Bool())
   val isLoad      = Aligned(Bool())
   val isStore     = Aligned(Bool())
@@ -63,20 +69,26 @@ class RobWbPort(robPtrBits: Int) extends Bundle:
   val memMask    = Aligned(UInt(8))
   val memData    = Aligned(UInt(64))
 
-class RobRetireEntry(physBits: Int, fpPhysBits: Int) extends Bundle:
-  val valid     = Aligned(Bool())
-  val pc        = Aligned(UInt(64))
-  val insn      = Aligned(UInt(32))
-  val nextPc    = Aligned(UInt(64))
-  val ftqEnd    = Aligned(Bool())
-  val rd        = Aligned(UInt(5))
-  val writesRd  = Aligned(Bool())
-  val pdst      = Aligned(UInt(physBits))
-  val oldPdst   = Aligned(UInt(physBits))
-  val frd       = Aligned(UInt(5))
-  val writesFrd = Aligned(Bool())
-  val fpPdst    = Aligned(UInt(fpPhysBits))
-  val fpOldPdst = Aligned(UInt(fpPhysBits))
+class RobRetireEntry(physBits: Int, fpPhysBits: Int, vecPhysBits: Int = 6) extends Bundle:
+  val valid        = Aligned(Bool())
+  val pc           = Aligned(UInt(64))
+  val insn         = Aligned(UInt(32))
+  val nextPc       = Aligned(UInt(64))
+  val ftqEnd       = Aligned(Bool())
+  val rd           = Aligned(UInt(5))
+  val writesRd     = Aligned(Bool())
+  val pdst         = Aligned(UInt(physBits))
+  val oldPdst      = Aligned(UInt(physBits))
+  val frd          = Aligned(UInt(5))
+  val writesFrd    = Aligned(Bool())
+  val fpPdst       = Aligned(UInt(fpPhysBits))
+  val fpOldPdst    = Aligned(UInt(fpPhysBits))
+  val isVector     = Aligned(Bool())
+  val vecIsStore   = Aligned(Bool())
+  val vecWritesVd  = Aligned(Bool())
+  val vecVd        = Aligned(UInt(5))
+  val vecPhysVd    = Aligned(UInt(vecPhysBits))
+  val vecOldPhysVd = Aligned(UInt(vecPhysBits))
   val fflags    = Aligned(UInt(5))
   val value     = Aligned(UInt(64))
   val trap      = Aligned(Bool())
@@ -127,7 +139,7 @@ class DitDahA3RobIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
 
-  val alloc      = Flipped(Vec(4, new RobAllocEntry(parameter.physRegBits, parameter.fpPhysRegBits)))
+  val alloc      = Flipped(Vec(4, new RobAllocEntry(parameter.physRegBits, parameter.fpPhysRegBits, parameter.vectorPhysRegBits)))
   val allocCount = Flipped(UInt(3))
   val allocFire  = Flipped(Bool())
   val canAlloc   = Aligned(Bool())
@@ -150,11 +162,12 @@ class DitDahA3RobIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val headAtomicDone = Aligned(Bool())
   val headIsFence    = Aligned(Bool())
   val headIsFenceI   = Aligned(Bool())
+  val headIsVector   = Aligned(Bool())
   val hasBarrier    = Aligned(Bool())
   val barrierRobPtr = Aligned(UInt(parameter.robPtrBits))
   val headLsu       = Aligned(new RobHeadLsuInfo(parameter.physRegBits, parameter.robPtrBits))
   val headSys       = Aligned(new RobHeadSysInfo(parameter.physRegBits, parameter.robPtrBits))
-  val retire        = Aligned(Vec(4, new RobRetireEntry(parameter.physRegBits, parameter.fpPhysRegBits)))
+  val retire        = Aligned(Vec(4, new RobRetireEntry(parameter.physRegBits, parameter.fpPhysRegBits, parameter.vectorPhysRegBits)))
   val retireRobPtr  = Aligned(Vec(4, UInt(parameter.robPtrBits)))
   val retireCount   = Aligned(UInt(3))
   val retireTrap    = Aligned(Bool())
@@ -173,11 +186,12 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
 
-    val depth   = parameter.robEntries
-    val ib      = parameter.robIdxBits
-    val pb      = parameter.robPtrBits
-    val physB   = parameter.physRegBits
-    val fpPhysB = parameter.fpPhysRegBits
+    val depth    = parameter.robEntries
+    val ib       = parameter.robIdxBits
+    val pb       = parameter.robPtrBits
+    val physB    = parameter.physRegBits
+    val fpPhysB  = parameter.fpPhysRegBits
+    val vecPhysB = parameter.vectorPhysRegBits
 
     val head = RegInit(0.U(pb))
     val tail = RegInit(0.U(pb))
@@ -193,8 +207,14 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val oldPdstArr   = Seq.fill(depth)(RegInit(0.U(physB)))
     val frdArr       = Seq.fill(depth)(RegInit(0.U(5)))
     val writesFrdArr = Seq.fill(depth)(RegInit(false.B))
-    val fpPdstArr    = Seq.fill(depth)(RegInit(0.U(fpPhysB)))
-    val fpOldPdstArr = Seq.fill(depth)(RegInit(0.U(fpPhysB)))
+    val fpPdstArr       = Seq.fill(depth)(RegInit(0.U(fpPhysB)))
+    val fpOldPdstArr    = Seq.fill(depth)(RegInit(0.U(fpPhysB)))
+    val isVectorArr     = Seq.fill(depth)(RegInit(false.B))
+    val vecIsStoreArr   = Seq.fill(depth)(RegInit(false.B))
+    val vecWritesVdArr  = Seq.fill(depth)(RegInit(false.B))
+    val vecVdArr        = Seq.fill(depth)(RegInit(0.U(5)))
+    val vecPhysVdArr    = Seq.fill(depth)(RegInit(0.U(vecPhysB)))
+    val vecOldPhysVdArr = Seq.fill(depth)(RegInit(0.U(vecPhysB)))
     val fflagsArr    = Seq.fill(depth)(RegInit(0.U(5)))
     val valueArr     = Seq.fill(depth)(RegInit(0.U(64)))
     val isLoadArr    = Seq.fill(depth)(RegInit(false.B))
@@ -265,6 +285,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val headSret   = readBool(isSretArr, headIdx)
     val headWfi    = readBool(isWfiArr, headIdx)
     val headSfence = readBool(isSfenceArr, headIdx)
+    val headVector = readBool(isVectorArr, headIdx)
     val headSysOp  = headCsr | headMret | headSret | headWfi | headSfence
     val headFlushOp = headCsr | headMret | headSret | headSfence | headFenceI
 
@@ -273,8 +294,9 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.headAtomicDone := (usedCount > 0.U(pb)) & headAtomic & headDone & !headTrap
     io.headIsFence    := (usedCount > 0.U(pb)) & (headFence | headFenceI | headSfence) & !headTrap
     io.headIsFenceI   := (usedCount > 0.U(pb)) & headFenceI & !headTrap
+    io.headIsVector   := (usedCount > 0.U(pb)) & headVector & !headTrap
 
-    // Oldest live barrier (FENCE/FENCE.I/Atomic/CSR/MRET/SRET/SFENCE) blocks younger speculative loads.
+    // Oldest live barrier (FENCE/FENCE.I/Atomic/CSR/MRET/SRET/SFENCE/VectorStore) blocks younger speculative loads.
     val hasBar = Wire(Bool())
     val barPtr = Wire(UInt(pb))
     hasBar := false.B
@@ -285,7 +307,8 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       val liveK = k.U(pb) < usedCount
       val isBar = liveK & (
         readBool(isFenceArr, idxK) | readBool(isFenceIArr, idxK) | readBool(isAtomicArr, idxK) |
-        readBool(isCsrArr, idxK) | readBool(isMretArr, idxK) | readBool(isSretArr, idxK) | readBool(isSfenceArr, idxK)
+        readBool(isCsrArr, idxK) | readBool(isMretArr, idxK) | readBool(isSretArr, idxK) |
+        readBool(isSfenceArr, idxK) | readBool(vecIsStoreArr, idxK)
       )
       when(isBar) {
         hasBar := true.B
@@ -339,6 +362,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       readBool(isWfiArr, idx) | readBool(isSfenceArr, idx) | readBool(isFenceIArr, idx)
     )
     val laneReplay = laneIdxs.map(readBool(replayArr, _))
+    val laneVec    = laneIdxs.map(readBool(isVectorArr, _))
 
     val headReplay     = (usedCount > 0.U(pb)) & laneDone(0) & !laneTrap(0) & laneReplay(0)
     val headFenceStall = (headFence | headFenceI | headSfence) & !laneTrap(0) & !io.fenceCanRetire
@@ -347,7 +371,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     laneCanRet(0) = !io.irqTake & (usedCount > 0.U(pb)) & laneDone(0) & !headReplay & !headFenceStall
     for i <- 1 until 4 do
       laneCanRet(i) = laneCanRet(i - 1) & !laneTrap(0) & !headFlushOp & !laneFtqEnd(i - 1) & (usedCount > i.U(pb)) &
-        laneDone(i) & !laneTrap(i) & !laneReplay(i) & !laneFence(i) & !laneSysSer(i) & !laneMemV(i)
+        laneDone(i) & !laneTrap(i) & !laneReplay(i) & !laneFence(i) & !laneSysSer(i) & !laneMemV(i) & !laneVec(i)
 
     for i <- 0 until 4 do
       val idx = laneIdxs(i)
@@ -363,8 +387,14 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       io.retire(i).oldPdst   := readUInt(oldPdstArr, idx, physB)
       io.retire(i).frd       := readUInt(frdArr, idx, 5)
       io.retire(i).writesFrd := readBool(writesFrdArr, idx) & !laneTrap(i)
-      io.retire(i).fpPdst    := readUInt(fpPdstArr, idx, fpPhysB)
-      io.retire(i).fpOldPdst := readUInt(fpOldPdstArr, idx, fpPhysB)
+      io.retire(i).fpPdst       := readUInt(fpPdstArr, idx, fpPhysB)
+      io.retire(i).fpOldPdst    := readUInt(fpOldPdstArr, idx, fpPhysB)
+      io.retire(i).isVector     := readBool(isVectorArr, idx)
+      io.retire(i).vecIsStore   := readBool(vecIsStoreArr, idx)
+      io.retire(i).vecWritesVd  := readBool(vecWritesVdArr, idx) & !laneTrap(i)
+      io.retire(i).vecVd        := readUInt(vecVdArr, idx, 5)
+      io.retire(i).vecPhysVd    := readUInt(vecPhysVdArr, idx, vecPhysB)
+      io.retire(i).vecOldPhysVd := readUInt(vecOldPhysVdArr, idx, vecPhysB)
       io.retire(i).fflags    := laneTrap(i).?(0.U(5), readUInt(fflagsArr, idx, 5))
       io.retire(i).value     := readUInt(valueArr, idx, 64)
       io.retire(i).trap      := laneTrap(i)
@@ -414,8 +444,14 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           oldPdstArr(e)   := io.alloc(i).oldPdst
           frdArr(e)       := io.alloc(i).frd
           writesFrdArr(e) := io.alloc(i).writesFrd
-          fpPdstArr(e)    := io.alloc(i).fpPdst
-          fpOldPdstArr(e) := io.alloc(i).fpOldPdst
+          fpPdstArr(e)       := io.alloc(i).fpPdst
+          fpOldPdstArr(e)    := io.alloc(i).fpOldPdst
+          isVectorArr(e)     := io.alloc(i).isVector
+          vecIsStoreArr(e)   := io.alloc(i).vecIsStore
+          vecWritesVdArr(e)  := io.alloc(i).vecWritesVd
+          vecVdArr(e)        := io.alloc(i).vecVd
+          vecPhysVdArr(e)    := io.alloc(i).vecPhysVd
+          vecOldPhysVdArr(e) := io.alloc(i).vecOldPhysVd
           fflagsArr(e)    := 0.U(5)
           valueArr(e)     := 0.U(64)
           isLoadArr(e)    := io.alloc(i).isLoad

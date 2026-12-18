@@ -25,6 +25,7 @@ import priv_pmp_helpers as pp
 import rv64_scalar_ext_helpers as sx
 import rv64i_model as rv
 import rvc_helpers as rvc
+import rvv_spike_suites as rvs
 import verify_ooo
 
 BASE_ADDR = 0x80000000
@@ -32,8 +33,8 @@ HALT_ADDR = BASE_ADDR + 4
 MEM_SIZE = 1048576
 
 SPIKE_ISA = (
-    "rv64imafdch_zicsr_zifencei_zba_zbb_zbs_zicond_zcb_zfa_zfhmin_sstc"
-    "_svinval_svpbmt_svnapot_ssnpm_smnpm"
+    "rv64imafdcvh_zicsr_zifencei_zba_zbb_zbs_zicond_zcb_zcmop_zimop_zfa_zfhmin"
+    "_zvfh_zvfbfmin_zvbb_zvkt_zvl128b_sstc_svinval_svpbmt_svnapot_ssnpm_smnpm"
 )
 
 SPIKE_TB_SIM_CPP = verify_ooo.SIM_CPP.replace(
@@ -51,6 +52,7 @@ SPIKE_COMMIT_RE = re.compile(
     r"^core\s+0:\s+([0-3])\s+0x([0-9a-fA-F]+)\s+\(0x([0-9a-fA-F]+)\)(.*)$"
 )
 SPIKE_REG_RE = re.compile(r"\b([xf])(\d+)\s+0x([0-9a-fA-F]+)")
+SPIKE_VEC_PARTIAL_TRAP_RE = re.compile(r"\be(?:8|16|32|64)\s+m\S+\s+l\d+\b.*\bc8_vstart\s+0x([0-9a-fA-F]+)")
 
 
 def make_elf64(img: bytes, base: int = BASE_ADDR, entry: int = BASE_ADDR) -> bytes:
@@ -121,6 +123,8 @@ def run_spike(elf_path: Path, stop_pc: int = HALT_ADDR) -> list[dict]:
                 frd_wr = 1
                 rd = idx
                 val = hval
+        vm = SPIKE_VEC_PARTIAL_TRAP_RE.search(tail)
+        partial_trap = bool(vm and int(vm.group(1), 16) != 0)
         commits.append({
             "priv": priv,
             "pc": pc,
@@ -129,6 +133,7 @@ def run_spike(elf_path: Path, stop_pc: int = HALT_ADDR) -> list[dict]:
             "frd_write": frd_wr,
             "rd": rd,
             "value": val,
+            "partial_trap": partial_trap,
         })
     return commits
 
@@ -435,17 +440,30 @@ def build_spike_programs() -> dict[str, tuple[bytes, int]]:
     progs["spike_priv_csr_pmp_trap_mret_sret"] = (verify_ooo.words_to_bytes(priv_words), 3)
     for mmu_name, builder in mvs.MMU_SPIKE_SUITES:
         progs[mmu_name] = (builder(), 3)
+    for rvv_name, builder, cause in rvs.RVV_SPIKE_SUITES:
+        progs[rvv_name] = (builder(), cause)
     return progs
 
 
 def compare_with_spike(name: str, dut_commits: list[dict], spike_commits: list[dict]) -> None:
-    # Filter DUT events to architectural retired instructions (trapping insns do not retire in Spike commit log).
+    # Filter DUT events to architectural retired instructions (trapping insns do not retire in Spike commit log,
+    # except mid-vector partial faults where Spike logs non-zero c8_vstart; verify those against DUT trap events).
     dut_ret = [e for e in dut_commits if not e["trap"]]
-    if len(dut_ret) != len(spike_commits):
+    spike_ret = [e for e in spike_commits if not e.get("partial_trap", False)]
+    spike_pt = [(e["priv"], e["pc"], e["insn"]) for e in spike_commits if e.get("partial_trap", False)]
+    if spike_pt:
+        dut_traps = [(e["priv"], e["pc"], e["insn"]) for e in dut_commits if e["trap"]]
+        for pt in spike_pt:
+            if pt not in dut_traps:
+                raise AssertionError(
+                    f"[{name}] Spike mid-vector vstart trap (priv={pt[0]}, pc=0x{pt[1]:x}, insn=0x{pt[2]:08x}) "
+                    f"missing from DUT traps"
+                )
+    if len(dut_ret) != len(spike_ret):
         raise AssertionError(
-            f"[{name}] Spike commit count mismatch: dut={len(dut_ret)} spike={len(spike_commits)}"
+            f"[{name}] Spike commit count mismatch: dut={len(dut_ret)} spike={len(spike_ret)}"
         )
-    for idx, (d, s) in enumerate(zip(dut_ret, spike_commits)):
+    for idx, (d, s) in enumerate(zip(dut_ret, spike_ret)):
         for field in ("priv", "pc", "insn", "rd_write", "frd_write", "rd", "value"):
             dv = d[field]
             sv = s[field]

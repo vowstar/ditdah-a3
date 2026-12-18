@@ -16,6 +16,7 @@ object DitDahA3Op:
   val UnitSys = 3
   val UnitMdu = 4
   val UnitFp  = 5
+  val UnitVec = 6
 
   val AluAdd   = 0
   val AluSub   = 1
@@ -110,6 +111,16 @@ class DecodedUop(ftqPtrBits: Int = 5) extends Bundle:
   val fpUsesIntRs1 = Aligned(Bool())
   val writesRd     = Aligned(Bool())
   val writesFrd    = Aligned(Bool())
+  val isVector     = Aligned(Bool())
+  val vecIsLoad    = Aligned(Bool())
+  val vecIsStore   = Aligned(Bool())
+  val vecIsVset    = Aligned(Bool())
+  val vecWritesVd  = Aligned(Bool())
+  val vecVd        = Aligned(UInt(5))
+  val vecVs1       = Aligned(UInt(5))
+  val vecVs2       = Aligned(UInt(5))
+  val vecReadsVs1  = Aligned(Bool())
+  val vecReadsVs2  = Aligned(Bool())
   val imm          = Aligned(UInt(64))
   val trap         = Aligned(Bool())
   val trapCause    = Aligned(UInt(6))
@@ -151,7 +162,9 @@ object DitDahA3Decode:
     val rs2        = b.bits(24, 20).asUInt
     val rs3        = b.bits(31, 27).asUInt
     val funct7     = b.bits(31, 25)
+    val funct6     = b.bits(31, 26)
     val funct5     = b.bits(31, 27)
+    val mop        = b.bits(27, 26)
     val fmt        = b.bits(26, 25)
     val sign       = b.bit(31)
 
@@ -275,14 +288,42 @@ object DitDahA3Decode:
     val fpWritesInt  = isFpCmp | isFpCvtToInt | isFpMvToX | isFpClass
     val fpWritesFrd  = isFpLd | (isFpCompute & !fpWritesInt)
 
-    // Fence / Zicsr / Privileged system instructions.
+    // RVV 1.0 vector instructions (exact legality, SEW/LMUL, and VS == Off checks execute in DitDahA3VectorTop).
+    val isOpV             = parameter.enableVector.B & (opcode === 0x57.B(7))
+    val isVset            = isOpV & (funct3 === 7.B(3))
+    val isVsetvli         = isVset & !b.bit(31)
+    val isVsetivli        = isVset & (b.bits(31, 30) === 3.B(2))
+    val isVsetvl          = isVset & (funct7 === 0x40.B(7))
+    val isVecArith        = isOpV & (funct3 =/= 7.B(3))
+    val vecArithUsesRs1   = isVecArith & ((funct3 === 4.B(3)) | (funct3 === 6.B(3)))
+    val vecArithUsesFrs1  = isVecArith & (funct3 === 5.B(3))
+    val vecArithWritesRd  = isVecArith & (funct3 === 2.B(3)) & (funct6 === 0x10.B(6)) &
+      ((rs1 === 0.U(5)) | (rs1 === 16.U(5)) | (rs1 === 17.U(5)))
+    val vecArithWritesFrd = isVecArith & (funct3 === 1.B(3)) & (funct6 === 0x10.B(6)) & (rs1 === 0.U(5))
+    val vecArithWritesVd  = isVecArith & !vecArithWritesRd & !vecArithWritesFrd
+    val vecArithReadsVs1  = isVecArith & ((funct3 === 0.B(3)) | (funct3 === 1.B(3)) | (funct3 === 2.B(3)))
+    val vecArithReadsVs2  = isVecArith
+
+    val vecMemWidthOk = (funct3 === 0.B(3)) | (funct3 === 5.B(3)) | (funct3 === 6.B(3)) | (funct3 === 7.B(3))
+    val isVecLd       = parameter.enableVector.B & (opcode === 0x07.B(7)) & vecMemWidthOk
+    val isVecSt       = parameter.enableVector.B & (opcode === 0x27.B(7)) & vecMemWidthOk
+    val isVector      = isOpV | isVecLd | isVecSt
+    val vecUsesRs1    = (isVset & (isVsetvli | isVsetvl)) | vecArithUsesRs1 | isVecLd | isVecSt
+    val vecUsesRs2    = (isVset & isVsetvl) | ((isVecLd | isVecSt) & (mop === 2.B(2)))
+    val vecWritesRd   = (isVset & (isVsetvli | isVsetivli | isVsetvl)) | vecArithWritesRd
+
+    // Fence / Zicsr / Zimop / Zawrs / Privileged system instructions.
     val isFence  = (opcode === 0x0f.B(7)) & (funct3 === 0.B(3))
     val isFenceI = (opcode === 0x0f.B(7)) & (funct3 === 1.B(3))
+    val isZimopR  = (b & BigInt(0xb3c0707fL).B(32)) === BigInt(0x81c04073L).B(32)
+    val isZimopRr = (b & BigInt(0xb200707fL).B(32)) === BigInt(0x82004073L).B(32)
+    val isZimop   = isZimopR | isZimopRr
+    val isWrsSto  = insn === 0x01d00073.U(32)
     val isEcall  = insn === 0x00000073.U(32)
     val isEbreak = insn === 0x00100073.U(32)
     val isMret   = insn === 0x30200073.U(32)
     val isSret   = parameter.enableSupervisor.B & (insn === 0x10200073.U(32))
-    val isWfi    = insn === 0x10500073.U(32)
+    val isWfi    = (insn === 0x10500073.U(32)) | (insn === 0x00d00073.U(32))
     val isSfence = parameter.enableSupervisor.B & (opcode === 0x73.B(7)) & (funct3 === 0.B(3)) & (rd === 0.U(5)) & (
       (funct7 === 0x09.B(7)) |
       (parameter.enableSvinval.B & (funct7 === 0x0b.B(7))) |
@@ -302,8 +343,8 @@ object DitDahA3Decode:
     val isStore = isIntSt | isFpSt
 
     val knownValid = isLui | isAuipc | isJal | isJalr | isBranch | isLoad | isStore | isAtomic |
-      isOpImm | isOpImm32 | isOp | isOp32 | isBitManip | isMdu | isFpCompute |
-      isFence | isFenceI | isEcall | isEbreak | isMret | isSret | isWfi | isSfence | isCsr
+      isOpImm | isOpImm32 | isOp | isOp32 | isBitManip | isMdu | isFpCompute | isVector |
+      isFence | isFenceI | isZimop | isWrsSto | isEcall | isEbreak | isMret | isSret | isWfi | isSfence | isCsr
 
     val isIllegal = !fetchFault & !knownValid
     val isTrap    = fetchFault | isEcall | isEbreak | isIllegal
@@ -345,14 +386,15 @@ object DitDahA3Decode:
     when(isJal | isJalr | isBranch) { uop.execUnit := DitDahA3Op.UnitBr.U(3) }
     when(isMdu) { uop.execUnit := DitDahA3Op.UnitMdu.U(3) }
     when(isFpCompute) { uop.execUnit := DitDahA3Op.UnitFp.U(3) }
+    when(isVector) { uop.execUnit := DitDahA3Op.UnitVec.U(3) }
     when(isTrap | isFence | isFenceI | isAtomic | isCsr | isMret | isSret | isWfi | isSfence) {
       uop.execUnit := DitDahA3Op.UnitSys.U(3)
     }
 
-    uop.aluOp      := isLui.?(DitDahA3Op.AluCopyB.U(4), isAuipc.?(DitDahA3Op.AluAddPc.U(4), aluFromF3))
+    uop.aluOp      := (isLui | isZimop | isWrsSto).?(DitDahA3Op.AluCopyB.U(4), isAuipc.?(DitDahA3Op.AluAddPc.U(4), aluFromF3))
     uop.isBitManip := !isTrap & isBitManip
     uop.isWord     := isOpImm32 | isOp32 | isMdu32
-    uop.useImm     := isLui | isAuipc | isOpImm | isOpImm32
+    uop.useImm     := isLui | isAuipc | isOpImm | isOpImm32 | isZimop | isWrsSto
     val rdIsLink  = (rd === 1.U(5)) | (rd === 5.U(5))
     val rs1IsLink = (rs1 === 1.U(5)) | (rs1 === 5.U(5))
     uop.brOp         := isMdu.?(funct3.asUInt, brFromF3)
@@ -383,18 +425,24 @@ object DitDahA3Decode:
 
     val rawUsesRs1 = !isTrap & (
       isJalr | isBranch | isLoad | isStore | isAtomic | isOpImm | isOpImm32 | isOp | isOp32 |
-      isBitManip | isMdu | fpUsesIntRs1 | (isCsr & !isCsrImm) | sfenceUsesRegs
+      isBitManip | isMdu | fpUsesIntRs1 | vecUsesRs1 | (isCsr & !isCsrImm) | sfenceUsesRegs
     )
-    val rawUsesRs2 = !isTrap & (isBranch | isIntSt | (isAtomic & !isLr) | isOp | isOp32 | bmUsesRs2 | isMdu | sfenceUsesRegs)
+    val rawUsesRs2 = !isTrap & (
+      isBranch | isIntSt | (isAtomic & !isLr) | isOp | isOp32 | bmUsesRs2 | isMdu | vecUsesRs2 | sfenceUsesRegs
+    )
     val rawWritesRd = !isTrap & (
       isLui | isAuipc | isJal | isJalr | isIntLd | isAtomic | isOpImm | isOpImm32 | isOp | isOp32 |
-      isBitManip | isMdu | fpWritesInt | isCsr
+      isBitManip | isMdu | fpWritesInt | vecWritesRd | isZimop | isCsr
     ) & (rd =/= 0.U(5))
 
-    val rawUsesFrs1  = !isTrap & fpUsesFrs1
+    val rawUsesFrs1  = !isTrap & (fpUsesFrs1 | vecArithUsesFrs1)
     val rawUsesFrs2  = !isTrap & (fpUsesFrs2 | isFpSt)
     val rawUsesFrs3  = !isTrap & fpUsesFrs3
-    val rawWritesFrd = !isTrap & fpWritesFrd
+    val rawWritesFrd = !isTrap & (fpWritesFrd | vecArithWritesFrd)
+
+    val rawVecWritesVd = !isTrap & (vecArithWritesVd | isVecLd)
+    val rawVecReadsVs1 = !isTrap & vecArithReadsVs1
+    val rawVecReadsVs2 = !isTrap & (vecArithReadsVs2 | ((isVecLd | isVecSt) & ((mop === 1.B(2)) | (mop === 3.B(2)))))
 
     uop.rs1       := rawUsesRs1.?(rs1, 0.U(5))
     uop.rs2       := rawUsesRs2.?(rs2, 0.U(5))
@@ -410,13 +458,24 @@ object DitDahA3Decode:
     uop.usesFrs3     := rawUsesFrs3
     uop.fpUsesIntRs1 := !isTrap & fpUsesIntRs1
     uop.writesRd     := rawWritesRd
-    uop.writesFrd := rawWritesFrd
+    uop.writesFrd    := rawWritesFrd
+    uop.isVector     := !isTrap & isVector
+    uop.vecIsLoad    := !isTrap & isVecLd
+    uop.vecIsStore   := !isTrap & isVecSt
+    uop.vecIsVset    := !isTrap & isVset
+    uop.vecWritesVd  := rawVecWritesVd
+    uop.vecVd        := (!isTrap & isVector).?(rd, 0.U(5))
+    uop.vecVs1       := rawVecReadsVs1.?(rs1, 0.U(5))
+    uop.vecVs2       := rawVecReadsVs2.?(rs2, 0.U(5))
+    uop.vecReadsVs1  := rawVecReadsVs1
+    uop.vecReadsVs2  := rawVecReadsVs2
 
     uop.imm := immI
     when(isStore) { uop.imm := immS }
     when(isBranch) { uop.imm := immB }
     when(isJal) { uop.imm := immJ }
     when(isLui | isAuipc) { uop.imm := immU }
+    when(isZimop | isWrsSto) { uop.imm := 0.U(64) }
 
     val ecallCause = Wire(UInt(6))
     ecallCause := DitDahA3Op.CauseEcallM.U(6)

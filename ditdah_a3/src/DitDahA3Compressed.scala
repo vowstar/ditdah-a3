@@ -67,6 +67,10 @@ object DitDahA3Compressed:
           out := encI(rd, rd, offset)
         }
       }
+      // Zcmop: c.mop.1/3/5/7/9/11/13/15 expand to ADDI x0, x0, 0.
+      when((c.bits(15, 11) === 0x0c.B(5)) & c.bit(7) & (c.bits(6, 2) === 0.B(5))) {
+        out := encI(0.B(5), 0.B(5), 0.B(12))
+      }
       when(c.bits(15, 13) === 4.B(3)) {
         when(c.bits(11, 10) === 0.B(2)) { out := encI(compact, compact, shift, 5) }
         when(c.bits(11, 10) === 1.B(2)) { out := encI(compact, compact, 0x10.B(6) ## shift.bits(5, 0), 5) }

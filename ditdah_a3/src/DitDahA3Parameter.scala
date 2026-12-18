@@ -73,6 +73,19 @@ case class DitDahA3Parameter(
   enableZcb: Boolean = true,
   enableZfa: Boolean = true,
   enableZfhmin: Boolean = true,
+  enableVector: Boolean = true,
+  vectorVlen: Int = 128,
+  vectorDlen: Int = 128,
+  vectorQueueEntries: Int = 8,
+  vectorMemBits: Int = 128,
+  vectorFmaPipes: Int = 2,
+  vectorPrfEntries: Int = 64,
+  enableZvfhmin: Boolean = true,
+  enableZvfh: Boolean = true,
+  enableZvfbfmin: Boolean = true,
+  enableZvfbfwma: Boolean = false,
+  enableZvbb: Boolean = true,
+  enableZvkt: Boolean = true,
   enableSupervisor: Boolean = true,
   enableHypervisor: Boolean = true,
   pmpEntries: Int = 16,
@@ -136,6 +149,23 @@ case class DitDahA3Parameter(
   require(!enableZcb || enableC, "enableZcb requires enableC")
   require(!enableZfa || enableF, "enableZfa requires enableF")
   require(!enableZfhmin || enableF, "enableZfhmin requires enableF")
+  require(!enableVector || (enableF && enableD), "enableVector requires enableF and enableD")
+  require(Set(128, 256, 512).contains(vectorVlen), "vectorVlen must be 128, 256, or 512")
+  require(Set(64, 128, 256, 512).contains(vectorDlen), "vectorDlen must be 64, 128, 256, or 512")
+  require(vectorDlen <= vectorVlen, "vectorDlen must not exceed vectorVlen")
+  require(Set(1, 4, 8).contains(vectorQueueEntries), "vectorQueueEntries must be 1, 4, or 8")
+  require(Set(64, 128, 256, 512).contains(vectorMemBits), "vectorMemBits must be 64, 128, 256, or 512")
+  require(vectorMemBits <= vectorDlen, "vectorMemBits must not exceed vectorDlen")
+  require(Set(1, 2).contains(vectorFmaPipes), "vectorFmaPipes must be 1 or 2")
+  require(Set(16, 40, 64, 96, 128).contains(vectorPrfEntries),
+    "vectorPrfEntries must be 16 (formal), 40, 64, 96, or 128")
+  require(vectorPrfEntries >= vectorArchRegs + 8, "vectorPrfEntries must exceed vectorArchRegs by at least 8")
+  require(!enableZvfhmin || enableVector, "enableZvfhmin requires enableVector")
+  require(!enableZvfh || enableVector, "enableZvfh requires enableVector")
+  require(!enableZvfbfmin || enableVector, "enableZvfbfmin requires enableVector")
+  require(!enableZvfbfwma || enableVector, "enableZvfbfwma requires enableVector")
+  require(!enableZvbb || enableVector, "enableZvbb requires enableVector")
+  require(!enableZvkt || enableVector, "enableZvkt requires enableVector")
   require(!enableHypervisor || enableSupervisor, "enableHypervisor requires enableSupervisor")
   require(Set(0, 4, 16, 32).contains(pmpEntries), "pmpEntries must be 0, 4 (formal), 16, or 32")
   require(Set(1, 2, 4, 8).contains(branchCheckpoints), "branchCheckpoints must be 1, 2, 4, or 8")
@@ -187,9 +217,37 @@ case class DitDahA3Parameter(
 
   val xlen: Int = 64
   val productName: String = "DitDah-A3"
+  def floatingPointBits: Int = if enableD then 64 else if enableF then 32 else 0
+  def enableTranslation: Boolean = enableSupervisor
+  def enableHypervisorMode: Boolean = enableHypervisor
+  def enableDebugMemory: Boolean = false
+  def enableMisaligned: Boolean = true
   def archRegBits: Int = 32 - Integer.numberOfLeadingZeros(archRegs - 1)
   def physRegBits: Int = 32 - Integer.numberOfLeadingZeros(intPrfEntries - 1)
   def fpPhysRegBits: Int = 32 - Integer.numberOfLeadingZeros(fpPrfEntries - 1)
+  def vectorArchRegs: Int = if archRegs == 8 then 8 else 32
+  def vectorPhysRegBits: Int =
+    if vectorPrfEntries <= 1 then 1 else 32 - Integer.numberOfLeadingZeros(vectorPrfEntries - 1)
+  def vectorLanes: Int = if enableVector then vectorDlen / 64 else 0
+  def vectorVlenBytes: Int = if enableVector then vectorVlen / 8 else 0
+  def vectorDlenBytes: Int = if enableVector then vectorDlen / 8 else 0
+  def vectorWordsPerRegPerLane: Int = if enableVector then vectorVlen / vectorDlen else 0
+  def vectorLaneDepth: Int = if enableVector then 32 * vectorWordsPerRegPerLane else 0
+  def vectorLaneAddrBits: Int = if enableVector then Integer.numberOfTrailingZeros(vectorLaneDepth) else 1
+  def vectorVlBits: Int = if enableVector then Integer.numberOfTrailingZeros(vectorVlen) + 1 else 1
+  def vectorVstartBits: Int = if enableVector then Integer.numberOfTrailingZeros(vectorVlen) else 1
+  def vectorClusters: Int = if enableVector then math.max(1, vectorLanes / 4) else 0
+  def vectorLanesPerCluster: Int = if enableVector then math.min(4, vectorLanes) else 0
+  def vectorBeatBits: Int =
+    if enableVector then math.max(1, Integer.numberOfTrailingZeros(math.max(2, vectorWordsPerRegPerLane))) else 1
+  def vectorGroupBeatBits: Int =
+    if enableVector then 3 + Integer.numberOfTrailingZeros(vectorWordsPerRegPerLane) else 1
+  def vectorQueueIdBits: Int =
+    if enableVector then math.max(1, Integer.numberOfTrailingZeros(math.max(2, vectorQueueEntries))) else 1
+  def vectorReadBursts: Boolean = false
+  def vectorMemBytes: Int = if enableVector then vectorMemBits / 8 else 0
+  def vectorVrfBytesPerHart: Int = if enableVector then 32 * vectorVlenBytes else 0
+  def vectorVrfBanksPerLane: Int = if enableVector then 4 else 0
   def robIdxBits: Int = 32 - Integer.numberOfLeadingZeros(robEntries - 1)
   def robPtrBits: Int = robIdxBits + 1
   def ckptIdxBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(branchCheckpoints - 1))
@@ -257,6 +315,7 @@ object DitDahA3Parameter:
     archRegs = 8,
     intPrfEntries = 16,
     fpPrfEntries = 16,
+    vectorPrfEntries = 16,
     robEntries = 8,
     intIqEntries = 4,
     fpIqEntries = 4,
@@ -308,6 +367,19 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "enableZcb" -> writeJs(p.enableZcb),
       "enableZfa" -> writeJs(p.enableZfa),
       "enableZfhmin" -> writeJs(p.enableZfhmin),
+      "enableVector" -> writeJs(p.enableVector),
+      "vectorVlen" -> writeJs(p.vectorVlen),
+      "vectorDlen" -> writeJs(p.vectorDlen),
+      "vectorQueueEntries" -> writeJs(p.vectorQueueEntries),
+      "vectorMemBits" -> writeJs(p.vectorMemBits),
+      "vectorFmaPipes" -> writeJs(p.vectorFmaPipes),
+      "vectorPrfEntries" -> writeJs(p.vectorPrfEntries),
+      "enableZvfhmin" -> writeJs(p.enableZvfhmin),
+      "enableZvfh" -> writeJs(p.enableZvfh),
+      "enableZvfbfmin" -> writeJs(p.enableZvfbfmin),
+      "enableZvfbfwma" -> writeJs(p.enableZvfbfwma),
+      "enableZvbb" -> writeJs(p.enableZvbb),
+      "enableZvkt" -> writeJs(p.enableZvkt),
       "enableSupervisor" -> writeJs(p.enableSupervisor),
       "enableHypervisor" -> writeJs(p.enableHypervisor),
       "pmpEntries" -> writeJs(p.pmpEntries),
@@ -378,6 +450,19 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         enableZcb = get("enableZcb", d.enableZcb),
         enableZfa = get("enableZfa", d.enableZfa),
         enableZfhmin = get("enableZfhmin", d.enableZfhmin),
+        enableVector = get("enableVector", d.enableVector),
+        vectorVlen = get("vectorVlen", d.vectorVlen),
+        vectorDlen = get("vectorDlen", d.vectorDlen),
+        vectorQueueEntries = get("vectorQueueEntries", d.vectorQueueEntries),
+        vectorMemBits = get("vectorMemBits", d.vectorMemBits),
+        vectorFmaPipes = get("vectorFmaPipes", d.vectorFmaPipes),
+        vectorPrfEntries = get("vectorPrfEntries", d.vectorPrfEntries),
+        enableZvfhmin = get("enableZvfhmin", d.enableZvfhmin),
+        enableZvfh = get("enableZvfh", d.enableZvfh),
+        enableZvfbfmin = get("enableZvfbfmin", d.enableZvfbfmin),
+        enableZvfbfwma = get("enableZvfbfwma", d.enableZvfbfwma),
+        enableZvbb = get("enableZvbb", d.enableZvbb),
+        enableZvkt = get("enableZvkt", d.enableZvkt),
         enableSupervisor = get("enableSupervisor", d.enableSupervisor),
         enableHypervisor = get("enableHypervisor", d.enableHypervisor),
         pmpEntries = get("pmpEntries", d.pmpEntries),
