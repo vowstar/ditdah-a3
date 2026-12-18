@@ -29,11 +29,15 @@ FORMAL_UNIT_CONFIG = {
     "tageEntries": 8,
     "rasEntries": 4,
     "ftqEntries": 4,
+    "lqEntries": 4,
+    "sqEntries": 4,
+    "l1DMshrEntries": 2,
+    "enableA": True,
     "physicalAddressBits": 48,
     "virtualAddressBits": 0,
     "axiDataBits": 128,
     "l1IBytes": 0,
-    "l1DBytes": 0,
+    "l1DBytes": 4096,
     "l2CacheBytes": 0,
     "l3CacheBytes": 0,
     "chiInterconnect": False,
@@ -42,12 +46,15 @@ FORMAL_UNIT_CONFIG = {
 }
 
 UNITS = [
-    ("DitDahA3Bpu", 16, "ras_count_in_range"),
-    ("DitDahA3Ftq", 16, "used_count_in_range"),
-    ("DitDahA3Prf", 12, "prf_p0_zero"),
-    ("DitDahA3Rob", 20, "rob_count_bounded"),
-    ("DitDahA3IssueQueue", 20, "iq_count_bounded"),
-    ("DitDahA3Rename", 6, "p0_never_free"),
+    ("DitDahA3Bpu", 16, 16, "ras_count_in_range"),
+    ("DitDahA3Ftq", 16, 16, "used_count_in_range"),
+    ("DitDahA3Prf", 12, 12, "prf_p0_zero"),
+    ("DitDahA3Rob", 20, 20, "rob_count_bounded"),
+    ("DitDahA3IssueQueue", 20, 20, "iq_count_bounded"),
+    ("DitDahA3Rename", 6, 6, "p0_never_free"),
+    ("DitDahA3Lsq", 16, 16, "no_spec_store_mem_req"),
+    ("DitDahA3DCache", 8, 40, "distinct_miss_0_1"),
+    ("DitDahA3Atomic", 16, 20, "amo_trap_clears_res"),
 ]
 
 SYNC_RESET_SV = """\
@@ -83,7 +90,7 @@ def run_sby(
     sby_file = work / f"{top}_{mode}.sby"
     files_block = "\n".join(str(p) for p in all_sv)
     read_names = " ".join(p.name for p in all_sv)
-    options = f"mode {mode}\ndepth {depth}\n"
+    options = f"mode {mode}\ndepth {depth}\nvcd off\n"
     if mode == "prove":
         options += "expect pass\n"
     sby_content = f"""\
@@ -155,7 +162,7 @@ def main() -> int:
         cfg_path = work / "formal_unit.json"
         cfg_path.write_text(json.dumps(FORMAL_UNIT_CONFIG, indent=2) + "\n", encoding="utf-8")
 
-        for top, depth, mut_label in UNITS:
+        for top, prove_depth, cover_depth, mut_label in UNITS:
             unit_dir = work / top
             rtl_dir = unit_dir / "rtl"
             t0 = time.monotonic()
@@ -174,13 +181,13 @@ def main() -> int:
             t_gen = time.monotonic() - t0
 
             prove_sv = collect_unit_sv(rtl_dir, include_cover=False)
-            ok_prove, log_prove, t_prove = run_sby(unit_dir, top, "prove", depth, prove_sv, slang_plugin)
+            ok_prove, log_prove, t_prove = run_sby(unit_dir, top, "prove", prove_depth, prove_sv, slang_plugin)
             if not ok_prove:
                 print(log_prove[-4000:])
                 raise RuntimeError(f"SBY prove FAILED for {top}")
 
             cover_sv = collect_unit_sv(rtl_dir, include_cover=True)
-            ok_cover, log_cover, t_cover = run_sby(unit_dir, top, "cover", depth, cover_sv, slang_plugin)
+            ok_cover, log_cover, t_cover = run_sby(unit_dir, top, "cover", cover_depth, cover_sv, slang_plugin)
             if not ok_cover:
                 print(log_cover[-4000:])
                 raise RuntimeError(f"SBY cover FAILED for {top}")
@@ -205,7 +212,8 @@ def main() -> int:
 
             rec = {
                 "unit": top,
-                "depth": depth,
+                "prove_depth": prove_depth,
+                "cover_depth": cover_depth,
                 "rtl_gen_s": round(t_gen, 3),
                 "prove_s": round(t_prove, 3),
                 "cover_s": round(t_cover, 3),

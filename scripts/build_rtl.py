@@ -24,6 +24,9 @@ TOP_GENERATORS = {
     "DitDahA3Rob": "DitDahA3Rob",
     "DitDahA3IssueQueue": "DitDahA3IssueQueue",
     "DitDahA3Prf": "DitDahA3Prf",
+    "DitDahA3Lsq": "DitDahA3Lsq",
+    "DitDahA3DCache": "DitDahA3DCache",
+    "DitDahA3Atomic": "DitDahA3Atomic",
 }
 
 

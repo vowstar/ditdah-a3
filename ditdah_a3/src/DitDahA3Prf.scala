@@ -18,8 +18,8 @@ class DitDahA3PrfIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
 
-  val readAddr = Flipped(Vec(8, UInt(parameter.physRegBits)))
-  val readData = Aligned(Vec(8, UInt(64)))
+  val readAddr = Flipped(Vec(10, UInt(parameter.physRegBits)))
+  val readData = Aligned(Vec(10, UInt(64)))
 
   val write = Flipped(Vec(4, new PrfWritePort(parameter.physRegBits)))
 
@@ -54,7 +54,7 @@ object DitDahA3Prf extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val ready = Seq.tabulate(n)(_ => RegInit(true.B))
 
     // Balanced binary OR-tree read muxes; p0 is hardwired zero.
-    for port <- 0 until 8 do
+    for port <- 0 until 10 do
       val addr = io.readAddr(port)
       val terms = (1 until n).map { p =>
         val hit = addr === p.U(pb)
@@ -101,7 +101,7 @@ object DitDahA3Prf extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     DitDahA3Formal.safety(parameter) {
       DitDahA3Formal.assertActive(regs(0) === 0.U(64), "prf_p0_zero")
       DitDahA3Formal.assertActive(io.readyMask(0), "prf_p0_always_ready")
-      for port <- 0 until 8 do
+      for port <- 0 until 10 do
         DitDahA3Formal.assertActive((io.readAddr(port) =/= 0.U(pb)) | (io.readData(port) === 0.U(64)), s"prf_read_p0_zero_$port")
       val allReady = (0 until n).map[Referable[Bool]](p => io.readyMask(p)).reduce(_ & _)
       DitDahA3Formal.assertActive(!prevFlushAll | allReady, "prf_flush_all_ready")

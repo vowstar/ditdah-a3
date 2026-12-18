@@ -7,7 +7,13 @@ import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 
-class IqEntryPayload(physBits: Int, robPtrBits: Int, ckptIdxBits: Int, ftqPtrBits: Int) extends Bundle:
+class IqEntryPayload(
+  physBits: Int,
+  robPtrBits: Int,
+  ckptIdxBits: Int,
+  ftqPtrBits: Int,
+  lsuIdxBits: Int = 4
+) extends Bundle:
   val robPtr       = Aligned(UInt(robPtrBits))
   val pc           = Aligned(UInt(64))
   val insnLen2     = Aligned(Bool())
@@ -22,6 +28,10 @@ class IqEntryPayload(physBits: Int, robPtrBits: Int, ckptIdxBits: Int, ftqPtrBit
   val predTarget   = Aligned(UInt(64))
   val ckptId       = Aligned(UInt(ckptIdxBits))
   val ftqPtr       = Aligned(UInt(ftqPtrBits))
+  val isStore      = Aligned(Bool())
+  val memSize      = Aligned(UInt(2))
+  val memUnsigned  = Aligned(Bool())
+  val lsuIdx       = Aligned(UInt(lsuIdxBits))
   val prs1         = Aligned(UInt(physBits))
   val prs2         = Aligned(UInt(physBits))
   val rdy1         = Aligned(Bool())
@@ -40,8 +50,10 @@ class DitDahA3IssueQueueIO(parameter: DitDahA3Parameter) extends HWBundle(parame
 
   val inOrderOnly = Flipped(Bool())
 
+  private val lsuIdxB = math.max(parameter.lqIdxBits, parameter.sqIdxBits)
+
   val enqValid = Flipped(Vec(2, Bool()))
-  val enqBits  = Flipped(Vec(2, new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits)))
+  val enqBits  = Flipped(Vec(2, new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits, lsuIdxB)))
   val enqFire  = Flipped(Bool())
   val canEnq   = Aligned(Bool())
 
@@ -52,7 +64,7 @@ class DitDahA3IssueQueueIO(parameter: DitDahA3Parameter) extends HWBundle(parame
   val robHead      = Flipped(UInt(parameter.robPtrBits))
   val squashRobPtr = Flipped(UInt(parameter.robPtrBits))
 
-  val issue = Aligned(new Decoupled(new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits)))
+  val issue = Aligned(new Decoupled(new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits, lsuIdxB)))
 
 @generator
 object DitDahA3IssueQueue
@@ -69,11 +81,12 @@ object DitDahA3IssueQueue
     val rpb   = parameter.robPtrBits
     val cb    = parameter.ckptIdxBits
     val fb    = parameter.ftqPtrBits
+    val lb    = math.max(parameter.lqIdxBits, parameter.sqIdxBits)
     val cntB  = 32 - Integer.numberOfLeadingZeros(depth)
     val idxB  = math.max(1, 32 - Integer.numberOfLeadingZeros(depth - 1))
 
     val validArr = Seq.fill(depth)(RegInit(false.B))
-    val payload  = Seq.fill(depth)(Reg(new IqEntryPayload(pb, rpb, cb, fb)))
+    val payload  = Seq.fill(depth)(Reg(new IqEntryPayload(pb, rpb, cb, fb, lb)))
     val count    = RegInit(0.U(cntB))
 
     def cdbHit(preg: Referable[UInt])(using org.llvm.mlir.scalalib.capi.ir.Block): Referable[Bool] =
@@ -104,7 +117,7 @@ object DitDahA3IssueQueue
       }
 
     io.issue.valid := selValid & !io.flush & !io.branchSquash
-    val selBits = Wire(new IqEntryPayload(pb, rpb, cb, fb))
+    val selBits = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb))
     selBits :<= payload(0)
     for i <- 0 until depth do
       when(selIdx === i.U(idxB)) { selBits :<= payload(i) }
@@ -115,7 +128,7 @@ object DitDahA3IssueQueue
 
     // Compact up to 2 incoming enqueues with same-cycle CDB wakeup snooping.
     def snoopEntry(in: Referable[IqEntryPayload]): Referable[IqEntryPayload] =
-      val out = Wire(new IqEntryPayload(pb, rpb, cb, fb))
+      val out = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb))
       out :<= in
       out.rdy1 := in.rdy1 | (in.prs1 === 0.U(pb)) | cdbHit(in.prs1)
       out.rdy2 := in.rdy2 | (in.prs2 === 0.U(pb)) | cdbHit(in.prs2)
@@ -123,7 +136,7 @@ object DitDahA3IssueQueue
 
     val enq0Snooped = snoopEntry(io.enqBits(0))
     val enq1Snooped = snoopEntry(io.enqBits(1))
-    val pack0 = Wire(new IqEntryPayload(pb, rpb, cb, fb))
+    val pack0 = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb))
     pack0 :<= io.enqValid(0).?(enq0Snooped, enq1Snooped)
     val pack1 = enq1Snooped
 

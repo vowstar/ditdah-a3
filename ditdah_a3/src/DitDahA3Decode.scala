@@ -67,6 +67,9 @@ class DecodedUop(ftqPtrBits: Int = 5) extends Bundle:
   val ftqEnd       = Aligned(Bool())
   val isLoad       = Aligned(Bool())
   val isStore      = Aligned(Bool())
+  val isFence      = Aligned(Bool())
+  val isAtomic     = Aligned(Bool())
+  val amoOp        = Aligned(UInt(5))
   val memSize      = Aligned(UInt(2))
   val memUnsigned  = Aligned(Bool())
   val isSys        = Aligned(Bool())
@@ -96,7 +99,8 @@ object DitDahA3Decode:
     fetchFault: Referable[Bool],
     rawInsn: Option[Referable[UInt]] = None,
     insnLen2: Option[Referable[Bool]] = None,
-    ftqPtrBits: Int = 5
+    ftqPtrBits: Int = 5,
+    enableA: Boolean = false
   )(using
     Arena, Context, Block, InstanceContext
   ): Referable[DecodedUop] =
@@ -152,7 +156,18 @@ object DitDahA3Decode:
     val isEcall  = insn === 0x00000073.U(32)
     val isEbreak = insn === 0x00100073.U(32)
 
-    val knownValid = isLui | isAuipc | isJal | isJalr | isBranch | isLoad | isStore |
+    val amoFunct5 = b.bits(31, 27)
+    val amoWidthOk = (funct3 === 2.B(3)) | (funct3 === 3.B(3))
+    val amoOpValid =
+      (amoFunct5 === 0x00.B(5)) | (amoFunct5 === 0x01.B(5)) |
+      ((amoFunct5 === 0x02.B(5)) & (rs2 === 0.U(5))) | (amoFunct5 === 0x03.B(5)) |
+      (amoFunct5 === 0x04.B(5)) | (amoFunct5 === 0x08.B(5)) | (amoFunct5 === 0x0c.B(5)) |
+      (amoFunct5 === 0x10.B(5)) | (amoFunct5 === 0x14.B(5)) |
+      (amoFunct5 === 0x18.B(5)) | (amoFunct5 === 0x1c.B(5))
+    val isAtomic = enableA.B & (opcode === 0x2f.B(7)) & amoWidthOk & amoOpValid
+    val isLr     = isAtomic & (amoFunct5 === 0x02.B(5))
+
+    val knownValid = isLui | isAuipc | isJal | isJalr | isBranch | isLoad | isStore | isAtomic |
       isOpImm | isOpImm32 | isOp | isOp32 | isFence | isEcall | isEbreak
 
     val isIllegal = !fetchFault & !knownValid
@@ -192,7 +207,7 @@ object DitDahA3Decode:
     uop.execUnit := DitDahA3Op.UnitAlu.U(2)
     when(isLoad | isStore) { uop.execUnit := DitDahA3Op.UnitLsu.U(2) }
     when(isJal | isJalr | isBranch) { uop.execUnit := DitDahA3Op.UnitBr.U(2) }
-    when(isTrap | isFence) { uop.execUnit := DitDahA3Op.UnitSys.U(2) }
+    when(isTrap | isFence | isAtomic) { uop.execUnit := DitDahA3Op.UnitSys.U(2) }
 
     uop.aluOp := isLui.?(DitDahA3Op.AluCopyB.U(4), isAuipc.?(DitDahA3Op.AluAddPc.U(4), aluFromF3))
     uop.isWord := isOpImm32 | isOp32
@@ -208,15 +223,18 @@ object DitDahA3Decode:
     uop.predTarget   := 0.U(64)
     uop.ftqPtr       := 0.U(ftqPtrBits)
     uop.ftqEnd       := false.B
-    uop.isLoad       := !isTrap & isLoad
-    uop.isStore  := !isTrap & isStore
-    uop.memSize  := funct3.bits(1, 0).asUInt
+    uop.isLoad      := !isTrap & isLoad
+    uop.isStore     := !isTrap & isStore
+    uop.isFence     := !isTrap & isFence
+    uop.isAtomic    := !isTrap & isAtomic
+    uop.amoOp       := amoFunct5.asUInt
+    uop.memSize     := funct3.bits(1, 0).asUInt
     uop.memUnsigned := funct3.bit(2)
-    uop.isSys := isTrap | isFence
+    uop.isSys       := isTrap | isFence
 
-    val rawUsesRs1 = !isTrap & (isJalr | isBranch | isLoad | isStore | isOpImm | isOpImm32 | isOp | isOp32)
-    val rawUsesRs2 = !isTrap & (isBranch | isStore | isOp | isOp32)
-    val rawWritesRd = !isTrap & (isLui | isAuipc | isJal | isJalr | isLoad | isOpImm | isOpImm32 | isOp | isOp32) & (rd =/= 0.U(5))
+    val rawUsesRs1 = !isTrap & (isJalr | isBranch | isLoad | isStore | isAtomic | isOpImm | isOpImm32 | isOp | isOp32)
+    val rawUsesRs2 = !isTrap & (isBranch | isStore | (isAtomic & !isLr) | isOp | isOp32)
+    val rawWritesRd = !isTrap & (isLui | isAuipc | isJal | isJalr | isLoad | isAtomic | isOpImm | isOpImm32 | isOp | isOp32) & (rd =/= 0.U(5))
 
     uop.rs1 := rawUsesRs1.?(rs1, 0.U(5))
     uop.rs2 := rawUsesRs2.?(rs2, 0.U(5))

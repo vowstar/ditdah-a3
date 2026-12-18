@@ -153,12 +153,22 @@ class CommitEvent:
 class Rv64iModel:
     """Cycle-independent RV64IC reference model matching DitDah-A3 bare-memory contract."""
 
-    def __init__(self, mem_size: int = 1048576, reset_vector: int = 0, enable_c: bool = True) -> None:
+    def __init__(
+        self,
+        mem_size: int = 1048576,
+        reset_vector: int = 0,
+        enable_c: bool = True,
+        enable_a: bool = False,
+    ) -> None:
         self.mem_size = mem_size
         self.mem = bytearray(mem_size)
         self.regs = [0] * 32
         self.pc = reset_vector
         self.enable_c = enable_c
+        self.enable_a = enable_a
+        self.res_valid = False
+        self.res_addr = 0
+        self.res_size = 0
         self.order = 0
         self.trapped = False
 
@@ -295,7 +305,63 @@ class Rv64iModel:
                 trap, cause, tval = 1, 7, addr
             else:
                 self._write_bytes(addr, nbytes, v2)
+                if self.res_valid and (addr >> 3) == (self.res_addr >> 3):
+                    self.res_valid = False
                 mem_valid, mem_write, mem_addr, mem_mask, mem_data = 1, 1, addr, (1 << nbytes) - 1, v2
+        elif self.enable_a and opcode == 0x2F and f3 in (2, 3):  # RV64A LR/SC/AMO
+            f5 = (insn >> 27) & 0x1F
+            nbytes = 4 if f3 == 2 else 8
+            is_lr = f5 == 0x02
+            is_sc = f5 == 0x03
+            valid_amo = f5 in (0x00, 0x01, 0x03, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C) or (is_lr and rs2 == 0)
+            if not valid_amo:
+                trap, cause, tval = 1, 2, raw_insn
+            else:
+                addr = u64(v1)
+                if addr & (nbytes - 1):
+                    trap, cause, tval = 1, (4 if is_lr else 6), addr
+                elif not self._in_range(addr, nbytes):
+                    trap, cause, tval = 1, (5 if is_lr else 7), addr
+                elif is_lr:
+                    raw = self._read_bytes(addr, nbytes)
+                    val = sext32_u64(raw) if nbytes == 4 else u64(raw)
+                    rd_write = 1 if rd else 0
+                    self.res_valid = True
+                    self.res_addr = addr
+                    self.res_size = nbytes
+                    mem_valid, mem_write, mem_addr, mem_mask, mem_data = 1, 0, addr, (1 << nbytes) - 1, val
+                elif is_sc:
+                    ok = self.res_valid and addr == self.res_addr and nbytes == self.res_size
+                    self.res_valid = False
+                    if ok:
+                        self._write_bytes(addr, nbytes, v2)
+                        val = 0
+                        mem_valid, mem_write, mem_addr, mem_mask, mem_data = 1, 1, addr, (1 << nbytes) - 1, v2
+                    else:
+                        val = 1
+                    rd_write = 1 if rd else 0
+                else:
+                    raw = self._read_bytes(addr, nbytes)
+                    old_u = (raw & MASK32) if nbytes == 4 else u64(raw)
+                    old_s = sext(old_u, 32) if nbytes == 4 else s64(old_u)
+                    src_u = (v2 & MASK32) if nbytes == 4 else u64(v2)
+                    src_s = sext(src_u, 32) if nbytes == 4 else s64(src_u)
+                    if f5 == 0x01: new_u = src_u
+                    elif f5 == 0x00: new_u = old_u + src_u
+                    elif f5 == 0x04: new_u = old_u ^ src_u
+                    elif f5 == 0x0C: new_u = old_u & src_u
+                    elif f5 == 0x08: new_u = old_u | src_u
+                    elif f5 == 0x10: new_u = old_u if old_s < src_s else src_u
+                    elif f5 == 0x14: new_u = old_u if old_s > src_s else src_u
+                    elif f5 == 0x18: new_u = old_u if old_u < src_u else src_u
+                    else: new_u = old_u if old_u > src_u else src_u
+                    new_u = (new_u & MASK32) if nbytes == 4 else u64(new_u)
+                    self._write_bytes(addr, nbytes, new_u)
+                    if self.res_valid and (addr >> 3) == (self.res_addr >> 3):
+                        self.res_valid = False
+                    val = sext32_u64(old_u) if nbytes == 4 else old_u
+                    rd_write = 1 if rd else 0
+                    mem_valid, mem_write, mem_addr, mem_mask, mem_data = 1, 1, addr, (1 << nbytes) - 1, new_u
         elif opcode == 0x13 and (f3 not in (1, 5) or (f3 == 1 and f6 == 0) or (f3 == 5 and f6 in (0, 0x10))):
             sh = rs2 | ((f7 & 1) << 5)
             if f3 == 0: val = u64(v1 + imm_i)
@@ -348,6 +414,7 @@ class Rv64iModel:
             val = 0
         if trap:
             self.trapped = True
+            self.res_valid = False
             rd_write = 0
             val = 0
         else:

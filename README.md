@@ -4,9 +4,9 @@ DitDah-A3 is a configurable 4-wide out-of-order superscalar RV64 application pro
 
 ## Architecture
 
-- **Frontend and decode**: 4-wide fetch and decode with alignment masking (expanding to decoupled branch prediction and RVC support).
-- **Out-of-order engine**: 4-wide register rename with speculative and architectural map tables, branch checkpoints, free-list conservation, distributed age-ordered issue queues, balanced multi-port physical register file, and configurable 32- to 128-entry reorder buffer.
-- **Execution and memory**: 4-wide integer execution (`ALU0`, `ALU1`, `BRU`) plus non-speculative head-of-ROB load/store over AXI4 in the initial executable baseline, scaling to out-of-order LSQ, non-blocking caches, `Sv48`/`Sv48x4` virtual memory, `RVA23S64` vector pipes, and 1–16 core CHI-E coherence.
+- **Frontend and decode**: Decoupled BTB/TAGE/RAS branch predictor, FTQ, and 4-wide mixed RV64C/RV64I fetch/decode with 16-byte straddle handling.
+- **Out-of-order engine**: 4-wide register rename with speculative and architectural map tables, multi-branch checkpoints, free-list conservation, distributed age-ordered issue queues, 10R4W physical register file, and configurable 32- to 128-entry reorder buffer.
+- **Execution and memory**: Out-of-order integer (`ALU0`, `ALU1`, `BRU`) and dual-AGU load/store pipelines, speculative load/store queue with store-to-load forwarding and memory-order violation replay, non-blocking 4-way writeback L1D cache with MSHRs, and RV64A atomics over AXI4, scaling to FP/RVV 1.0, `Sv48`/`Sv48x4` virtual memory, and 1–16 core CHI-E coherence.
 - **Verification layers**: Separate `DV` retirement probe layer for online commit-order checking and dual-engine `Formal` (`Assume`, `Safety`, `Liveness`, `Cover`) layers stripped from production RTL under `--no-trace --no-formal-layers`.
 
 ## Quick Start

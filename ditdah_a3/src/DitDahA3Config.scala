@@ -28,7 +28,9 @@ object DitDahA3Config:
     upickle.default.read[DitDahA3Parameter](payload)
 
   def document(p: DitDahA3Parameter): ujson.Value =
-    val exts = Seq("I") ++ (if p.enableC then Seq("C") else Seq.empty)
+    val exts = Seq("I") ++
+      (if p.enableA then Seq("A") else Seq.empty) ++
+      (if p.enableC then Seq("C") else Seq.empty)
     ujson.Obj(
       "product" -> p.productName,
       "schemaVersion" -> 1,
@@ -51,6 +53,10 @@ object DitDahA3Config:
         "tageEntries" -> p.tageEntries,
         "rasEntries" -> p.rasEntries,
         "ftqEntries" -> p.ftqEntries,
+        "lqEntries" -> p.lqEntries,
+        "sqEntries" -> p.sqEntries,
+        "l1DBytes" -> p.l1DBytes,
+        "l1DMshrEntries" -> p.l1DMshrEntries,
         "enableTrace" -> p.enableTrace,
         "enableFormalLayers" -> p.enableFormalLayers,
         "isaComplete" -> false
@@ -105,6 +111,10 @@ object DitDahA3Config:
     rejects { DitDahA3Parameter(enableC = false, resetVector = BigInt(2)); () }
     rejects { DitDahA3Parameter(btbEntries = 12); () }
     rejects { DitDahA3Parameter(ftqEntries = 3); () }
+    rejects { DitDahA3Parameter(lqEntries = 3); () }
+    rejects { DitDahA3Parameter(sqEntries = 5); () }
+    rejects { DitDahA3Parameter(l1DMshrEntries = 3); () }
+    rejects { DitDahA3Parameter(l1DBytes = 8192); () }
     rejects { parameter(ujson.Obj("unknownField" -> 1)); () }
     println("DitDah-A3 configuration contracts passed")
 

@@ -18,6 +18,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "test"))
 
+import amo_stress_gen as amo_gen
+import lsu_stress_gen as lsu_gen
 import rv64i_model as rv
 import rvc_helpers as rvc
 
@@ -150,11 +152,26 @@ SIM_CPP = r"""
 struct ReadTxn {
   uint64_t addr;
   uint8_t id;
+  uint8_t len;
+  uint8_t beat;
   uint64_t ready_cycle;
+};
+
+struct WriteAddrTxn {
+  uint64_t addr;
+  uint8_t id;
+  uint8_t len;
+};
+
+struct WriteBeat {
+  uint32_t data[4];
+  uint16_t strb;
+  bool last;
 };
 
 struct WriteResp {
   uint8_t id;
+  uint8_t resp;
   uint64_t ready_cycle;
 };
 
@@ -224,13 +241,11 @@ int main(int argc, char **argv) {
   dut->reset = 0;
 
   std::deque<ReadTxn> rd_q;
+  std::deque<WriteAddrTxn> aw_q;
+  std::deque<WriteBeat> w_q;
   std::deque<WriteResp> b_q;
-  bool have_aw = false;
-  bool have_w = false;
-  uint64_t aw_addr = 0;
-  uint8_t aw_id = 0;
-  uint32_t w_data[4] = {0, 0, 0, 0};
-  uint16_t w_strb = 0;
+  uint8_t cur_w_beat = 0;
+  uint8_t cur_w_resp = 0;
 
   uint64_t total_retired = 0;
   uint64_t max_retire_width = 0;
@@ -240,9 +255,9 @@ int main(int argc, char **argv) {
 
   for (uint64_t cyc = 0; cyc < max_cycles; ++cyc) {
     // Drive combinational AXI slave ready/valid before posedge.
-    bool ar_rdy = (rd_q.size() < 2) && ((latency_mode == 0) || ((cyc % 3) != 1));
-    bool aw_rdy = (!have_aw) && ((latency_mode == 0) || ((cyc % 4) != 2));
-    bool w_rdy  = (!have_w)  && ((latency_mode == 0) || ((cyc % 5) != 3));
+    bool ar_rdy = (rd_q.size() < 16) && ((latency_mode == 0) || ((cyc % 3) != 1));
+    bool aw_rdy = (aw_q.size() < 4)  && ((latency_mode == 0) || ((cyc % 4) != 2));
+    bool w_rdy  = (w_q.size() < 16)  && ((latency_mode == 0) || ((cyc % 5) != 3));
     dut->axi_ar_ready = ar_rdy ? 1 : 0;
     dut->axi_aw_ready = aw_rdy ? 1 : 0;
     dut->axi_w_ready  = w_rdy  ? 1 : 0;
@@ -250,8 +265,8 @@ int main(int argc, char **argv) {
     if (!rd_q.empty() && rd_q.front().ready_cycle <= cyc) {
       dut->axi_r_valid = 1;
       dut->axi_r_bits_id = rd_q.front().id;
-      dut->axi_r_bits_last = 1;
-      uint64_t a = rd_q.front().addr & ~0xFULL;
+      dut->axi_r_bits_last = (rd_q.front().beat == rd_q.front().len) ? 1 : 0;
+      uint64_t a = (rd_q.front().addr & ~0xFULL) + uint64_t(rd_q.front().beat) * 16ULL;
       if (a + 16 <= MEM_SIZE) {
         dut->axi_r_bits_resp = 0;
         for (int k = 0; k < 4; ++k) {
@@ -270,7 +285,7 @@ int main(int argc, char **argv) {
     if (!b_q.empty() && b_q.front().ready_cycle <= cyc) {
       dut->axi_b_valid = 1;
       dut->axi_b_bits_id = b_q.front().id;
-      dut->axi_b_bits_resp = 0;
+      dut->axi_b_bits_resp = b_q.front().resp;
     } else {
       dut->axi_b_valid = 0;
     }
@@ -334,38 +349,51 @@ int main(int argc, char **argv) {
 
     uint64_t sampled_ar_addr = dut->axi_ar_bits_addr;
     uint8_t sampled_ar_id = dut->axi_ar_bits_id;
+    uint8_t sampled_ar_len = dut->axi_ar_bits_len;
     uint64_t sampled_aw_addr = dut->axi_aw_bits_addr;
     uint8_t sampled_aw_id = dut->axi_aw_bits_id;
-    uint32_t sampled_w_data[4];
-    for (int k = 0; k < 4; ++k) sampled_w_data[k] = dut->axi_w_bits_data[k];
-    uint16_t sampled_w_strb = dut->axi_w_bits_strb;
+    uint8_t sampled_aw_len = dut->axi_aw_bits_len;
+    WriteBeat sampled_w{};
+    for (int k = 0; k < 4; ++k) sampled_w.data[k] = dut->axi_w_bits_data[k];
+    sampled_w.strb = dut->axi_w_bits_strb;
+    sampled_w.last = dut->axi_w_bits_last != 0;
 
     // Posedge
     dut->clock = 1;
     dut->eval();
 
-    if (r_fire) rd_q.pop_front();
-    if (ar_fire) rd_q.push_back({sampled_ar_addr, sampled_ar_id, cyc + lat});
-    if (b_fire) b_q.pop_front();
-    if (aw_fire) { have_aw = true; aw_addr = sampled_aw_addr; aw_id = sampled_aw_id; }
-    if (w_fire) {
-      have_w = true;
-      for (int k = 0; k < 4; ++k) w_data[k] = sampled_w_data[k];
-      w_strb = sampled_w_strb;
+    if (r_fire) {
+      if (rd_q.front().beat == rd_q.front().len) {
+        rd_q.pop_front();
+      } else {
+        rd_q.front().beat++;
+      }
     }
-    if (have_aw && have_w) {
-      uint64_t a = aw_addr & ~0xFULL;
+    if (ar_fire) rd_q.push_back({sampled_ar_addr, sampled_ar_id, sampled_ar_len, 0, cyc + lat});
+    if (b_fire) b_q.pop_front();
+    if (aw_fire) aw_q.push_back({sampled_aw_addr, sampled_aw_id, sampled_aw_len});
+    if (w_fire) w_q.push_back(sampled_w);
+    while (!aw_q.empty() && !w_q.empty()) {
+      WriteBeat wb = w_q.front();
+      w_q.pop_front();
+      uint64_t a = (aw_q.front().addr & ~0xFULL) + uint64_t(cur_w_beat) * 16ULL;
       if (a + 16 <= MEM_SIZE) {
         for (int b = 0; b < 16; ++b) {
-          if ((w_strb >> b) & 1u) {
-            uint8_t byte_val = (w_data[b / 4] >> ((b % 4) * 8)) & 0xFFu;
+          if ((wb.strb >> b) & 1u) {
+            uint8_t byte_val = (wb.data[b / 4] >> ((b % 4) * 8)) & 0xFFu;
             mem[a + b] = byte_val;
           }
         }
+      } else {
+        cur_w_resp = 2;
       }
-      b_q.push_back({aw_id, cyc + lat});
-      have_aw = false;
-      have_w = false;
+      cur_w_beat++;
+      if (wb.last || cur_w_beat > aw_q.front().len) {
+        b_q.push_back({aw_q.front().id, cur_w_resp, cyc + lat});
+        aw_q.pop_front();
+        cur_w_beat = 0;
+        cur_w_resp = 0;
+      }
     }
 
     if (!saw_trap) active_cycles = cyc + 1;
@@ -843,6 +871,7 @@ def main() -> int:
             [
                 "verilator", "--cc", "--exe", "--build", "-j", "4",
                 "--top-module", "DitDahA3Tb",
+                "-O1", "-CFLAGS", "-O1",
                 "-Wno-WIDTH", "-Wno-UNUSED", "-Wno-UNOPTFLAT", "-Wno-DECLFILENAME",
                 "-I" + str(rtl_dir / "dv"),
                 *sv_files, *dv_files, str(tb_sv), str(sim_cpp),
@@ -858,17 +887,41 @@ def main() -> int:
         report["compile_s"] = round(t_compile, 3)
 
         progs = build_programs()
+        extra_meta: dict[str, tuple[dict[int, int], int, int]] = {}
+        for name, code_bytes, init_mem, exp_cause, min_ret in lsu_gen.generate_all():
+            lat = 1 if name in ("speculative_load_violation_rollback", "random_ooo_lsu_stress") else 0
+            progs[name] = (code_bytes, lat)
+            extra_meta[name] = (init_mem, exp_cause, min_ret)
+        for name, code_bytes, init_mem, exp_cause, min_ret in amo_gen.generate_programs(include_fault_variants=True):
+            lat = 1 if name == "rv64a_amo_with_speculative_lsu" else 0
+            progs[name] = (code_bytes, lat)
+            extra_meta[name] = (init_mem, exp_cause, min_ret)
+
         sample_dut_trace: list[dict] | None = None
         sample_ref_trace: list[rv.CommitEvent] | None = None
 
         for name, (prog_bytes, lat_mode) in progs.items():
             bin_path = work / f"{name}.bin"
             trace_path = work / f"{name}.jsonl"
-            bin_path.write_bytes(prog_bytes)
+            init_mem, exp_cause, min_ret = extra_meta.get(name, ({}, -1, 0))
+            if init_mem:
+                end_addr = len(prog_bytes)
+                for addr, val in init_mem.items():
+                    end_addr = max(end_addr, addr + (len(val) if isinstance(val, (bytes, bytearray)) else 1))
+                img = bytearray(end_addr)
+                img[:len(prog_bytes)] = prog_bytes
+                for addr, val in init_mem.items():
+                    if isinstance(val, (bytes, bytearray)):
+                        img[addr:addr + len(val)] = val
+                    else:
+                        img[addr] = val & 0xFF
+                bin_path.write_bytes(bytes(img))
+            else:
+                bin_path.write_bytes(prog_bytes)
 
             ts = time.monotonic()
             proc = subprocess.run(
-                [str(sim_bin), str(bin_path), str(trace_path), "20000", str(lat_mode)],
+                [str(sim_bin), str(bin_path), str(trace_path), "200000", str(lat_mode)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -877,13 +930,21 @@ def main() -> int:
             stats = json.loads(proc.stdout.strip().splitlines()[-1])
 
             tc = time.monotonic()
-            model = rv.Rv64iModel(enable_c=True)
+            model = rv.Rv64iModel(enable_c=True, enable_a=True)
             model.load_bytes(0, prog_bytes)
-            ref_events = model.run_until_trap()
+            for addr, val in init_mem.items():
+                if isinstance(val, (bytes, bytearray)):
+                    model.mem[addr:addr + len(val)] = val
+                else:
+                    model.mem[addr] = val & 0xFF
+            ref_events = model.run_until_trap(max_steps=100000)
             dut_events = [json.loads(line) for line in trace_path.read_text().splitlines() if line.strip()]
             compare_traces(name, dut_events, ref_events)
             t_chk = time.monotonic() - tc
 
+            if exp_cause >= 0:
+                assert ref_events[-1].cause == exp_cause, f"[{name}] expected cause {exp_cause}, got {ref_events[-1].cause}"
+                assert len(ref_events) >= min_ret, f"[{name}] expected >= {min_ret} retired, got {len(ref_events)}"
             if name == "ilp_wide_retire":
                 assert stats["max_retire_width"] == 4, f"Expected 4-wide retire, got {stats['max_retire_width']}"
                 assert stats["ipc"] > 1.0, f"Expected IPC > 1.0 on ILP benchmark, got {stats['ipc']}"

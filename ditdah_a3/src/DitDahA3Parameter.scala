@@ -66,11 +66,15 @@ case class DitDahA3Parameter(
   tageEntries: Int = 64,
   rasEntries: Int = 8,
   ftqEntries: Int = 16,
+  lqEntries: Int = 16,
+  sqEntries: Int = 16,
+  l1DMshrEntries: Int = 4,
+  enableA: Boolean = true,
   physicalAddressBits: Int = 48,
   virtualAddressBits: Int = 0,
   axiDataBits: Int = 128,
   l1IBytes: Int = 0,
-  l1DBytes: Int = 0,
+  l1DBytes: Int = 32768,
   l2CacheBytes: Int = 0,
   l3CacheBytes: Int = 0,
   chiInterconnect: Boolean = false,
@@ -78,7 +82,9 @@ case class DitDahA3Parameter(
   externalChiMode: String = "None",
   enableTrace: Boolean = false,
   enableFormalLayers: Boolean = false,
-  memoryRegions: Seq[MemoryRegion] = Seq(MemoryRegion(base = BigInt(0), size = BigInt(1048576)))
+  memoryRegions: Seq[MemoryRegion] = Seq(
+    MemoryRegion(base = BigInt(0), size = BigInt(1048576), atomic = true, dataCacheable = true)
+  )
 ) extends Parameter:
   private def isPow2(v: Int): Boolean = v > 0 && (v & (v - 1)) == 0
 
@@ -96,11 +102,14 @@ case class DitDahA3Parameter(
   require(Set(8, 16, 32, 64, 128, 256).contains(tageEntries), "tageEntries must be a power of two between 8 and 256")
   require(Set(4, 8, 16).contains(rasEntries), "rasEntries must be 4, 8, or 16")
   require(Set(4, 8, 16, 32).contains(ftqEntries), "ftqEntries must be 4, 8, 16, or 32")
+  require(Set(4, 8, 16, 32, 64).contains(lqEntries), "lqEntries must be 4, 8, 16, 32, or 64")
+  require(Set(4, 8, 16, 32).contains(sqEntries), "sqEntries must be 4, 8, 16, or 32")
+  require(Set(2, 4, 8).contains(l1DMshrEntries), "l1DMshrEntries must be 2, 4, or 8")
   require(physicalAddressBits >= 32 && physicalAddressBits <= 56, "physicalAddressBits must be between 32 and 56")
   require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must be 0, 39, or 48")
   require(Set(64, 128, 256).contains(axiDataBits), "axiDataBits must be 64, 128, or 256")
   require(l1IBytes == 0 || Set(32768, 65536).contains(l1IBytes), "l1IBytes must be 0, 32768, or 65536")
-  require(l1DBytes == 0 || Set(32768, 65536).contains(l1DBytes), "l1DBytes must be 0, 32768, or 65536")
+  require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes), "l1DBytes must be 0, 4096, 32768, or 65536")
   require(l2CacheBytes == 0 || Set(131072, 262144, 524288).contains(l2CacheBytes),
     "l2CacheBytes must be 0, 131072, 262144, or 524288")
   require(l3CacheBytes == 0 || (isPow2(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 8388608),
@@ -133,14 +142,24 @@ case class DitDahA3Parameter(
   def rasIdxBits: Int  = 32 - Integer.numberOfLeadingZeros(rasEntries - 1)
   def ftqIdxBits: Int  = 32 - Integer.numberOfLeadingZeros(ftqEntries - 1)
   def ftqPtrBits: Int  = ftqIdxBits + 1
+  def lqIdxBits: Int   = 32 - Integer.numberOfLeadingZeros(lqEntries - 1)
+  def lqPtrBits: Int   = lqIdxBits + 1
+  def sqIdxBits: Int   = 32 - Integer.numberOfLeadingZeros(sqEntries - 1)
+  def sqPtrBits: Int   = sqIdxBits + 1
+  def mshrIdxBits: Int = 32 - Integer.numberOfLeadingZeros(l1DMshrEntries - 1)
+  val l1DWays: Int     = 4
+  val cacheLineBytes: Int = 64
+  def l1DSets: Int     = if l1DBytes == 0 then 0 else l1DBytes / (l1DWays * cacheLineBytes)
   val ghrBits: Int     = 12
   def axiIdBits: Int   = 2
 
   def validateRtl(): Unit =
     require(hartCount == 1, "Current RTL baseline supports hartCount == 1")
     require(virtualAddressBits == 0, "Current RTL baseline supports Bare translation only")
-    require(l1IBytes == 0 && l1DBytes == 0 && l2CacheBytes == 0 && l3CacheBytes == 0,
-      "Current RTL baseline supports uncached AXI4 memory only")
+    require(l1IBytes == 0 && l2CacheBytes == 0 && l3CacheBytes == 0,
+      "Current RTL baseline supports uncached L1I/L2/L3 only")
+    require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes),
+      "l1DBytes must be 0, 4096, 32768, or 65536")
     require(!chiInterconnect, "CHI interconnect is scheduled for multi-core integration")
     require(axiDataBits == 128, "Current RTL baseline requires axiDataBits == 128 for 4-wide fetch")
     memoryRegions.filter(_.executable).foreach { r =>
@@ -164,6 +183,10 @@ object DitDahA3Parameter:
     tageEntries = 8,
     rasEntries = 4,
     ftqEntries = 4,
+    lqEntries = 4,
+    sqEntries = 4,
+    l1DMshrEntries = 2,
+    l1DBytes = 4096,
     enableFormalLayers = true
   )
 
@@ -188,6 +211,10 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "tageEntries" -> writeJs(p.tageEntries),
       "rasEntries" -> writeJs(p.rasEntries),
       "ftqEntries" -> writeJs(p.ftqEntries),
+      "lqEntries" -> writeJs(p.lqEntries),
+      "sqEntries" -> writeJs(p.sqEntries),
+      "l1DMshrEntries" -> writeJs(p.l1DMshrEntries),
+      "enableA" -> writeJs(p.enableA),
       "physicalAddressBits" -> writeJs(p.physicalAddressBits),
       "virtualAddressBits" -> writeJs(p.virtualAddressBits),
       "axiDataBits" -> writeJs(p.axiDataBits),
@@ -223,6 +250,10 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         tageEntries = get("tageEntries", d.tageEntries),
         rasEntries = get("rasEntries", d.rasEntries),
         ftqEntries = get("ftqEntries", d.ftqEntries),
+        lqEntries = get("lqEntries", d.lqEntries),
+        sqEntries = get("sqEntries", d.sqEntries),
+        l1DMshrEntries = get("l1DMshrEntries", d.l1DMshrEntries),
+        enableA = get("enableA", d.enableA),
         physicalAddressBits = get("physicalAddressBits", d.physicalAddressBits),
         virtualAddressBits = get("virtualAddressBits", d.virtualAddressBits),
         axiDataBits = get("axiDataBits", d.axiDataBits),

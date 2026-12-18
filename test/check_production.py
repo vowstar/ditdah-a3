@@ -57,12 +57,48 @@ def main() -> int:
             cwd=out,
             check=True,
         )
+        out_fpga = Path(tmp) / "rtl_fpga"
+        subprocess.run(
+            [
+                "python3", "-B", str(REPO_ROOT / "scripts" / "replace_memories_fpga.py"),
+                "--input", str(out),
+                "--output", str(out_fpga),
+            ],
+            cwd=REPO_ROOT,
+            check=True,
+        )
+        manifest = json.loads((out_fpga / "fpga_memory_manifest.json").read_text(encoding="utf-8"))
+        assert manifest["replacedCount"] >= 2, f"Expected >=2 replaced StorageArray modules, got {manifest}"
+        subprocess.run(
+            [
+                "verilator",
+                "--lint-only",
+                "-Wall",
+                "-Wno-DECLFILENAME",
+                "-Wno-UNUSED",
+                "-Wno-PINCONNECTEMPTY",
+                "--top-module", "DitDahA3",
+                "-f", str(out_fpga / "filelist.f"),
+            ],
+            cwd=out_fpga,
+            check=True,
+        )
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "production_lint.json").write_text(
-            json.dumps({"modules": [sv.name for sv in sv_files], "status": "PASS"}, indent=2) + "\n",
+            json.dumps(
+                {
+                    "modules": [sv.name for sv in sv_files],
+                    "fpgaReplacedCount": manifest["replacedCount"],
+                    "status": "PASS",
+                },
+                indent=2,
+            ) + "\n",
             encoding="utf-8",
         )
-        print(f"PASS production build & Verilator -Wall lint ({len(sv_files)} modules, 0 DV/Formal/path leaks)")
+        print(
+            f"PASS production build, FPGA StorageArray replacement ({manifest['replacedCount']} arrays) "
+            f"& Verilator -Wall lint ({len(sv_files)} modules, 0 DV/Formal/path leaks)"
+        )
     return 0
 
 
