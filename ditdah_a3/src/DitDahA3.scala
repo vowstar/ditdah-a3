@@ -181,6 +181,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
 
     dcIo.req.valid         := amoOwns.?(amoIo.memReq.valid, lsqWrReq.?(true.B, ptwToDc.?(true.B, lsqRdReq)))
     dcIo.req.bits.isWrite  := amoOwns.?(amoIo.memReq.bits.isWrite, lsqWrReq.?(true.B, ptwToDc.?(false.B, lsqIo.memReq.bits.isWrite)))
+    dcIo.req.bits.isSc     := amoOwns.?(amoIo.memReq.bits.isSc, false.B)
     dcIo.req.bits.uncached := amoOwns.?(amoIo.memReq.bits.uncached, lsqWrReq.?(lsqIo.memReq.bits.uncached, ptwToDc.?(!ptwCacheOk, lsqIo.memReq.bits.uncached)))
     dcIo.req.bits.addr     := amoOwns.?(amoIo.memReq.bits.addr, lsqWrReq.?(lsqIo.memReq.bits.addr, ptwToDc.?(mmuIo.ptwReq.bits.paddr, lsqIo.memReq.bits.addr)))
     dcIo.req.bits.size     := amoOwns.?(amoIo.memReq.bits.size, lsqWrReq.?(lsqIo.memReq.bits.size, ptwToDc.?(3.U(2), lsqIo.memReq.bits.size)))
@@ -212,6 +213,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     amoIo.memResp.bits.reqId    := dcIo.resp.bits.reqId.asBits.bits(lsuIdxB - 1, 0).asUInt
     amoIo.memResp.bits.rdata    := dcIo.resp.bits.rdata
     amoIo.memResp.bits.busError := dcIo.resp.bits.busError
+    amoIo.memResp.bits.scFailed := dcIo.resp.bits.scFailed
 
     lsqIo.memResp.valid         := !respIsPtw & !amoOwns & dcIo.resp.valid
     lsqIo.memResp.bits.isWrite  := dcIo.resp.bits.isWrite
@@ -1284,6 +1286,19 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     wireAguPort(parameter, csr.io, lsq.io.agu(1), mmu.io.mem1Resp, agu1Eff, agu1Mis, agu1Fire, exAgu1)
     wireCacheMux(parameter, atomic.io, lsq.io, mmu.io, dcache.io, fenceIFlushReq)
     wireAxiArbiter(parameter, io.axi, dcache.io.axi, frontend.io)
+    io.backInvReq.foreach { req =>
+      dcache.io.backInvReq.get.valid := req.valid
+      dcache.io.backInvReq.get.bits  :<= req.bits
+      req.ready                      := dcache.io.backInvReq.get.ready
+    }
+    io.backInvResp.foreach { resp =>
+      resp.valid                      := dcache.io.backInvResp.get.valid
+      resp.bits                       :<= dcache.io.backInvResp.get.bits
+      dcache.io.backInvResp.get.ready := resp.ready
+    }
+    dcache.io.amoLock.foreach(_ := atomic.io.lockLine.get)
+    atomic.io.extInvValid.foreach(_ := dcache.io.snoopInvValid.get)
+    atomic.io.extInvAddr.foreach(_ := dcache.io.snoopInvAddr.get)
 
     val amoPa64 = zeroExt(mmu.io.mem0Resp.paddr, parameter.physicalAddressBits, 64)
     atomic.io.headLsu       :<= headLsu

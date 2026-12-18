@@ -134,6 +134,30 @@ object DitDahA3Config:
     rejects { DitDahA3Parameter(intPrfEntries = 32); () }
     rejects { DitDahA3Parameter(branchCheckpoints = 3); () }
     rejects { DitDahA3Parameter(externalChiMode = "ExposeRnf", chiInterconnect = false); () }
+    rejects { DitDahA3Parameter(externalChiMode = "Rnf", chiInterconnect = false); () }
+    rejects { DitDahA3Parameter(chiNodeIdBits = 6); () }
+    rejects { DitDahA3Parameter(chiDataBits = 64); () }
+    rejects { DitDahA3Parameter(chiPipelineStages = 2, chiLCreditDepth = 4); () }
+    rejects { DitDahA3Parameter(externalAxi5 = true, chiInterconnect = false); () }
+    rejects { DitDahA3Parameter(enableCoherentDma = true, chiInterconnect = false); () }
+    val chiClusterCfg = DitDahA3Parameter(
+      hartCount = 4,
+      l2CacheBytes = 65536,
+      chiInterconnect = true,
+      chiTopology = "Crossbar",
+      chiNodeIdBits = 7,
+      chiDataBits = 256,
+      chiLCreditDepth = 6,
+      chiPipelineStages = 2,
+      chiEnableDct = true,
+      chiEnableDmt = true,
+      externalChiMode = "Peer",
+      externalAxi5 = true,
+      enableCoherentDma = true
+    )
+    assert(parameter(document(chiClusterCfg)) == chiClusterCfg)
+    val chiSmallL2 = DitDahA3Parameter(l2CacheBytes = 8192, chiInterconnect = true, externalChiMode = "Rnf")
+    assert(parameter(document(chiSmallL2)) == chiSmallL2)
     rejects { DitDahA3Parameter(resetVector = BigInt(1)); () }
     rejects { DitDahA3Parameter(enableC = false, resetVector = BigInt(2)); () }
     rejects { DitDahA3Parameter(btbEntries = 12); () }

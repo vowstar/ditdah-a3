@@ -102,3 +102,6 @@ class DitDahA3Interface(parameter: DitDahA3Parameter) extends HWBundle(parameter
   val irqExternalS = Flipped(Bool())
   val axi          = Aligned(new AxiMasterBundle(parameter.physicalAddressBits, parameter.axiDataBits, parameter.axiIdBits))
   val status       = Aligned(new DitDahA3StatusBundle)
+  private val hasCoherence = parameter.chiInterconnect || parameter.l2CacheBytes > 0
+  val backInvReq   = Option.when(hasCoherence)(Flipped(new Decoupled(new L2BackInvReq(parameter.physicalAddressBits))))
+  val backInvResp  = Option.when(hasCoherence)(Aligned(new Decoupled(new L2BackInvResp)))

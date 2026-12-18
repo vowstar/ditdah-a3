@@ -38,6 +38,10 @@ class DitDahA3AtomicIO(parameter: DitDahA3Parameter) extends HWBundle(parameter)
   val wb        = Aligned(new LsqWbOut(parameter.robPtrBits, parameter.physRegBits))
   val ownsCache = Aligned(Bool())
   val busy      = Aligned(Bool())
+  private val hasCoherence = parameter.chiInterconnect || parameter.l2CacheBytes > 0
+  val extInvValid = Option.when(hasCoherence)(Flipped(Bool()))
+  val extInvAddr  = Option.when(hasCoherence)(Flipped(UInt(parameter.physicalAddressBits)))
+  val lockLine    = Option.when(hasCoherence)(Aligned(Bool()))
 
 @generator
 object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3AtomicIO, DitDahA3UnitProbe]:
@@ -148,18 +152,31 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
     val startSc   = io.headLsu.amoOp === 0x03.U(5)
 
     val retStoreHitRes = io.retStoreValid & (io.retStoreAddr.asBits.bits(63, 3).asUInt === resAddr.asBits.bits(63, 3).asUInt)
+    val extInvHit = io.extInvValid.map { v =>
+      v & (io.extInvAddr.get.asBits.bits(paB - 1, 6).asUInt === resAddr.asBits.bits(paB - 1, 6).asUInt)
+    }.getOrElse(false.B)
+    val extInvHitAddr = io.extInvValid.map { v =>
+      v & (io.extInvAddr.get.asBits.bits(paB - 1, 6).asUInt === addrReg.asBits.bits(paB - 1, 6).asUInt)
+    }.getOrElse(false.B)
 
     val ownsCache = (state === 1.U(3)) | (state === 2.U(3)) | (state === 3.U(3)) | (state === 4.U(3))
+    val isScOp    = opReg === 0x03.U(5)
+    val scAbort   = (state === 3.U(3)) & isScOp & (extInvHit | extInvHitAddr)
+    val isAmoRmw  = !uncReg & (opReg =/= 0x02.U(5)) & (opReg =/= 0x03.U(5))
+    io.lockLine.foreach { l =>
+      l := isAmoRmw & (((state === 2.U(3)) & io.memResp.valid & !io.memResp.bits.busError) | (state === 3.U(3)) | (state === 4.U(3)))
+    }
     val byteOff   = addrReg.asBits.bits(2, 0).asUInt
     val shiftBits = (byteOff.asBits ## 0.B(3)).asUInt
     val baseMask  = (sizeReg === 2.U(2)).?(0x0f.U(8), 0xff.U(8))
     val wmask     = (baseMask << byteOff).asBits.bits(7, 0).asUInt
     val wdata     = (wrDataReg << shiftBits).asBits.bits(63, 0).asUInt
 
-    io.ownsCache         := ownsCache
-    io.busy              := state =/= 0.U(3)
-    io.memReq.valid      := (state === 1.U(3)) | (state === 3.U(3))
+    io.ownsCache            := ownsCache
+    io.busy                 := state =/= 0.U(3)
+    io.memReq.valid         := (state === 1.U(3)) | ((state === 3.U(3)) & !scAbort)
     io.memReq.bits.isWrite  := state === 3.U(3)
+    io.memReq.bits.isSc     := (state === 3.U(3)) & isScOp
     io.memReq.bits.uncached := uncReg
     io.memReq.bits.addr     := addrReg.asBits.bits(paB - 1, 0).asUInt
     io.memReq.bits.size     := sizeReg
@@ -229,7 +246,7 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
           state := 5.U(3)
         }.otherwise {
           when(startSc) {
-            val scOk = resValid & (io.paddr === resAddr) & (io.headLsu.memSize === resSize)
+            val scOk = resValid & !extInvHit & !retStoreHitRes & (io.paddr === resAddr) & (io.headLsu.memSize === resSize)
             resValid := false.B
             when(scOk) {
               retValReg := 0.U(64)
@@ -258,7 +275,7 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
             }.otherwise {
               retValReg := oldExt
               when(isLr) {
-                resValid  := true.B
+                resValid  := !extInvHitAddr
                 resAddr   := addrReg
                 resSize   := sizeReg
                 memValReg := true.B
@@ -276,15 +293,22 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
           }
         }
         when(state === 3.U(3)) {
-          when(reqFire) { state := 4.U(3) }
+          when(scAbort) {
+            retValReg := 1.U(64)
+            state     := 5.U(3)
+          }.otherwise {
+            when(reqFire) { state := 4.U(3) }
+          }
         }
         when(state === 4.U(3)) {
           when(respFire) {
-            val bErr = io.memResp.bits.busError
+            val bErr   = io.memResp.bits.busError
+            val scFail = isScOp & io.memResp.bits.scFailed & !bErr
             trapReg   := bErr
             causeReg  := DitDahA3Op.CauseStoreAccessFault.U(6)
             gaddrReg  := 0.U(64)
-            memValReg := !bErr
+            when(scFail) { retValReg := 1.U(64) }
+            memValReg := !bErr & !scFail
             memWrReg  := true.B
             memDatReg := wrDataReg
             state     := 5.U(3)
@@ -295,21 +319,25 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         }
       }
     }
-    when(io.trapFlush | retStoreHitRes) { resValid := false.B }
+    when(io.trapFlush | retStoreHitRes | extInvHit) { resValid := false.B }
 
     // Embedded Formal SVA Layers (Assume / Safety / Cover).
     val prevTrapFlush = RegInit(false.B)
     val prevReqStall  = RegInit(false.B)
     val prevReqIsWr   = RegInit(false.B)
+    val prevReqIsSc   = RegInit(false.B)
     val prevReqAddr   = RegInit(0.U(paB))
     val prevReqWmask  = RegInit(0.U(8))
     val prevReqWdata  = RegInit(0.U(64))
+    val prevScFail    = RegInit(false.B)
     prevTrapFlush := io.trapFlush
     prevReqStall  := io.memReq.valid & !io.memReq.ready & !io.coreFlush
     prevReqIsWr   := io.memReq.bits.isWrite
+    prevReqIsSc   := io.memReq.bits.isSc
     prevReqAddr   := io.memReq.bits.addr
     prevReqWmask  := io.memReq.bits.wmask
     prevReqWdata  := io.memReq.bits.wdata
+    prevScFail    := !io.coreFlush & (state === 4.U(3)) & respFire & isScOp & io.memResp.bits.scFailed & !io.memResp.bits.busError
 
     DitDahA3Formal.assume(parameter) {
       DitDahA3Formal.assumeActive(
@@ -325,8 +353,12 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       DitDahA3Formal.assertActive(ownsCache === ((state >= 1.U(3)) & (state <= 4.U(3))), "amo_owns_cache_match")
       DitDahA3Formal.assertActive(!io.wb.valid | ((state === 5.U(3)) & !io.lsqWbValid & !io.coreFlush), "amo_wb_state_valid")
       DitDahA3Formal.assertActive(!prevTrapFlush | !resValid, "amo_trap_clears_res")
+      DitDahA3Formal.assertActive(!io.memReq.bits.isSc | (io.memReq.bits.isWrite & isScOp), "amo_req_is_sc_valid")
+      DitDahA3Formal.assertActive(!scAbort | !io.memReq.valid, "amo_sc_abort_blocks_req")
+      DitDahA3Formal.assertActive(!prevScFail | (retValReg === 1.U(64)), "amo_sc_fail_returns_one")
       DitDahA3Formal.assertActive(
-        !prevReqStall | io.coreFlush | (io.memReq.valid & (io.memReq.bits.isWrite === prevReqIsWr) &
+        !prevReqStall | io.coreFlush | scAbort | (io.memReq.valid & (io.memReq.bits.isWrite === prevReqIsWr) &
+          (io.memReq.bits.isSc === prevReqIsSc) &
           (io.memReq.bits.addr === prevReqAddr) & (io.memReq.bits.wmask === prevReqWmask) &
           (io.memReq.bits.wdata === prevReqWdata)),
         "amo_req_stable"

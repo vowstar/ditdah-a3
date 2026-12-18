@@ -1,0 +1,1827 @@
+// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+package com.vowstar.ditdah.a3
+
+import com.vowstar.ditdah.a3.protocol.*
+import java.lang.foreign.Arena
+import me.jiuyang.zaozi.*
+import me.jiuyang.zaozi.default.{*, given}
+import me.jiuyang.zaozi.reftpe.*
+import me.jiuyang.zaozi.valuetpe.*
+import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
+
+// -----------------------------------------------------------------------------
+// L2 Cache <-> CHI-E RN-F CoherentLinkPort Adapter
+// -----------------------------------------------------------------------------
+
+class DitDahA3L2ChiAdapterIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
+  val linkParam = CoherentLinkParameter(
+    physicalAddressBits = 56,
+    dataBits = parameter.chiDataBits,
+    txnIdBits = 6,
+    nodeIdBits = 4
+  )
+  val clock           = Flipped(Clock())
+  val reset           = Flipped(Reset())
+  val l2Axi           = Flipped(new AxiMasterBundle(parameter.physicalAddressBits, 128, parameter.axiIdBits))
+  val l2FillPassDirty = Aligned(Bool())
+  val l2SnoopReq      = Aligned(new Decoupled(new L2SnoopReq(parameter.physicalAddressBits)))
+  val l2SnoopResp     = Flipped(new Decoupled(new L2SnoopResp))
+  val link            = Aligned(new CoherentLinkPort(linkParam))
+
+@generator
+object DitDahA3L2ChiAdapter
+    extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3L2ChiAdapterIO, DitDahA3UnitProbe]:
+  override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3L2ChiAdapter"
+
+  private def zeroExt(x: Referable[UInt], srcW: Int, dstW: Int)(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[UInt] =
+    if dstW == srcW then x else (0.B(dstW - srcW) ## x.asBits).asUInt
+
+  private def packBeat(
+    chiDataBits: Int,
+    beatIdx: Referable[UInt],
+    beatBits: Int,
+    words: Seq[Referable[UInt]]
+  )(using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    chiDataBits match
+      case 512 =>
+        (words(3).asBits ## words(2).asBits ## words(1).asBits ## words(0).asBits).asUInt
+      case 256 =>
+        val lo = (words(1).asBits ## words(0).asBits).asUInt
+        val hi = (words(3).asBits ## words(2).asBits).asUInt
+        beatIdx.asBits.bit(0).?(hi, lo)
+      case 128 =>
+        val out = Wire(UInt(128))
+        out := words(0)
+        for i <- 1 until 4 do when(beatIdx === i.U(beatBits)) { out := words(i) }
+        out
+      case other =>
+        throw IllegalArgumentException(s"Unsupported chiDataBits: $other")
+
+  private def shiftLeftBytes64(word: Referable[UInt], byteOff: Referable[UInt])(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[UInt] =
+    val w = word.asBits
+    val out = Wire(UInt(64))
+    out := word
+    for k <- 1 until 8 do
+      when(byteOff === k.U(3)) {
+        out := (w.bits(63 - k * 8, 0) ## 0.B(k * 8)).asUInt
+      }
+    out
+
+  private def shiftRightBytes64(word: Referable[UInt], byteOff: Referable[UInt])(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[UInt] =
+    val w = word.asBits
+    val out = Wire(UInt(64))
+    out := word
+    for k <- 1 until 8 do
+      when(byteOff === k.U(3)) {
+        out := (0.B(k * 8) ## w.bits(63, k * 8)).asUInt
+      }
+    out
+
+  private def shiftRightBits8(mask: Referable[UInt], byteOff: Referable[UInt])(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[UInt] =
+    val m = mask.asBits
+    val out = Wire(UInt(8))
+    out := mask
+    for k <- 1 until 8 do
+      when(byteOff === k.U(3)) {
+        out := (0.B(k) ## m.bits(7, k)).asUInt
+      }
+    out
+
+  def architecture(parameter: DitDahA3Parameter) =
+    val io = summon[Interface[DitDahA3L2ChiAdapterIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val paBits       = parameter.physicalAddressBits
+    val idBits       = parameter.axiIdBits
+    val chiDataBits  = parameter.chiDataBits
+    val chiDataBytes = chiDataBits / 8
+    val chiLineBeats = 64 / chiDataBytes
+    val chiBeatBits  = math.max(1, Integer.numberOfTrailingZeros(chiLineBeats))
+    val allChiMask   = ((1 << chiLineBeats) - 1).U(chiLineBeats)
+    val fullChiBe    = ((BigInt(1) << chiDataBytes) - 1).U(chiDataBytes)
+    val txnIdBits    = 6
+    val nodeIdBits   = 4
+    val axi          = io.l2Axi
+    val link         = io.link
+
+    // -------------------------------------------------------------------------
+    // 1. Ordered 8-Slot Read FIFO (in-order CHI issue at rdHead -> zero HoL!)
+    // -------------------------------------------------------------------------
+    val rEmpty   = 0.U(2)
+    val rSendReq = 1.U(2)
+    val rWaitDat = 2.U(2)
+    val rDrain   = 3.U(2)
+
+    val rdSlots    = 8
+    val rdPtrW     = 3
+    val rdState    = Seq.fill(rdSlots)(RegInit(0.U(2)))
+    val rdAddr     = Seq.fill(rdSlots)(RegInit(0.U(paBits)))
+    val rdAxiId    = Seq.fill(rdSlots)(RegInit(0.U(idBits)))
+    val rdSize     = Seq.fill(rdSlots)(RegInit(0.U(3)))
+    val rdIsLine   = Seq.fill(rdSlots)(RegInit(false.B))
+    val rdWideUnc  = Seq.fill(rdSlots)(RegInit(false.B))
+    val rdGotMask  = Seq.fill(rdSlots)(RegInit(0.U(chiLineBeats)))
+    val rdDirty    = Seq.fill(rdSlots)(RegInit(false.B))
+    val rdFault    = Seq.fill(rdSlots)(RegInit(false.B))
+    val rdData     = Seq.fill(rdSlots)(Seq.fill(4)(RegInit(0.U(128))))
+
+    val rdHead      = RegInit(0.U(rdPtrW))
+    val rdTail      = RegInit(0.U(rdPtrW))
+    val rdDrainBeat = RegInit(0.U(2))
+
+    def inc2(x: Referable[UInt])(using Block): Referable[UInt] =
+      (x + 1.U(2)).asBits.bits(1, 0).asUInt
+
+    def inc3(x: Referable[UInt])(using Block): Referable[UInt] =
+      (x + 1.U(rdPtrW)).asBits.bits(rdPtrW - 1, 0).asUInt
+
+    val rdTailEmpty = Wire(Bool()); rdTailEmpty := false.B
+    for s <- 0 until rdSlots do
+      when(rdTail === s.U(rdPtrW)) { rdTailEmpty := rdState(s) === rEmpty }
+
+    axi.ar.ready := !io.reset.asBool & rdTailEmpty
+    val arFire = axi.ar.valid & axi.ar.ready
+    when(arFire) {
+      for s <- 0 until rdSlots do
+        when(rdTail === s.U(rdPtrW)) {
+          rdState(s)   := rSendReq
+          rdAddr(s)    := axi.ar.bits.addr
+          rdAxiId(s)   := axi.ar.bits.id
+          rdSize(s)    := axi.ar.bits.size
+          rdIsLine(s)  := (axi.ar.bits.len === 3.U(8)) & (axi.ar.bits.size === 4.U(3))
+          rdWideUnc(s) := (axi.ar.bits.len === 0.U(8)) & (axi.ar.bits.size === 4.U(3))
+          rdGotMask(s) := 0.U(chiLineBeats)
+          rdDirty(s)   := false.B
+          rdFault(s)   := false.B
+        }
+      rdTail := inc3(rdTail)
+    }
+
+    val hdValid  = Wire(Bool()); hdValid := false.B
+    val hdIsLine = Wire(Bool()); hdIsLine := false.B
+    val hdWide   = Wire(Bool()); hdWide := false.B
+    val hdAxiId  = Wire(UInt(idBits)); hdAxiId := 0.U(idBits)
+    val hdDirty  = Wire(Bool()); hdDirty := false.B
+    val hdFault  = Wire(Bool()); hdFault := false.B
+    val hdSel    = Wire(UInt(2)); hdSel := 0.U(2)
+    val hdBeats  = Seq.fill(4)(Wire(UInt(128)))
+    for b <- 0 until 4 do hdBeats(b) := 0.U(128)
+    for s <- 0 until rdSlots do
+      when(rdHead === s.U(rdPtrW)) {
+        hdValid  := rdState(s) === rDrain
+        hdIsLine := rdIsLine(s)
+        hdWide   := rdWideUnc(s)
+        hdAxiId  := rdAxiId(s)
+        hdDirty  := rdDirty(s)
+        hdFault  := rdFault(s)
+        hdSel    := rdAddr(s).asBits.bits(5, 4).asUInt
+        for b <- 0 until 4 do hdBeats(b) := rdData(s)(b)
+      }
+
+    // -------------------------------------------------------------------------
+    // 2. Single Write Slot (txnId 8): WriteBackFull (64B) & WriteNoSnp
+    // -------------------------------------------------------------------------
+    val wIdle    = 0.U(3)
+    val wSendReq = 1.U(3)
+    val wSendDat = 2.U(3)
+    val wWaitRsp = 3.U(3)
+    val wSendB   = 4.U(3)
+
+    val wrState   = RegInit(0.U(3))
+    val wrGotAw   = RegInit(false.B)
+    val wrGotW    = RegInit(false.B)
+    val wrAddr    = RegInit(0.U(paBits))
+    val wrAxiId   = RegInit(0.U(idBits))
+    val wrLen     = RegInit(0.U(8))
+    val wrSize    = RegInit(0.U(3))
+    val wrIsFull  = RegInit(false.B)
+    val wrWBeat   = RegInit(0.U(2))
+    val wrData    = Seq.fill(4)(RegInit(0.U(128)))
+    val wrStrb    = Seq.fill(4)(RegInit(0.U(16)))
+    val wrDatBeat = RegInit(0.U(chiBeatBits))
+    val wrFault   = RegInit(false.B)
+
+    axi.aw.ready := !io.reset.asBool & (wrState === wIdle) & !wrGotAw
+    axi.w.ready  := !io.reset.asBool & (wrState === wIdle) & !wrGotW
+    val awFire = axi.aw.valid & axi.aw.ready
+    val wFire  = axi.w.valid & axi.w.ready
+    val wrGotAwNext = wrGotAw | awFire
+    val wrGotWNext  = wrGotW | (wFire & axi.w.bits.last)
+
+    when(awFire) {
+      wrGotAw  := true.B
+      wrAddr   := axi.aw.bits.addr
+      wrAxiId  := axi.aw.bits.id
+      wrLen    := axi.aw.bits.len
+      wrSize   := axi.aw.bits.size
+      wrIsFull := (axi.aw.bits.len === 3.U(8)) & (axi.aw.bits.size === 4.U(3))
+    }
+    when(wFire) {
+      for b <- 0 until 4 do
+        when(wrWBeat === b.U(2)) {
+          wrData(b) := axi.w.bits.data.asUInt
+          wrStrb(b) := axi.w.bits.strb.asUInt
+        }
+      when(axi.w.bits.last) {
+        wrGotW  := true.B
+        wrWBeat := 0.U(2)
+      }.otherwise {
+        wrWBeat := inc2(wrWBeat)
+      }
+    }
+    when((wrState === wIdle) & wrGotAwNext & wrGotWNext) {
+      wrState := wSendReq
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Snoop FSM (with L2 MSHR-miss short-circuit, drain-0 bypass & WB fwd)
+    // -------------------------------------------------------------------------
+    val sIdle    = 0.U(2)
+    val sWaitL2  = 1.U(2)
+    val sSendDat = 2.U(2)
+    val sSendRsp = 3.U(2)
+
+    val snpState    = RegInit(0.U(2))
+    val snpRetToSrc = RegInit(false.B)
+    val snpInv      = RegInit(false.B)
+    val snpHit      = RegInit(false.B)
+    val snpDirty    = RegInit(false.B)
+    val snpData     = Seq.fill(4)(RegInit(0.U(128)))
+    val snpDatBeat  = RegInit(0.U(chiBeatBits))
+    val l2SnpLock   = RegInit(false.B)
+    val reqLock     = RegInit(false.B)
+    val reqLockIsWr = RegInit(false.B)
+
+    val snpLine = link.snp.bits.addr.asBits.bits(paBits - 1, 6).asUInt
+    val snpHitsIncomingAr = axi.ar.valid & (axi.ar.bits.len === 3.U(8)) & (axi.ar.bits.size === 4.U(3)) &
+      (axi.ar.bits.addr.asBits.bits(paBits - 1, 6).asUInt === snpLine)
+    val snpHitsPendRd = snpHitsIncomingAr | (0 until rdSlots).map[Referable[Bool]] { s =>
+      ((rdState(s) === rSendReq) | (rdState(s) === rWaitDat)) & rdIsLine(s) &
+        (rdAddr(s).asBits.bits(paBits - 1, 6).asUInt === snpLine)
+    }.reduce(_ | _)
+    val snpHitsDrainRd = (0 until rdSlots).map[Referable[Bool]] { s =>
+      (rdState(s) === rDrain) & rdIsLine(s) &
+        (rdAddr(s).asBits.bits(paBits - 1, 6).asUInt === snpLine)
+    }.reduce(_ | _)
+    val snpHitsIncomingAw = axi.aw.valid & (axi.aw.bits.len === 3.U(8)) & (axi.aw.bits.size === 4.U(3)) &
+      (axi.aw.bits.addr.asBits.bits(paBits - 1, 6).asUInt === snpLine)
+    val snpCollectingWb = snpHitsIncomingAw | ((wrState === wIdle) & wrGotAw & wrIsFull &
+      (wrAddr.asBits.bits(paBits - 1, 6).asUInt === snpLine))
+    val snpHitsPendWb = (wrState === wSendReq) & wrIsFull &
+      (wrAddr.asBits.bits(paBits - 1, 6).asUInt === snpLine)
+    val snpWaitWrDat = (wrState === wSendDat) & wrIsFull &
+      (wrAddr.asBits.bits(paBits - 1, 6).asUInt === snpLine)
+
+    // Serve same-line snoop directly from rDrain beat 0 when L2 is not draining R,
+    // preventing circular wait between rDrain and snoop completion.
+    val snpDrainAtZero = snpHitsDrainRd & (rdDrainBeat === 0.U(2)) & !axi.r.ready
+    val snpStallDrain  = snpHitsDrainRd & !snpDrainAtZero
+
+    val snpBypassMiss  = !l2SnpLock & snpHitsPendRd & !snpHitsDrainRd & !snpHitsPendWb & !snpWaitWrDat & !snpCollectingWb
+    val snpBypassWb    = !l2SnpLock & snpHitsPendWb & !snpWaitWrDat
+    val snpBypassDrain = !l2SnpLock & snpDrainAtZero & !snpHitsPendWb & !snpWaitWrDat & !snpCollectingWb
+    val snpForwardL2   = l2SnpLock | (!snpBypassMiss & !snpBypassWb & !snpBypassDrain & !snpStallDrain & !snpWaitWrDat & !snpCollectingWb)
+
+    io.l2SnoopReq.valid           := (snpState === sIdle) & link.snp.valid & snpForwardL2
+    io.l2SnoopReq.bits.addr       := link.snp.bits.addr.asBits.bits(paBits - 1, 0).asUInt
+    io.l2SnoopReq.bits.invalidate := link.snp.bits.invalidate
+    when(io.l2SnoopReq.valid & !io.l2SnoopReq.ready) { l2SnpLock := true.B }
+    when(io.l2SnoopReq.valid & io.l2SnoopReq.ready)  { l2SnpLock := false.B }
+    link.snp.ready := (snpState === sIdle) & !io.reset.asBool &
+      (snpBypassMiss | snpBypassWb | snpBypassDrain | (snpForwardL2 & io.l2SnoopReq.ready))
+
+    val snpAccept = link.snp.valid & link.snp.ready
+    when(snpAccept) {
+      snpRetToSrc := link.snp.bits.retToSrc
+      snpInv      := link.snp.bits.invalidate
+      snpDatBeat  := 0.U(chiBeatBits)
+      when(snpBypassMiss) {
+        snpHit   := false.B
+        snpDirty := false.B
+        snpState := sSendRsp
+      }.otherwise {
+        when(snpBypassWb) {
+          snpHit   := true.B
+          snpDirty := true.B
+          for b <- 0 until 4 do snpData(b) := wrData(b)
+          snpState := sSendDat
+          when(link.snp.bits.invalidate) {
+            wrFault := false.B
+            wrState := wSendB
+            when(reqLock & reqLockIsWr) { reqLock := false.B }
+          }
+        }.otherwise {
+          when(snpBypassDrain) {
+            val hitNow   = !hdFault
+            val dirtyNow = hitNow & hdDirty
+            val needDat  = hitNow & (link.snp.bits.retToSrc | dirtyNow)
+            snpHit   := hitNow
+            snpDirty := dirtyNow
+            for b <- 0 until 4 do snpData(b) := hdBeats(b)
+            snpState := needDat.?(sSendDat, sSendRsp)
+            for s <- 0 until rdSlots do
+              when(rdHead === s.U(rdPtrW)) {
+                when(link.snp.bits.invalidate) {
+                  rdState(s)   := rSendReq
+                  rdGotMask(s) := 0.U(chiLineBeats)
+                  rdDirty(s)   := false.B
+                  rdFault(s)   := false.B
+                }.otherwise {
+                  rdDirty(s) := false.B
+                }
+              }
+          }.otherwise {
+            snpState := sWaitL2
+          }
+        }
+      }
+    }
+
+    io.l2SnoopResp.ready := snpState === sWaitL2
+    when((snpState === sWaitL2) & io.l2SnoopResp.valid) {
+      val hitNow   = io.l2SnoopResp.bits.hit
+      val dirtyNow = io.l2SnoopResp.bits.dirty
+      val needDat  = hitNow & (snpRetToSrc | dirtyNow)
+      snpHit     := hitNow
+      snpDirty   := dirtyNow
+      snpDatBeat := 0.U(chiBeatBits)
+      for b <- 0 until 4 do snpData(b) := io.l2SnoopResp.bits.data(b)
+      snpState := needDat.?(sSendDat, sSendRsp)
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. CoherentLink REQ Arbitration (Stall-locked; Write priority; Read at rdHead)
+    // -------------------------------------------------------------------------
+    val rdIssueValid = Wire(Bool()); rdIssueValid := false.B
+    val rdIssueAddr  = Wire(UInt(paBits)); rdIssueAddr := 0.U(paBits)
+    val rdIssueSize  = Wire(UInt(3)); rdIssueSize := 0.U(3)
+    val rdIssueLine  = Wire(Bool()); rdIssueLine := false.B
+    val rdIssueWide  = Wire(Bool()); rdIssueWide := false.B
+    for s <- 0 until rdSlots do
+      when(rdHead === s.U(rdPtrW)) {
+        rdIssueValid := rdState(s) === rSendReq
+        rdIssueAddr  := rdAddr(s)
+        rdIssueSize  := rdSize(s)
+        rdIssueLine  := rdIsLine(s)
+        rdIssueWide  := rdWideUnc(s)
+      }
+
+    // Drive link.req purely from registered state (no combinational path from link.snp).
+    val rawWrReq  = wrState === wSendReq
+    val wrReqWant = reqLock.?(reqLockIsWr, rawWrReq)
+    val rdReqWant = reqLock.?(!reqLockIsWr, !rawWrReq & rdIssueValid)
+
+    val rdLineAligned = (rdIssueAddr.asBits.bits(paBits - 1, 6) ## 0.B(6)).asUInt
+    val rdReqAddr64   = zeroExt(rdIssueLine.?(rdLineAligned, rdIssueAddr), paBits, 64)
+    val wrReqAddr64   = zeroExt(wrAddr, paBits, 64)
+
+    link.req.valid           := wrReqWant | rdReqWant
+    link.req.bits.opcode     := wrReqWant.?(
+      wrIsFull.?(CoherentReqOp.WriteBackFull.U(4), CoherentReqOp.WriteNoSnp.U(4)),
+      rdIssueLine.?(CoherentReqOp.ReadUnique.U(4), CoherentReqOp.ReadNoSnp.U(4))
+    )
+    link.req.bits.addr       := wrReqWant.?(wrReqAddr64, rdReqAddr64)
+    link.req.bits.txnId      := wrReqWant.?(8.U(txnIdBits), zeroExt(rdHead, rdPtrW, txnIdBits))
+    link.req.bits.srcId      := 0.U(nodeIdBits)
+    link.req.bits.dstId      := 0.U(nodeIdBits)
+    link.req.bits.size       := wrReqWant.?(
+      wrIsFull.?(6.U(3), wrSize),
+      rdIssueLine.?(6.U(3), rdIssueWide.?(4.U(3), rdIssueSize))
+    )
+    link.req.bits.mask       := 0.U(8)
+    link.req.bits.data       := 0.U(64)
+    link.req.bits.atomicOp   := 0.U(5)
+    link.req.bits.pbmt       := 0.U(2)
+    link.req.bits.fetch      := false.B
+    link.req.bits.privileged := true.B
+    link.req.bits.scEligible := false.B
+    link.req.bits.write      := wrReqWant
+    link.req.bits.cacheOp    := 0.U(2)
+
+    val reqFire     = link.req.valid & link.req.ready
+    val wbCancelled = snpAccept & snpBypassWb & link.snp.bits.invalidate
+    when(link.req.valid & !link.req.ready & !(wrReqWant & wbCancelled)) {
+      reqLock     := true.B
+      reqLockIsWr := wrReqWant
+    }
+    when(reqFire | (wrReqWant & wbCancelled)) {
+      reqLock := false.B
+    }
+    when(reqFire & wrReqWant) {
+      wrState   := wSendDat
+      wrDatBeat := 0.U(chiBeatBits)
+    }
+    when(reqFire & rdReqWant) {
+      for s <- 0 until rdSlots do
+        when(rdHead === s.U(rdPtrW)) { rdState(s) := rWaitDat }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. CoherentLink DAT_OUT & RSP_OUT (Frame-locked; Snoop Data priority)
+    // -------------------------------------------------------------------------
+    val datOutLock      = RegInit(false.B)
+    val datOutLockIsSnp = RegInit(false.B)
+    val rawSnpDat       = snpState === sSendDat
+    val rawWrDat        = wrState === wSendDat
+    val snpDatWant      = datOutLock.?(datOutLockIsSnp & rawSnpDat, rawSnpDat)
+    val wrDatWant       = datOutLock.?(!datOutLockIsSnp & rawWrDat, !rawSnpDat & rawWrDat)
+
+    val snpPacked = packBeat(chiDataBits, snpDatBeat, chiBeatBits, snpData)
+    val wrPacked  = packBeat(chiDataBits, wrDatBeat, chiBeatBits, wrData)
+
+    val wrHighLane = wrAddr.asBits.bit(3)
+    val wrByteOff  = wrAddr.asBits.bits(2, 0).asUInt
+    val wrDword    = wrHighLane.?(wrData(0).asBits.bits(127, 64).asUInt, wrData(0).asBits.bits(63, 0).asUInt)
+    val wrDstrb    = wrHighLane.?(wrStrb(0).asBits.bits(15, 8).asUInt, wrStrb(0).asBits.bits(7, 0).asUInt)
+    val wrPtlWord  = shiftRightBytes64(wrDword, wrByteOff)
+    val wrPtlMask  = shiftRightBits8(wrDstrb, wrByteOff)
+    val wrPtlData  = zeroExt(wrPtlWord, 64, chiDataBits)
+    val wrPtlBe    = zeroExt(wrPtlMask, 8, chiDataBytes)
+
+    val snpLast = snpDatBeat === (chiLineBeats - 1).U(chiBeatBits)
+    val wrLast  = !wrIsFull | (wrDatBeat === (chiLineBeats - 1).U(chiBeatBits))
+
+    link.datOut.valid            := snpDatWant | wrDatWant
+    link.datOut.bits.opcode      := snpDatWant.?(
+      CoherentDatOp.SnpRespData.U(3),
+      wrIsFull.?(CoherentDatOp.CopyBackWrData.U(3), CoherentDatOp.NonCopyBackWrData.U(3))
+    )
+    link.datOut.bits.txnId       := snpDatWant.?(0.U(txnIdBits), 8.U(txnIdBits))
+    link.datOut.bits.srcId       := 0.U(nodeIdBits)
+    link.datOut.bits.dstId       := 0.U(nodeIdBits)
+    link.datOut.bits.beat        := snpDatWant.?(snpDatBeat, wrIsFull.?(wrDatBeat, 0.U(chiBeatBits)))
+    link.datOut.bits.last        := snpDatWant.?(snpLast, wrLast)
+    link.datOut.bits.data        := snpDatWant.?(snpPacked, wrIsFull.?(wrPacked, wrPtlData))
+    link.datOut.bits.mask        := snpDatWant.?(fullChiBe, wrIsFull.?(fullChiBe, wrPtlBe))
+    link.datOut.bits.dirty       := snpDatWant.?(snpDirty, wrIsFull)
+    link.datOut.bits.fault       := false.B
+    link.datOut.bits.exclusiveOk := false.B
+
+    when(link.datOut.valid) {
+      when(link.datOut.ready & link.datOut.bits.last) {
+        datOutLock := false.B
+      }.otherwise {
+        datOutLock      := true.B
+        datOutLockIsSnp := snpDatWant
+      }
+    }
+
+    val datOutFire = link.datOut.valid & link.datOut.ready
+    when(datOutFire & snpDatWant) {
+      when(snpLast) {
+        snpState := sSendRsp
+      }.otherwise {
+        snpDatBeat := (snpDatBeat + 1.U(chiBeatBits)).asBits.bits(chiBeatBits - 1, 0).asUInt
+      }
+    }
+    when(datOutFire & wrDatWant) {
+      when(wrLast) {
+        wrState := wWaitRsp
+      }.otherwise {
+        wrDatBeat := (wrDatBeat + 1.U(chiBeatBits)).asBits.bits(chiBeatBits - 1, 0).asUInt
+      }
+    }
+
+    link.rspOut.valid            := snpState === sSendRsp
+    link.rspOut.bits.opcode      := (!snpHit | snpInv).?(CoherentRspOp.SnpRespI.U(3), CoherentRspOp.SnpRespS.U(3))
+    link.rspOut.bits.txnId       := 0.U(txnIdBits)
+    link.rspOut.bits.srcId       := 0.U(nodeIdBits)
+    link.rspOut.bits.dstId       := 0.U(nodeIdBits)
+    link.rspOut.bits.fault       := false.B
+    link.rspOut.bits.exclusiveOk := false.B
+    link.rspOut.bits.dirty       := snpHit & snpDirty
+    when(link.rspOut.valid & link.rspOut.ready) {
+      snpState := sIdle
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. CoherentLink DAT_IN & RSP_IN -> L2 downAxi.r / downAxi.b
+    // -------------------------------------------------------------------------
+    link.datIn.ready := true.B
+    when(link.datIn.valid) {
+      val rxTxn   = link.datIn.bits.txnId
+      val rxBeat  = link.datIn.bits.beat
+      val rxData  = link.datIn.bits.data
+      val rxDirty = link.datIn.bits.dirty
+      val rxFault = link.datIn.bits.fault
+      val beatBit = Wire(UInt(chiLineBeats))
+      beatBit := 1.U(chiLineBeats)
+      for b <- 1 until chiLineBeats do
+        when(rxBeat === b.U(chiBeatBits)) { beatBit := (1 << b).U(chiLineBeats) }
+
+      for s <- 0 until rdSlots do
+        when((rdState(s) === rWaitDat) & (rxTxn === s.U(txnIdBits))) {
+          rdDirty(s) := rdDirty(s) | rxDirty
+          rdFault(s) := rdFault(s) | rxFault
+          when(rdIsLine(s)) {
+            chiDataBits match
+              case 512 =>
+                for k <- 0 until 4 do
+                  rdData(s)(k) := rxData.asBits.bits(128 * k + 127, 128 * k).asUInt
+              case 256 =>
+                when(!rxBeat.asBits.bit(0)) {
+                  rdData(s)(0) := rxData.asBits.bits(127, 0).asUInt
+                  rdData(s)(1) := rxData.asBits.bits(255, 128).asUInt
+                }.otherwise {
+                  rdData(s)(2) := rxData.asBits.bits(127, 0).asUInt
+                  rdData(s)(3) := rxData.asBits.bits(255, 128).asUInt
+                }
+              case 128 =>
+                for k <- 0 until 4 do
+                  when(rxBeat === k.U(chiBeatBits)) { rdData(s)(k) := rxData }
+              case other =>
+                throw IllegalArgumentException(s"Unsupported chiDataBits: $other")
+            val nextMask = (rdGotMask(s).asBits | beatBit.asBits).asUInt
+            rdGotMask(s) := nextMask
+            when(nextMask === allChiMask) {
+              rdState(s) := rDrain
+            }
+          }.otherwise {
+            when(rdWideUnc(s)) {
+              rdData(s)(0) := rxData.asBits.bits(127, 0).asUInt
+              rdState(s)   := rDrain
+            }.otherwise {
+              val subOff  = rdAddr(s).asBits.bits(2, 0).asUInt
+              val subHigh = rdAddr(s).asBits.bit(3)
+              val shifted = shiftLeftBytes64(rxData.asBits.bits(63, 0).asUInt, subOff)
+              rdData(s)(0) := subHigh.?(
+                (shifted.asBits ## 0.B(64)).asUInt,
+                (0.B(64) ## shifted.asBits).asUInt
+              )
+              rdState(s) := rDrain
+            }
+          }
+        }
+    }
+
+    link.rspIn.ready := true.B
+    when(link.rspIn.valid & (wrState === wWaitRsp) & (link.rspIn.bits.txnId === 8.U(txnIdBits))) {
+      wrFault := link.rspIn.bits.fault
+      wrState := wSendB
+    }
+
+    val rBeatSel = hdIsLine.?(rdDrainBeat, 0.U(2))
+    val rBeatVal = Wire(UInt(128)); rBeatVal := hdBeats(0)
+    for b <- 1 until 4 do when(rBeatSel === b.U(2)) { rBeatVal := hdBeats(b) }
+    val rLastOut = !hdIsLine | (rdDrainBeat === 3.U(2))
+
+    axi.r.valid        := hdValid
+    axi.r.bits.data    := rBeatVal.asBits
+    axi.r.bits.id      := hdAxiId
+    axi.r.bits.resp    := hdFault.?(2.B(2), 0.B(2))
+    axi.r.bits.last    := rLastOut
+    io.l2FillPassDirty := hdValid & hdIsLine & hdDirty
+
+    when(axi.r.valid & axi.r.ready) {
+      when(rLastOut) {
+        for s <- 0 until rdSlots do
+          when(rdHead === s.U(rdPtrW)) { rdState(s) := rEmpty }
+        rdHead      := inc3(rdHead)
+        rdDrainBeat := 0.U(2)
+      }.otherwise {
+        rdDrainBeat := inc2(rdDrainBeat)
+      }
+    }
+
+    axi.b.valid     := wrState === wSendB
+    axi.b.bits.id   := wrAxiId
+    axi.b.bits.resp := wrFault.?(2.B(2), 0.B(2))
+    when(axi.b.valid & axi.b.ready) {
+      wrState := wIdle
+      wrGotAw := false.B
+      wrGotW  := false.B
+      wrFault := false.B
+    }
+
+// -----------------------------------------------------------------------------
+// Coherent Intra-Group Mux (for clusters with 5..16 harts sharing 4 RN-F ports)
+// -----------------------------------------------------------------------------
+
+case class DitDahA3GroupMuxParameter(
+  chiDataBits: Int = 256,
+  memberCount: Int = 2
+) extends Parameter derives upickle.default.ReadWriter:
+  require(memberCount >= 2 && memberCount <= 4, s"memberCount must be in [2, 4], got $memberCount")
+  def linkParam: CoherentLinkParameter = CoherentLinkParameter(
+    physicalAddressBits = 56,
+    dataBits = chiDataBits,
+    txnIdBits = 6,
+    nodeIdBits = 4
+  )
+
+class DitDahA3GroupMuxLayers(parameter: DitDahA3GroupMuxParameter) extends LayerInterface(parameter):
+  def layers = Seq.empty
+
+class DitDahA3GroupMuxProbe(parameter: DitDahA3GroupMuxParameter)
+    extends DVBundle[DitDahA3GroupMuxParameter, DitDahA3GroupMuxLayers](parameter)
+
+class DitDahA3GroupMuxIO(parameter: DitDahA3GroupMuxParameter) extends HWBundle(parameter):
+  val clock = Flipped(Clock())
+  val reset = Flipped(Reset())
+  val down  = Flipped(Vec(parameter.memberCount, new CoherentLinkPort(parameter.linkParam)))
+  val up    = Aligned(new CoherentLinkPort(parameter.linkParam))
+
+@generator
+object DitDahA3GroupMux
+    extends Generator[DitDahA3GroupMuxParameter, DitDahA3GroupMuxLayers, DitDahA3GroupMuxIO, DitDahA3GroupMuxProbe]:
+  override def moduleName(parameter: DitDahA3GroupMuxParameter): String =
+    s"DitDahA3GroupMux_m${parameter.memberCount}"
+
+  def architecture(parameter: DitDahA3GroupMuxParameter) =
+    val io = summon[Interface[DitDahA3GroupMuxIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val n         = parameter.memberCount
+    val idxW      = if n <= 2 then 1 else 2
+    val linkP     = parameter.linkParam
+    val lineBeats = linkP.lineBeats
+    val beatBits  = linkP.beatBits
+    val fullBe    = ((BigInt(1) << linkP.dataBytes) - 1).U(linkP.dataBytes)
+
+    // Two-FSM orthogonal coherent group controller:
+    // - extState handles upstream io.up.snp independently of reqState (never stalls on uUpReq/uUpWrDat/uUpWait).
+    // - reqState serializes local member requests, snoops local peers first, and buffers write data locally.
+    val uIdle         = 0.U(4)
+    val uCollectWr    = 1.U(4)
+    val uLocSnpSend   = 2.U(4)
+    val uLocSnpWait   = 3.U(4)
+    val uLocAbsorbWb  = 4.U(4)
+    val uLocAbsorbRsp = 5.U(4)
+    val uLocP2pDat    = 6.U(4)
+    val uUpReq        = 7.U(4)
+    val uUpWrDat      = 8.U(4)
+    val uUpWait       = 9.U(4)
+    val uCancelWbRsp  = 10.U(4)
+
+    val eIdle      = 0.U(3)
+    val eWaitSame  = 1.U(3)
+    val eSnpSend   = 2.U(3)
+    val eSnpWait   = 3.U(3)
+    val eAbsorbWb  = 4.U(3)
+    val eAbsorbRsp = 5.U(3)
+    val eSendDat   = 6.U(3)
+    val eSendRsp   = 7.U(3)
+
+    val sbNone = 0.U(2)
+    val sbExt  = 1.U(2)
+    val sbLoc  = 2.U(2)
+
+    val reqState      = RegInit(0.U(4))
+    val extState      = RegInit(0.U(3))
+    val snpBus        = RegInit(0.U(2))
+    val snpOutLock    = RegInit(false.B)
+    val upDatLock     = RegInit(false.B)
+    val upDatLockExt  = RegInit(false.B)
+
+    val rrPtr         = RegInit(0.U(idxW))
+    val owner         = RegInit(0.U(idxW))
+    val savedReq      = Reg(new CoherentReq(linkP))
+    val wrBufData     = Seq.fill(lineBeats)(RegInit(0.U(linkP.dataBits)))
+    val wrBufMask     = Seq.fill(lineBeats)(RegInit(0.U(linkP.dataBytes)))
+    val wrBufOp       = RegInit(0.U(3))
+    val wrBufTxnId    = RegInit(0.U(linkP.txnIdBits))
+    val wrBufDirty    = RegInit(false.B)
+    val wrBufSingle   = RegInit(false.B)
+    val wrColBeat     = RegInit(0.U(beatBits))
+    val wrSendBeat    = RegInit(0.U(beatBits))
+
+    val locPeerIdx    = RegInit(0.U(idxW))
+    val locBufHit     = RegInit(false.B)
+    val locBufDirty   = RegInit(false.B)
+    val locBufData    = Seq.fill(lineBeats)(RegInit(0.U(linkP.dataBits)))
+    val locDatBeat    = RegInit(0.U(beatBits))
+    val locAbsTxnId   = RegInit(0.U(linkP.txnIdBits))
+
+    val savedSnp      = Reg(new CoherentSnp(linkP))
+    val extPeerIdx    = RegInit(0.U(idxW))
+    val extBufHit     = RegInit(false.B)
+    val extBufDirty   = RegInit(false.B)
+    val extBufData    = Seq.fill(lineBeats)(RegInit(0.U(linkP.dataBits)))
+    val extDatBeat    = RegInit(0.U(beatBits))
+    val extAbsTxnId   = RegInit(0.U(linkP.txnIdBits))
+
+    def incIdx(x: Referable[UInt])(using Block): Referable[UInt] =
+      (x + 1.U(idxW)).asBits.bits(idxW - 1, 0).asUInt
+
+    def incBeat(x: Referable[UInt])(using Block): Referable[UInt] =
+      (x + 1.U(beatBits)).asBits.bits(beatBits - 1, 0).asUInt
+
+    def lineOf56(addr: Referable[UInt])(using Block): Referable[UInt] =
+      addr.asBits.bits(55, 6).asUInt
+
+    def isWrReqOp(op: Referable[UInt])(using Block): Referable[Bool] =
+      (op === CoherentReqOp.WriteBackFull.U(4)) |
+        (op === CoherentReqOp.WriteNoSnp.U(4)) |
+        (op === CoherentReqOp.WriteUnique.U(4))
+
+    def isMemberWbMatch(i: Int, addr: Referable[UInt])(using Block): Referable[Bool] =
+      !snpOutLock & io.down(i).req.valid &
+        (io.down(i).req.bits.opcode === CoherentReqOp.WriteBackFull.U(4)) &
+        (lineOf56(io.down(i).req.bits.addr) === lineOf56(addr))
+
+    val extActive      = extState =/= eIdle
+    val isWrReq        = isWrReqOp(savedReq.opcode)
+    val reqIsWbFull    = savedReq.opcode === CoherentReqOp.WriteBackFull.U(4)
+    val extSameLineReq = lineOf56(savedReq.addr) === lineOf56(savedSnp.addr)
+    val extCancelUpWb  = (extState === eWaitSame) & (reqState === uUpReq) & reqIsWbFull & extSameLineReq
+
+    // -------------------------------------------------------------------------
+    // A. Orthogonal External Snoop Acceptance (io.up.snp) & Same-Line Check
+    // -------------------------------------------------------------------------
+    io.up.snp.ready := (extState === eIdle) & !io.reset.asBool
+    when(io.up.snp.valid & io.up.snp.ready) {
+      savedSnp    :<= io.up.snp.bits
+      extPeerIdx  := 0.U(idxW)
+      extBufHit   := false.B
+      extBufDirty := false.B
+      extDatBeat  := 0.U(beatBits)
+      extState    := eWaitSame
+    }
+
+    when(extState === eWaitSame) {
+      val waitCollect = (reqState === uCollectWr) & reqIsWbFull & extSameLineReq
+      val waitP2p     = (reqState === uLocP2pDat) & extSameLineReq
+      val waitWrDat   = (reqState === uUpWrDat) & reqIsWbFull & extSameLineReq
+      when(extCancelUpWb) {
+        for b <- 0 until lineBeats do extBufData(b) := wrBufData(b)
+        extBufHit   := true.B
+        extBufDirty := true.B
+        extDatBeat  := 0.U(beatBits)
+        extState    := eSendDat
+        reqState    := uCancelWbRsp
+      }.otherwise {
+        when(!waitCollect & !waitP2p & !waitWrDat) {
+          extState := eSnpSend
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // B. Downstream Snoop-Bus Arbitration (extState priority, never depends on io.up.*)
+    // -------------------------------------------------------------------------
+    val extWaitP2p = (reqState === uLocP2pDat) & extSameLineReq
+    when(snpBus === sbNone) {
+      when((extState === eSnpSend) & !extWaitP2p) {
+        snpBus := sbExt
+      }.otherwise {
+        when(reqState === uLocSnpSend) {
+          snpBus := sbLoc
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // C. Downstream Member Request Acceptance (uIdle + WB-absorb during snoops)
+    // -------------------------------------------------------------------------
+    val reqEligible = (0 until n).map[Referable[Bool]] { i =>
+      val blockedByExt = extActive & (lineOf56(io.down(i).req.bits.addr) === lineOf56(savedSnp.addr))
+      io.down(i).req.valid & !blockedByExt
+    }
+    val anyReqElig = reqEligible.reduce(_ | _)
+    val pickIdx    = DitDahA3BusHelpers.roundRobinSelect(reqEligible, rrPtr)
+
+    val downSnpValids = Wire(Vec(n, Bool()))
+    val downSnpFires  = Wire(Vec(n, Bool()))
+
+    for i <- 0 until n do
+      val acceptNormal = (reqState === uIdle) & !io.reset.asBool & anyReqElig & (pickIdx === i.U(idxW))
+      val extAbsWbNow  = (extState === eSnpSend) & (snpBus === sbExt) & (extPeerIdx === i.U(idxW)) &
+        isMemberWbMatch(i, savedSnp.addr)
+      val locAbsWbNow  = (reqState === uLocSnpSend) & (snpBus === sbLoc) & (locPeerIdx === i.U(idxW)) &
+        isMemberWbMatch(i, savedReq.addr)
+
+      io.down(i).req.ready := acceptNormal | extAbsWbNow | locAbsWbNow
+
+      when(acceptNormal) {
+        owner       := i.U(idxW)
+        rrPtr       := ((i + 1) % n).U(idxW)
+        savedReq    :<= io.down(i).req.bits
+        wrColBeat  := 0.U(beatBits)
+        wrSendBeat := 0.U(beatBits)
+        locBufHit  := false.B
+        locBufDirty := false.B
+        locDatBeat := 0.U(beatBits)
+        val op    = io.down(i).req.bits.opcode
+        val cohRd = (op === CoherentReqOp.ReadUnique.U(4)) | (op === CoherentReqOp.ReadShared.U(4))
+        locPeerIdx := (i == 0).B.?(1.U(idxW), 0.U(idxW))
+        reqState   := isWrReqOp(op).?(uCollectWr, cohRd.?(uLocSnpSend, uUpReq))
+      }
+      when(extAbsWbNow) {
+        extAbsTxnId := io.down(i).req.bits.txnId
+        extState    := eAbsorbWb
+      }
+      when(locAbsWbNow) {
+        locAbsTxnId := io.down(i).req.bits.txnId
+        reqState    := uLocAbsorbWb
+      }
+
+      // Drive downstream snoop requests
+      val isExtTgt = (extState === eSnpSend) & (snpBus === sbExt) & (extPeerIdx === i.U(idxW)) &
+        !isMemberWbMatch(i, savedSnp.addr)
+      val isLocTgt = (reqState === uLocSnpSend) & (snpBus === sbLoc) & (locPeerIdx === i.U(idxW)) &
+        !isMemberWbMatch(i, savedReq.addr)
+      val snpV = isExtTgt | isLocTgt
+      downSnpValids(i) := snpV
+      downSnpFires(i)  := snpV & io.down(i).snp.ready
+      io.down(i).snp.valid           := snpV
+      io.down(i).snp.bits.opcode     := isExtTgt.?(savedSnp.opcode, CoherentSnpOp.SnpUnique.U(3))
+      io.down(i).snp.bits.addr       := isExtTgt.?(savedSnp.addr, savedReq.addr)
+      io.down(i).snp.bits.txnId      := 0.U(linkP.txnIdBits)
+      io.down(i).snp.bits.srcId      := 0.U(linkP.nodeIdBits)
+      io.down(i).snp.bits.dstId      := 0.U(linkP.nodeIdBits)
+      io.down(i).snp.bits.fwdId      := 0.U(linkP.nodeIdBits)
+      io.down(i).snp.bits.retToSrc   := isExtTgt.?(savedSnp.retToSrc, true.B)
+      io.down(i).snp.bits.invalidate := isExtTgt.?(savedSnp.invalidate, true.B)
+
+      when(isExtTgt & io.down(i).snp.ready) { extState := eSnpWait }
+      when(isLocTgt & io.down(i).snp.ready) { reqState := uLocSnpWait }
+
+    val anyDownSnpV    = (0 until n).map[Referable[Bool]](i => downSnpValids(i)).reduce(_ | _)
+    val anyDownSnpFire = (0 until n).map[Referable[Bool]](i => downSnpFires(i)).reduce(_ | _)
+    when(anyDownSnpV & !anyDownSnpFire) { snpOutLock := true.B }
+    when(anyDownSnpFire)                { snpOutLock := false.B }
+
+    // -------------------------------------------------------------------------
+    // D. Downstream DAT_OUT / RSP_OUT Demux (explicitly keyed by CHI DAT opcode)
+    // -------------------------------------------------------------------------
+    for i <- 0 until n do
+      val dOutBits = io.down(i).datOut.bits
+      val dOutOp   = dOutBits.opcode
+      val dIsSnpD  = (dOutOp === CoherentDatOp.SnpRespData.U(3)) | (dOutOp === CoherentDatOp.CompDataFwd.U(3))
+      val dIsWrD   = (dOutOp === CoherentDatOp.CopyBackWrData.U(3)) | (dOutOp === CoherentDatOp.NonCopyBackWrData.U(3))
+
+      val extWaitI = (extState === eSnpWait) & (extPeerIdx === i.U(idxW))
+      val locWaitI = (reqState === uLocSnpWait) & (locPeerIdx === i.U(idxW))
+      val extAbsI  = (extState === eAbsorbWb) & (extPeerIdx === i.U(idxW))
+      val locAbsI  = (reqState === uLocAbsorbWb) & (locPeerIdx === i.U(idxW))
+      val colWrI   = (reqState === uCollectWr) & (owner === i.U(idxW))
+
+      io.down(i).rspOut.ready := extWaitI | locWaitI
+      io.down(i).datOut.ready := ((extWaitI | locWaitI) & dIsSnpD) | ((extAbsI | locAbsI | colWrI) & dIsWrD)
+
+      // Collect write data into wrBuf before issuing upstream REQ
+      when(colWrI & io.down(i).datOut.valid & dIsWrD) {
+        for b <- 0 until lineBeats do
+          when(dOutBits.beat === b.U(beatBits)) {
+            wrBufData(b) := dOutBits.data
+            wrBufMask(b) := dOutBits.mask
+          }
+        wrBufOp     := dOutOp
+        wrBufTxnId  := dOutBits.txnId
+        wrBufDirty  := dOutBits.dirty
+        wrBufSingle := (wrColBeat === 0.U(beatBits)) & dOutBits.last
+        when(dOutBits.last) {
+          wrSendBeat := 0.U(beatBits)
+          reqState   := uUpReq
+        }.otherwise {
+          wrColBeat := incBeat(wrColBeat)
+        }
+      }
+
+      // External snoop data & absorbed WB data
+      when(extWaitI & io.down(i).datOut.valid & dIsSnpD) {
+        when(!extBufDirty | dOutBits.dirty) {
+          for b <- 0 until lineBeats do
+            when(dOutBits.beat === b.U(beatBits)) { extBufData(b) := dOutBits.data }
+        }
+        extBufHit   := true.B
+        extBufDirty := extBufDirty | dOutBits.dirty
+      }
+      when(extAbsI & io.down(i).datOut.valid & dIsWrD) {
+        for b <- 0 until lineBeats do
+          when(dOutBits.beat === b.U(beatBits)) { extBufData(b) := dOutBits.data }
+        extBufHit   := true.B
+        extBufDirty := true.B
+        when(dOutBits.last) { extState := eAbsorbRsp }
+      }
+
+      // Local peer snoop data & absorbed WB data
+      when(locWaitI & io.down(i).datOut.valid & dIsSnpD) {
+        when(!locBufDirty | dOutBits.dirty) {
+          for b <- 0 until lineBeats do
+            when(dOutBits.beat === b.U(beatBits)) { locBufData(b) := dOutBits.data }
+        }
+        locBufHit   := true.B
+        locBufDirty := locBufDirty | dOutBits.dirty
+      }
+      when(locAbsI & io.down(i).datOut.valid & dIsWrD) {
+        for b <- 0 until lineBeats do
+          when(dOutBits.beat === b.U(beatBits)) { locBufData(b) := dOutBits.data }
+        locBufHit   := true.B
+        locBufDirty := true.B
+        when(dOutBits.last) { reqState := uLocAbsorbRsp }
+      }
+
+      // External snoop rspOut completion
+      when(extWaitI & io.down(i).rspOut.valid) {
+        val hitThis   = (io.down(i).rspOut.bits.opcode =/= CoherentRspOp.SnpRespI.U(3)) | extBufHit
+        val dirtyThis = extBufDirty | io.down(i).rspOut.bits.dirty
+        extBufHit   := hitThis
+        extBufDirty := dirtyThis
+        when(extPeerIdx === (n - 1).U(idxW)) {
+          val needDat = hitThis & (savedSnp.retToSrc | dirtyThis)
+          snpBus     := sbNone
+          extDatBeat := 0.U(beatBits)
+          extState   := needDat.?(eSendDat, eSendRsp)
+        }.otherwise {
+          extPeerIdx := incIdx(extPeerIdx)
+          extState   := eSnpSend
+        }
+      }
+
+      // Local peer snoop rspOut completion (always sweep all peers != owner)
+      when(locWaitI & io.down(i).rspOut.valid) {
+        val hitThis   = (io.down(i).rspOut.bits.opcode =/= CoherentRspOp.SnpRespI.U(3)) | locBufHit
+        val dirtyThis = locBufDirty | io.down(i).rspOut.bits.dirty
+        locBufHit   := hitThis
+        locBufDirty := dirtyThis
+        val nextPeer = incIdx(locPeerIdx)
+        val skipOwn  = (nextPeer === owner).?(incIdx(nextPeer), nextPeer)
+        val atLast   = (locPeerIdx === (n - 1).U(idxW)) | ((nextPeer === owner) & (owner === (n - 1).U(idxW)))
+        when(atLast) {
+          snpBus := sbNone
+          val canP2p = hitThis
+          when(canP2p) {
+            locDatBeat := 0.U(beatBits)
+            reqState   := uLocP2pDat
+          }.otherwise {
+            reqState := uUpReq
+          }
+        }.otherwise {
+          locPeerIdx := skipOwn
+          reqState   := uLocSnpSend
+        }
+      }
+
+    // -------------------------------------------------------------------------
+    // E. Upstream REQ, Frame-Locked DAT_OUT, and RSP_OUT
+    // -------------------------------------------------------------------------
+    io.up.req.valid := (reqState === uUpReq) & !extCancelUpWb
+    io.up.req.bits  :<= savedReq
+    when(io.up.req.valid & io.up.req.ready) {
+      wrSendBeat := 0.U(beatBits)
+      reqState   := isWrReq.?(uUpWrDat, uUpWait)
+    }
+
+    val extDatBeatVal = Wire(UInt(linkP.dataBits)); extDatBeatVal := extBufData(0)
+    val wrDatBeatVal  = Wire(UInt(linkP.dataBits)); wrDatBeatVal  := wrBufData(0)
+    val wrDatMaskVal  = Wire(UInt(linkP.dataBytes)); wrDatMaskVal := wrBufMask(0)
+    for b <- 1 until lineBeats do
+      when(extDatBeat === b.U(beatBits)) { extDatBeatVal := extBufData(b) }
+      when(wrSendBeat === b.U(beatBits)) {
+        wrDatBeatVal := wrBufData(b)
+        wrDatMaskVal := wrBufMask(b)
+      }
+    val extDatLast = extDatBeat === (lineBeats - 1).U(beatBits)
+    val wrDatLast  = wrBufSingle | (wrSendBeat === (lineBeats - 1).U(beatBits))
+
+    val rawExtDat   = extState === eSendDat
+    val rawUpWrDat  = reqState === uUpWrDat
+    val grantExtDat = upDatLock.?(upDatLockExt & rawExtDat, rawExtDat)
+    val grantWrDat  = upDatLock.?(!upDatLockExt & rawUpWrDat, !rawExtDat & rawUpWrDat)
+
+    io.up.datOut.valid            := grantExtDat | grantWrDat
+    io.up.datOut.bits.opcode      := grantExtDat.?(CoherentDatOp.SnpRespData.U(3), wrBufOp)
+    io.up.datOut.bits.txnId       := grantExtDat.?(0.U(linkP.txnIdBits), wrBufTxnId)
+    io.up.datOut.bits.srcId       := 0.U(linkP.nodeIdBits)
+    io.up.datOut.bits.dstId       := 0.U(linkP.nodeIdBits)
+    io.up.datOut.bits.beat        := grantExtDat.?(extDatBeat, wrBufSingle.?(0.U(beatBits), wrSendBeat))
+    io.up.datOut.bits.last        := grantExtDat.?(extDatLast, wrDatLast)
+    io.up.datOut.bits.data        := grantExtDat.?(extDatBeatVal, wrDatBeatVal)
+    io.up.datOut.bits.mask        := grantExtDat.?(fullBe, wrDatMaskVal)
+    io.up.datOut.bits.dirty       := grantExtDat.?(extBufDirty, wrBufDirty)
+    io.up.datOut.bits.fault       := false.B
+    io.up.datOut.bits.exclusiveOk := false.B
+
+    when(io.up.datOut.valid) {
+      when(io.up.datOut.ready & io.up.datOut.bits.last) {
+        upDatLock := false.B
+      }.otherwise {
+        upDatLock    := true.B
+        upDatLockExt := grantExtDat
+      }
+    }
+    when(grantExtDat & io.up.datOut.ready) {
+      when(extDatLast) { extState := eSendRsp }
+        .otherwise { extDatBeat := incBeat(extDatBeat) }
+    }
+    when(grantWrDat & io.up.datOut.ready) {
+      when(wrDatLast) { reqState := uUpWait }
+        .otherwise { wrSendBeat := incBeat(wrSendBeat) }
+    }
+
+    io.up.rspOut.valid            := extState === eSendRsp
+    io.up.rspOut.bits.opcode      := (!extBufHit | savedSnp.invalidate).?(CoherentRspOp.SnpRespI.U(3), CoherentRspOp.SnpRespS.U(3))
+    io.up.rspOut.bits.txnId       := 0.U(linkP.txnIdBits)
+    io.up.rspOut.bits.srcId       := 0.U(linkP.nodeIdBits)
+    io.up.rspOut.bits.dstId       := 0.U(linkP.nodeIdBits)
+    io.up.rspOut.bits.fault       := false.B
+    io.up.rspOut.bits.exclusiveOk := false.B
+    io.up.rspOut.bits.dirty       := extBufHit & extBufDirty
+    when(io.up.rspOut.valid & io.up.rspOut.ready) {
+      extState := eIdle
+    }
+
+    // -------------------------------------------------------------------------
+    // F. Upstream DAT_IN / RSP_IN (never blocked by extState) & P2P / WB-Absorb Rsp
+    // -------------------------------------------------------------------------
+    val locDatBeatVal = Wire(UInt(linkP.dataBits)); locDatBeatVal := locBufData(0)
+    for b <- 1 until lineBeats do
+      when(locDatBeat === b.U(beatBits)) { locDatBeatVal := locBufData(b) }
+    val locDatLast = locDatBeat === (lineBeats - 1).U(beatBits)
+
+    val ownerDatRdy = Wire(Bool()); ownerDatRdy := true.B
+    val ownerRspRdy = Wire(Bool()); ownerRspRdy := true.B
+    for i <- 0 until n do
+      val isOwn = owner === i.U(idxW)
+      when(isOwn) {
+        ownerDatRdy := io.down(i).datIn.ready
+        ownerRspRdy := io.down(i).rspIn.ready
+      }
+      val sendP2p = (reqState === uLocP2pDat) & isOwn
+      val fwdDat  = (reqState === uUpWait) & isOwn & io.up.datIn.valid
+      io.down(i).datIn.valid            := sendP2p | fwdDat
+      io.down(i).datIn.bits.opcode      := sendP2p.?(CoherentDatOp.CompData.U(3), io.up.datIn.bits.opcode)
+      io.down(i).datIn.bits.txnId       := sendP2p.?(savedReq.txnId, io.up.datIn.bits.txnId)
+      io.down(i).datIn.bits.srcId       := 0.U(linkP.nodeIdBits)
+      io.down(i).datIn.bits.dstId       := 0.U(linkP.nodeIdBits)
+      io.down(i).datIn.bits.beat        := sendP2p.?(locDatBeat, io.up.datIn.bits.beat)
+      io.down(i).datIn.bits.last        := sendP2p.?(locDatLast, io.up.datIn.bits.last)
+      io.down(i).datIn.bits.data        := sendP2p.?(locDatBeatVal, io.up.datIn.bits.data)
+      io.down(i).datIn.bits.mask        := sendP2p.?(fullBe, io.up.datIn.bits.mask)
+      io.down(i).datIn.bits.dirty       := sendP2p.?(locBufDirty, io.up.datIn.bits.dirty)
+      io.down(i).datIn.bits.fault       := sendP2p.?(false.B, io.up.datIn.bits.fault)
+      io.down(i).datIn.bits.exclusiveOk := sendP2p.?(true.B, io.up.datIn.bits.exclusiveOk)
+
+      val fwdRsp    = (reqState === uUpWait) & isOwn & io.up.rspIn.valid
+      val cancelRsp = (reqState === uCancelWbRsp) & isOwn
+      val extAbsRsp = (extState === eAbsorbRsp) & (extPeerIdx === i.U(idxW)) & !fwdRsp & !cancelRsp
+      val locAbsRsp = (reqState === uLocAbsorbRsp) & (locPeerIdx === i.U(idxW)) & !fwdRsp & !cancelRsp
+      val localWrRsp = cancelRsp | extAbsRsp | locAbsRsp
+      io.down(i).rspIn.valid            := fwdRsp | localWrRsp
+      io.down(i).rspIn.bits.opcode      := localWrRsp.?(CoherentRspOp.WriteResp.U(3), io.up.rspIn.bits.opcode)
+      io.down(i).rspIn.bits.txnId       := localWrRsp.?(
+        cancelRsp.?(savedReq.txnId, extAbsRsp.?(extAbsTxnId, locAbsTxnId)),
+        io.up.rspIn.bits.txnId
+      )
+      io.down(i).rspIn.bits.srcId       := localWrRsp.?(0.U(linkP.nodeIdBits), io.up.rspIn.bits.srcId)
+      io.down(i).rspIn.bits.dstId       := localWrRsp.?(0.U(linkP.nodeIdBits), io.up.rspIn.bits.dstId)
+      io.down(i).rspIn.bits.fault       := localWrRsp.?(false.B, io.up.rspIn.bits.fault)
+      io.down(i).rspIn.bits.exclusiveOk := localWrRsp.?(false.B, io.up.rspIn.bits.exclusiveOk)
+      io.down(i).rspIn.bits.dirty       := localWrRsp.?(false.B, io.up.rspIn.bits.dirty)
+
+      when(cancelRsp & io.down(i).rspIn.ready) {
+        reqState := uIdle
+      }
+      when(extAbsRsp & io.down(i).rspIn.ready) {
+        when(extPeerIdx === (n - 1).U(idxW)) {
+          snpBus     := sbNone
+          extDatBeat := 0.U(beatBits)
+          extState   := eSendDat
+        }.otherwise {
+          extPeerIdx := incIdx(extPeerIdx)
+          extState   := eSnpSend
+        }
+      }
+      when(locAbsRsp & io.down(i).rspIn.ready) {
+        val nextPeer = incIdx(locPeerIdx)
+        val skipOwn  = (nextPeer === owner).?(incIdx(nextPeer), nextPeer)
+        val atLast   = (locPeerIdx === (n - 1).U(idxW)) | ((nextPeer === owner) & (owner === (n - 1).U(idxW)))
+        when(atLast) {
+          snpBus     := sbNone
+          locDatBeat := 0.U(beatBits)
+          reqState   := uLocP2pDat
+        }.otherwise {
+          locPeerIdx := skipOwn
+          reqState   := uLocSnpSend
+        }
+      }
+
+    io.up.datIn.ready := (reqState === uUpWait) & ownerDatRdy
+    io.up.rspIn.ready := (reqState === uUpWait) & ownerRspRdy
+
+    when((reqState === uLocP2pDat) & ownerDatRdy) {
+      when(locDatLast) { reqState := uIdle }
+        .otherwise { locDatBeat := incBeat(locDatBeat) }
+    }
+    when((reqState === uUpWait) & io.up.datIn.valid & ownerDatRdy & io.up.datIn.bits.last) {
+      reqState := uIdle
+    }
+    when((reqState === uUpWait) & io.up.rspIn.valid & ownerRspRdy) {
+      reqState := uIdle
+    }
+
+// -----------------------------------------------------------------------------
+// Integrated Multi-Hart CLINT (0x0200_0000 .. 0x0200_FFFF)
+// -----------------------------------------------------------------------------
+
+class DitDahA3ClintIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
+  val clock       = Flipped(Clock())
+  val reset       = Flipped(Reset())
+  val axi         = Flipped(new AxiBundle(parameter.axi5Parameter.toAxi4Parameter))
+  val timeValue   = Aligned(UInt(64))
+  val irqSoftware = Aligned(UInt(parameter.hartCount))
+  val irqTimer    = Aligned(UInt(parameter.hartCount))
+
+@generator
+object DitDahA3Clint
+    extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3ClintIO, DitDahA3UnitProbe]:
+  override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3Clint"
+
+  private def writeMasked64(oldVal: Referable[UInt], newVal: Referable[UInt], strb: Referable[UInt])(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[UInt] =
+    (7 to 0 by -1).map[Referable[Bits]] { b =>
+      strb.asBits.bit(b).?(newVal.asBits.bits(8 * b + 7, 8 * b), oldVal.asBits.bits(8 * b + 7, 8 * b))
+    }.reduce(_ ## _).asUInt
+
+  def architecture(parameter: DitDahA3Parameter) =
+    val io = summon[Interface[DitDahA3ClintIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val harts   = parameter.hartCount
+    val axiP    = parameter.axi5Parameter.toAxi4Parameter
+    val axi     = io.axi
+
+    val msip     = Seq.fill(harts)(RegInit(false.B))
+    val mtimecmp = Seq.fill(harts)(RegInit(((BigInt(1) << 64) - 1).U(64)))
+    val mtime    = RegInit(0.U(64))
+    val tickDiv  = RegInit(0.U(2))
+
+    tickDiv := (tickDiv + 1.U(2)).asBits.bits(1, 0).asUInt
+    val mtimeInc = tickDiv === 3.U(2)
+
+    val rdValid  = RegInit(false.B)
+    val rdId     = RegInit(0.U(axiP.idBits))
+    val rdAddr   = RegInit(0.U(16))
+    val rdRemLen = RegInit(0.U(8))
+    val rdData   = RegInit(0.U(128))
+    val wrGotAw  = RegInit(false.B)
+    val wrAwId   = RegInit(0.U(axiP.idBits))
+    val wrAddr   = RegInit(0.U(16))
+    val bValid   = RegInit(false.B)
+    val bId      = RegInit(0.U(axiP.idBits))
+
+    def readClintBeat(base: Referable[UInt])(using Block): Referable[UInt] =
+      val msipLo = (0 until harts).filter(h => ((h * 4) & 15) < 8).foldLeft[Referable[UInt]](0.U(64)) { (acc, h) =>
+        val mBase = ((h * 4) & ~15).U(16)
+        val sh    = ((h * 4) & 15) * 8
+        val bit   = ((base === mBase) & msip(h)).?((BigInt(1) << sh).U(64), 0.U(64))
+        (acc.asBits | bit.asBits).asUInt
+      }
+      val msipHi = (0 until harts).filter(h => ((h * 4) & 15) >= 8).foldLeft[Referable[UInt]](0.U(64)) { (acc, h) =>
+        val mBase = ((h * 4) & ~15).U(16)
+        val sh    = (((h * 4) & 15) - 8) * 8
+        val bit   = ((base === mBase) & msip(h)).?((BigInt(1) << sh).U(64), 0.U(64))
+        (acc.asBits | bit.asBits).asUInt
+      }
+      val lo = Wire(UInt(64)); lo := msipLo
+      val hi = Wire(UInt(64)); hi := msipHi
+      for h <- 0 until harts do
+        val cmpBase = ((0x4000 + h * 8) & ~15).U(16)
+        when(base === cmpBase) {
+          if ((h * 8) & 15) == 0 then lo := mtimecmp(h)
+          else hi := mtimecmp(h)
+        }
+      when(base === 0xbff0.U(16)) {
+        hi := mtime
+      }
+      (hi.asBits ## lo.asBits).asUInt
+
+    // Read channel (honors ar.len burst length, advancing 16B per beat)
+    axi.ar.ready := !io.reset.asBool & !rdValid
+    when(axi.ar.valid & axi.ar.ready) {
+      val off  = axi.ar.bits.addr.asBits.bits(15, 0).asUInt
+      val base = (off.asBits.bits(15, 4) ## 0.B(4)).asUInt
+      rdValid  := true.B
+      rdId     := axi.ar.bits.id
+      rdAddr   := base
+      rdRemLen := axi.ar.bits.len
+      rdData   := readClintBeat(base)
+    }
+    axi.r.valid     := rdValid
+    axi.r.bits.id   := rdId
+    axi.r.bits.data := rdData
+    axi.r.bits.resp := 0.U(2)
+    axi.r.bits.last := rdRemLen === 0.U(8)
+    axi.r.bits.user.foreach(_ := 0.U(axiP.userBits))
+    when(rdValid & axi.r.ready) {
+      when(rdRemLen === 0.U(8)) {
+        rdValid := false.B
+      }.otherwise {
+        val nextBase = (rdAddr + 16.U(16)).asBits.bits(15, 0).asUInt
+        rdAddr   := nextBase
+        rdRemLen := (rdRemLen - 1.U(8)).asBits.bits(7, 0).asUInt
+        rdData   := readClintBeat(nextBase)
+      }
+    }
+
+    // Write channel (advances 16B per beat for multi-beat bursts)
+    axi.aw.ready := !io.reset.asBool & !wrGotAw & !bValid
+    axi.w.ready  := !io.reset.asBool & wrGotAw & !bValid
+    when(axi.aw.valid & axi.aw.ready) {
+      wrGotAw := true.B
+      wrAwId  := axi.aw.bits.id
+      wrAddr  := axi.aw.bits.addr.asBits.bits(15, 0).asUInt
+    }
+
+    val mtimeWritten = Wire(Bool()); mtimeWritten := false.B
+    when(axi.w.valid & axi.w.ready) {
+      val base   = (wrAddr.asBits.bits(15, 4) ## 0.B(4)).asUInt
+      val loData = axi.w.bits.data.asBits.bits(63, 0).asUInt
+      val hiData = axi.w.bits.data.asBits.bits(127, 64).asUInt
+      val loStrb = axi.w.bits.strb.asBits.bits(7, 0).asUInt
+      val hiStrb = axi.w.bits.strb.asBits.bits(15, 8).asUInt
+
+      for h <- 0 until harts do
+        val mBase = ((h * 4) & ~15).U(16)
+        val lane  = (h * 4) & 15
+        when(base === mBase) {
+          when(axi.w.bits.strb.asBits.bit(lane)) {
+            msip(h) := axi.w.bits.data.asBits.bit(lane * 8)
+          }
+        }
+        val cmpBase = ((0x4000 + h * 8) & ~15).U(16)
+        when(base === cmpBase) {
+          if ((h * 8) & 15) == 0 then
+            when(loStrb =/= 0.U(8)) { mtimecmp(h) := writeMasked64(mtimecmp(h), loData, loStrb) }
+          else
+            when(hiStrb =/= 0.U(8)) { mtimecmp(h) := writeMasked64(mtimecmp(h), hiData, hiStrb) }
+        }
+      when((base === 0xbff0.U(16)) & (hiStrb =/= 0.U(8))) {
+        mtime        := writeMasked64(mtime, hiData, hiStrb)
+        mtimeWritten := true.B
+      }
+
+      when(axi.w.bits.last) {
+        wrGotAw := false.B
+        bValid  := true.B
+        bId     := wrAwId
+      }.otherwise {
+        wrAddr := (wrAddr + 16.U(16)).asBits.bits(15, 0).asUInt
+      }
+    }
+    when(!mtimeWritten & mtimeInc) {
+      mtime := (mtime + 1.U(64)).asBits.bits(63, 0).asUInt
+    }
+
+    axi.b.valid     := bValid
+    axi.b.bits.id   := bId
+    axi.b.bits.resp := 0.U(2)
+    axi.b.bits.user.foreach(_ := 0.U(axiP.userBits))
+    when(bValid & axi.b.ready) { bValid := false.B }
+
+    io.timeValue   := mtime
+    io.irqSoftware := msip.reverse.map[Referable[Bits]](_.asBits).reduce(_ ## _).asUInt
+    io.irqTimer    := (0 until harts).reverse.map[Referable[Bits]](h => (mtime >= mtimecmp(h)).asBits).reduce(_ ## _).asUInt
+
+// -----------------------------------------------------------------------------
+// Top-Level Multi-Core DitDahA3Cluster (1..16 Harts, Private L2, CHI-E, CLINT)
+// -----------------------------------------------------------------------------
+
+class DitDahA3ClusterLayers(parameter: DitDahA3Parameter) extends LayerInterface(parameter):
+  def layers = DitDahA3LayerSchema.unitLayers(parameter.enableFormalLayers)
+
+class DitDahA3ClusterProbe(parameter: DitDahA3Parameter)
+    extends DVBundle[DitDahA3Parameter, DitDahA3ClusterLayers](parameter)
+
+class DitDahA3ClusterInterface(parameter: DitDahA3Parameter) extends HWBundle(parameter):
+  val clock        = Flipped(Clock())
+  val reset        = Flipped(Reset())
+  val irqExternalM = Flipped(UInt(parameter.hartCount))
+  val irqExternalS = Flipped(UInt(parameter.hartCount))
+  val axi          = Option.when(!parameter.externalAxi5)(Aligned(new AxiBundle(parameter.axi5Parameter.toAxi4Parameter)))
+  val axi5         = Option.when(parameter.externalAxi5)(Aligned(new Axi5Bundle(parameter.axi5Parameter)))
+  val dmaAxi       = Option.when(parameter.enableCoherentDma)(Flipped(new AxiBundle(parameter.axi5Parameter.toAxi4Parameter)))
+  val hartTrapped  = Aligned(UInt(parameter.hartCount))
+  val hartBusy     = Aligned(UInt(parameter.hartCount))
+  val fabricIdle   = Aligned(Bool())
+  val snoopCount   = Aligned(UInt(32))
+
+@generator
+object DitDahA3Cluster
+    extends Generator[DitDahA3Parameter, DitDahA3ClusterLayers, DitDahA3ClusterInterface, DitDahA3ClusterProbe]:
+  override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3Cluster"
+
+  private def wireChiLink(src: Ref[ChiELinkPort], dst: Ref[ChiELinkPort], hasSnp: Boolean, hasSysco: Boolean)(using
+    Arena, Context, Block, InstanceContext
+  ): Unit =
+    dst.txSActive       := src.txSActive
+    dst.txLinkActiveReq := src.txLinkActiveReq
+    src.txLinkActiveAck := dst.txLinkActiveAck
+    src.rxSActive       := dst.rxSActive
+    src.rxLinkActiveReq := dst.rxLinkActiveReq
+    dst.rxLinkActiveAck := src.rxLinkActiveAck
+
+    dst.txReq.flitPend := src.txReq.flitPend
+    dst.txReq.flitV    := src.txReq.flitV
+    dst.txReq.flit     := src.txReq.flit
+    src.txReq.lcrdv    := dst.txReq.lcrdv
+
+    dst.txRsp.flitPend := src.txRsp.flitPend
+    dst.txRsp.flitV    := src.txRsp.flitV
+    dst.txRsp.flit     := src.txRsp.flit
+    src.txRsp.lcrdv    := dst.txRsp.lcrdv
+
+    dst.txDat.flitPend := src.txDat.flitPend
+    dst.txDat.flitV    := src.txDat.flitV
+    dst.txDat.flit     := src.txDat.flit
+    src.txDat.lcrdv    := dst.txDat.lcrdv
+
+    src.rxRsp.flitPend := dst.rxRsp.flitPend
+    src.rxRsp.flitV    := dst.rxRsp.flitV
+    src.rxRsp.flit     := dst.rxRsp.flit
+    dst.rxRsp.lcrdv    := src.rxRsp.lcrdv
+
+    src.rxDat.flitPend := dst.rxDat.flitPend
+    src.rxDat.flitV    := dst.rxDat.flitV
+    src.rxDat.flit     := dst.rxDat.flit
+    dst.rxDat.lcrdv    := src.rxDat.lcrdv
+
+    if hasSnp then
+      val sSnp = src.rxSnp.get
+      val dSnp = dst.rxSnp.get
+      sSnp.flitPend := dSnp.flitPend
+      sSnp.flitV    := dSnp.flitV
+      sSnp.flit     := dSnp.flit
+      dSnp.lcrdv    := sSnp.lcrdv
+
+    if hasSysco then
+      dst.txSyscoReq.get := src.txSyscoReq.get
+      src.txSyscoAck.get := dst.txSyscoAck.get
+      src.rxSyscoReq.get := dst.rxSyscoReq.get
+      dst.rxSyscoAck.get := src.rxSyscoAck.get
+
+  private def wireCoherentLink(src: Ref[CoherentLinkPort], dst: Ref[CoherentLinkPort])(using
+    Arena, Context, Block, InstanceContext
+  ): Unit =
+    dst.req.valid    := src.req.valid
+    dst.req.bits     :<= src.req.bits
+    src.req.ready    := dst.req.ready
+
+    src.snp.valid    := dst.snp.valid
+    src.snp.bits     :<= dst.snp.bits
+    dst.snp.ready    := src.snp.ready
+
+    dst.rspOut.valid := src.rspOut.valid
+    dst.rspOut.bits  :<= src.rspOut.bits
+    src.rspOut.ready := dst.rspOut.ready
+
+    src.rspIn.valid  := dst.rspIn.valid
+    src.rspIn.bits   :<= dst.rspIn.bits
+    dst.rspIn.ready  := src.rspIn.ready
+
+    dst.datOut.valid := src.datOut.valid
+    dst.datOut.bits  :<= src.datOut.bits
+    src.datOut.ready := dst.datOut.ready
+
+    src.datIn.valid  := dst.datIn.valid
+    src.datIn.bits   :<= dst.datIn.bits
+    dst.datIn.ready  := src.datIn.ready
+
+  def architecture(parameter: DitDahA3Parameter) =
+    parameter.validateRtl()
+    require(parameter.chiInterconnect, "DitDahA3Cluster requires chiInterconnect = true")
+    require(parameter.archRegs == 32, "DitDahA3Cluster requires archRegs == 32")
+
+    val io = summon[Interface[DitDahA3ClusterInterface]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val harts      = parameter.hartCount
+    val l2Bytes    = if parameter.l2CacheBytes == 0 then 65536 else parameter.l2CacheBytes
+    val coreParam  = parameter.copy(l2CacheBytes = l2Bytes, enableTrace = false, enableFormalLayers = false)
+    val chiParam   = parameter.chiParameter.copy(enableFormalLayers = false)
+    val chiNoSysco = chiParam.copy(enableSysco = false)
+
+    val numRnf    = math.min(harts, 4)
+    val rnfIds    = (0 until numRnf).toVector
+    val rniIds    = if parameter.enableCoherentDma then Vector(8) else Vector.empty[Int]
+    val hnfId     = 16
+    val snfId     = 32
+    val samSize   = BigInt(1) << (chiParam.addrBits - 1)
+    val dirEntries = if harts >= 4 then 256 else 128
+
+    // -------------------------------------------------------------------------
+    // 1. Integrated CLINT
+    // -------------------------------------------------------------------------
+    val clint = DitDahA3Clint.instantiate(coreParam)
+    clint.io.clock := io.clock
+    clint.io.reset := io.reset
+
+    // -------------------------------------------------------------------------
+    // 2. Per-Hart Core + Private 8-Way L2 Cache + L2-CHI Adapter
+    // -------------------------------------------------------------------------
+    val cores    = (0 until harts).map(_ => DitDahA3Module.instantiate(coreParam))
+    val l2s      = (0 until harts).map(_ => DitDahA3L2Cache.instantiate(coreParam))
+    val adapters = (0 until harts).map(_ => DitDahA3L2ChiAdapter.instantiate(coreParam))
+
+    for h <- 0 until harts do
+      val c = cores(h)
+      val l = l2s(h)
+      val a = adapters(h)
+
+      c.io.clock        := io.clock
+      c.io.reset        := io.reset
+      c.io.hartId       := h.U(64)
+      c.io.timeValue    := clint.io.timeValue
+      c.io.irqSoftware  := clint.io.irqSoftware.asBits.bit(h)
+      c.io.irqTimer     := clint.io.irqTimer.asBits.bit(h)
+      c.io.irqExternalM := io.irqExternalM.asBits.bit(h)
+      c.io.irqExternalS := io.irqExternalS.asBits.bit(h)
+
+      l.io.clock    := io.clock
+      l.io.reset    := io.reset
+      l.io.flushReq := false.B
+
+      // Core AXI -> L2 upAxi
+      l.io.upAxi.ar.valid := c.io.axi.ar.valid
+      l.io.upAxi.ar.bits  :<= c.io.axi.ar.bits
+      c.io.axi.ar.ready   := l.io.upAxi.ar.ready
+      c.io.axi.r.valid    := l.io.upAxi.r.valid
+      c.io.axi.r.bits     :<= l.io.upAxi.r.bits
+      l.io.upAxi.r.ready  := c.io.axi.r.ready
+      l.io.upAxi.aw.valid := c.io.axi.aw.valid
+      l.io.upAxi.aw.bits  :<= c.io.axi.aw.bits
+      c.io.axi.aw.ready   := l.io.upAxi.aw.ready
+      l.io.upAxi.w.valid  := c.io.axi.w.valid
+      l.io.upAxi.w.bits   :<= c.io.axi.w.bits
+      c.io.axi.w.ready    := l.io.upAxi.w.ready
+      c.io.axi.b.valid    := l.io.upAxi.b.valid
+      c.io.axi.b.bits     :<= l.io.upAxi.b.bits
+      l.io.upAxi.b.ready  := c.io.axi.b.ready
+
+      // L2 back-invalidation <-> Core L1D back-invalidation
+      c.io.backInvReq.get.valid  := l.io.backInvReq.valid
+      c.io.backInvReq.get.bits   :<= l.io.backInvReq.bits
+      l.io.backInvReq.ready      := c.io.backInvReq.get.ready
+      l.io.backInvResp.valid     := c.io.backInvResp.get.valid
+      l.io.backInvResp.bits      :<= c.io.backInvResp.get.bits
+      c.io.backInvResp.get.ready := l.io.backInvResp.ready
+
+      // L2 downAxi + snoop <-> Adapter
+      a.io.clock := io.clock
+      a.io.reset := io.reset
+      a.io.l2Axi.ar.valid := l.io.downAxi.ar.valid
+      a.io.l2Axi.ar.bits  :<= l.io.downAxi.ar.bits
+      l.io.downAxi.ar.ready := a.io.l2Axi.ar.ready
+      l.io.downAxi.r.valid  := a.io.l2Axi.r.valid
+      l.io.downAxi.r.bits   :<= a.io.l2Axi.r.bits
+      a.io.l2Axi.r.ready    := l.io.downAxi.r.ready
+      a.io.l2Axi.aw.valid := l.io.downAxi.aw.valid
+      a.io.l2Axi.aw.bits  :<= l.io.downAxi.aw.bits
+      l.io.downAxi.aw.ready := a.io.l2Axi.aw.ready
+      a.io.l2Axi.w.valid  := l.io.downAxi.w.valid
+      a.io.l2Axi.w.bits   :<= l.io.downAxi.w.bits
+      l.io.downAxi.w.ready  := a.io.l2Axi.w.ready
+      l.io.downAxi.b.valid  := a.io.l2Axi.b.valid
+      l.io.downAxi.b.bits   :<= a.io.l2Axi.b.bits
+      a.io.l2Axi.b.ready    := l.io.downAxi.b.ready
+
+      l.io.fillPassDirty.get := a.io.l2FillPassDirty
+      l.io.snoopReq.valid    := a.io.l2SnoopReq.valid
+      l.io.snoopReq.bits     :<= a.io.l2SnoopReq.bits
+      a.io.l2SnoopReq.ready  := l.io.snoopReq.ready
+      a.io.l2SnoopResp.valid := l.io.snoopResp.valid
+      a.io.l2SnoopResp.bits  :<= l.io.snoopResp.bits
+      l.io.snoopResp.ready   := a.io.l2SnoopResp.ready
+
+    // -------------------------------------------------------------------------
+    // 3. CHI-E Fabric: RN-Fs (1..4), ICN (Crossbar/Ring), HN-F, SN-F, opt RN-I
+    // -------------------------------------------------------------------------
+    val rnfs = rnfIds.map { nid =>
+      DitDahA3ChiRnf.instantiate(
+        DitDahA3ChiRnfParameter(
+          chi = chiParam,
+          mshrCount = 4,
+          nodeId = nid,
+          defaultHomeNodeId = hnfId,
+          linkPhysicalAddressBits = 56,
+          linkTxnIdBits = 6,
+          linkNodeIdBits = 4,
+          enableFormalLayers = false,
+          moduleNameOverride = s"DitDahA3ChiRnf_n$nid"
+        )
+      )
+    }
+
+    for g <- 0 until numRnf do
+      val rnf = rnfs(g)
+      rnf.io.clock.clock := io.clock
+      rnf.io.reset.reset := io.reset
+      rnf.io.linkEnable  := !io.reset.asBool
+      rnf.io.syscoReqIn.foreach(_ := !io.reset.asBool)
+
+      val members = (0 until harts).filter(_ % numRnf == g)
+      if members.size == 1 then
+        wireCoherentLink(adapters(members.head).io.link, rnf.io.cluster)
+      else
+        val gmux = DitDahA3GroupMux.instantiate(DitDahA3GroupMuxParameter(parameter.chiDataBits, members.size))
+        gmux.io.clock := io.clock
+        gmux.io.reset := io.reset
+        for (h, idx) <- members.zipWithIndex do
+          wireCoherentLink(adapters(h).io.link, gmux.io.down(idx))
+        wireCoherentLink(gmux.io.up, rnf.io.cluster)
+
+    val icn = DitDahA3ChiIcn.instantiate(
+      DitDahA3ChiIcnParameter(
+        chi = chiParam,
+        topology = parameter.chiTopology,
+        rnfNodeIds = rnfIds,
+        rniNodeIds = rniIds,
+        hnfNodeIds = Vector(hnfId),
+        snfNodeIds = Vector(snfId),
+        samRanges = Vector(AddressRange("cluster0", BigInt(0), samSize)),
+        samHnfIndex = Vector(0),
+        enableFormalLayers = false,
+        exportIdle = true
+      )
+    )
+    icn.io.clock.clock := io.clock
+    icn.io.reset.reset := io.reset
+
+    val hnf = DitDahA3ChiHnf.instantiate(
+      DitDahA3ChiHnfParameter(
+        chi = chiParam,
+        hnfNodeId = hnfId,
+        snfNodeId = snfId,
+        rnfNodeIds = rnfIds,
+        rniNodeIds = rniIds,
+        pocEntries = 8,
+        dirEntries = dirEntries,
+        dirWays = 4,
+        enableFormalLayers = false,
+        exportIdle = true
+      )
+    )
+    hnf.io.clock.clock := io.clock
+    hnf.io.reset.reset := io.reset
+
+    val axiP = parameter.axi5Parameter
+    val snf = DitDahA3ChiSnfAxiBridge.instantiate(
+      DitDahA3ChiSnfAxiBridgeParameter(
+        chi = chiNoSysco,
+        axiAddressBits = axiP.addressBits,
+        axiDataBits = axiP.dataBits,
+        axiIdBits = axiP.idBits,
+        axiRegionBits = axiP.regionBits,
+        slots = 4,
+        nodeId = snfId,
+        enableEarlyWriteAck = false,
+        enableAxi5 = parameter.externalAxi5,
+        enableAxi5Atomic = parameter.externalAxi5,
+        enableAxi5Wakeup = parameter.externalAxi5,
+        enableAxi5Poison = false,
+        enableFormalLayers = false
+      )
+    )
+    snf.io.clock.clock := io.clock
+    snf.io.reset.reset := io.reset
+    snf.io.txEnable    := !io.reset.asBool
+
+    val rniOpt = Option.when(parameter.enableCoherentDma) {
+      val rni = DitDahA3ChiRniDmaBridge.instantiate(
+        DitDahA3ChiRniDmaBridgeParameter(
+          chi = chiNoSysco,
+          axiAddressBits = axiP.addressBits,
+          axiDataBits = axiP.dataBits,
+          axiIdBits = axiP.idBits,
+          axiRegionBits = axiP.regionBits,
+          maxOutstanding = 4,
+          srcNodeId = 8,
+          homeNodeId = hnfId,
+          homeNodeCount = 1,
+          memoryRegions = parameter.memoryRegions,
+          enableFormalLayers = false
+        )
+      )
+      rni.io.clock.clock := io.clock
+      rni.io.reset.reset := io.reset
+      rni.io.txEnable    := !io.reset.asBool
+      rni
+    }
+
+    val icnRnfPorts = Seq(icn.io.rnf0) ++ icn.io.rnf1 ++ icn.io.rnf2 ++ icn.io.rnf3
+    for g <- 0 until numRnf do
+      wireChiLink(rnfs(g).io.chi, icnRnfPorts(g), hasSnp = true, hasSysco = chiParam.enableSysco)
+
+    rniOpt.foreach { rni =>
+      wireChiLink(rni.io.chi, icn.io.rni0.get, hasSnp = false, hasSysco = false)
+      val extDma = io.dmaAxi.get
+      rni.io.dmaAxi.ar.valid := extDma.ar.valid
+      rni.io.dmaAxi.ar.bits  :<= extDma.ar.bits
+      extDma.ar.ready        := rni.io.dmaAxi.ar.ready
+      extDma.r.valid         := rni.io.dmaAxi.r.valid
+      extDma.r.bits          :<= rni.io.dmaAxi.r.bits
+      rni.io.dmaAxi.r.ready  := extDma.r.ready
+      rni.io.dmaAxi.aw.valid := extDma.aw.valid
+      rni.io.dmaAxi.aw.bits  :<= extDma.aw.bits
+      extDma.aw.ready        := rni.io.dmaAxi.aw.ready
+      rni.io.dmaAxi.w.valid  := extDma.w.valid
+      rni.io.dmaAxi.w.bits   :<= extDma.w.bits
+      extDma.w.ready         := rni.io.dmaAxi.w.ready
+      extDma.b.valid         := rni.io.dmaAxi.b.valid
+      extDma.b.bits          :<= rni.io.dmaAxi.b.bits
+      rni.io.dmaAxi.b.ready  := extDma.b.ready
+    }
+
+    wireChiLink(icn.io.hnf0, hnf.io.icn, hasSnp = true, hasSysco = chiParam.enableSysco)
+    icn.io.hnfSnpTgt0.nodeId := hnf.io.snpTgt.nodeId
+    wireChiLink(hnf.io.mem, icn.io.hnfMem0, hasSnp = false, hasSysco = false)
+    wireChiLink(icn.io.snf0, snf.io.chi, hasSnp = false, hasSysco = false)
+
+    // -------------------------------------------------------------------------
+    // 4. SN-F Downstream AXI4/AXI5 Splitter (CLINT 0x0200_0000..0x0200_FFFF vs Ext)
+    // -------------------------------------------------------------------------
+    def isClintAddr(addr: Referable[UInt])(using Block): Referable[Bool] =
+      addr.asBits.bits(axiP.addressBits - 1, 16) === 0x0200.B(axiP.addressBits - 16)
+
+    // Tiny 8-entry AW target FIFO so W beats strictly follow AW order
+    val wFifoMem  = Seq.fill(8)(RegInit(false.B))
+    val wFifoRd   = RegInit(0.U(3))
+    val wFifoWr   = RegInit(0.U(3))
+    val wFifoCnt  = RegInit(0.U(4))
+    val wFifoFull = wFifoCnt === 8.U(4)
+    val wFifoEmpty = wFifoCnt === 0.U(4)
+    val wFifoHead = Wire(Bool()); wFifoHead := wFifoMem(0)
+    for k <- 1 until 8 do when(wFifoRd === k.U(3)) { wFifoHead := wFifoMem(k) }
+
+    // Track R burst owner so multi-beat ext reads never interleave with CLINT reads
+    val rLock      = RegInit(false.B)
+    val rLockClint = RegInit(false.B)
+
+    val snfArValid = snf.io.axi.map(_.ar.valid).getOrElse(snf.io.axi5.get.ar.valid)
+    val snfArBits  = snf.io.axi.map(_.ar.bits).getOrElse(snf.io.axi5.get.ar.bits)
+    val snfRReady  = snf.io.axi.map(_.r.ready).getOrElse(snf.io.axi5.get.r.ready)
+    val snfAwValid = snf.io.axi.map(_.aw.valid).getOrElse(snf.io.axi5.get.aw.valid)
+    val snfAwAddr  = snf.io.axi.map(_.aw.bits.addr).getOrElse(snf.io.axi5.get.aw.bits.addr)
+    val snfWValid  = snf.io.axi.map(_.w.valid).getOrElse(snf.io.axi5.get.w.valid)
+    val snfWData   = snf.io.axi.map(_.w.bits.data).getOrElse(snf.io.axi5.get.w.bits.data)
+    val snfWStrb   = snf.io.axi.map(_.w.bits.strb).getOrElse(snf.io.axi5.get.w.bits.strb)
+    val snfWLast   = snf.io.axi.map(_.w.bits.last).getOrElse(snf.io.axi5.get.w.bits.last)
+    val snfBReady  = snf.io.axi.map(_.b.ready).getOrElse(snf.io.axi5.get.b.ready)
+
+    val arToClint = isClintAddr(snfArBits.addr)
+    val awToClint = isClintAddr(snfAwAddr)
+
+    val extArReady = io.axi.map(_.ar.ready).getOrElse(io.axi5.get.ar.ready)
+    val extAwReady = io.axi.map(_.aw.ready).getOrElse(io.axi5.get.aw.ready)
+    val extWReady  = io.axi.map(_.w.ready).getOrElse(io.axi5.get.w.ready)
+    val extRValid  = io.axi.map(_.r.valid).getOrElse(io.axi5.get.r.valid)
+    val extRId     = io.axi.map(_.r.bits.id).getOrElse(io.axi5.get.r.bits.id)
+    val extRData   = io.axi.map(_.r.bits.data).getOrElse(io.axi5.get.r.bits.data)
+    val extRResp   = io.axi.map(_.r.bits.resp).getOrElse(io.axi5.get.r.bits.resp)
+    val extRLast   = io.axi.map(_.r.bits.last).getOrElse(io.axi5.get.r.bits.last)
+    val extBValid  = io.axi.map(_.b.valid).getOrElse(io.axi5.get.b.valid)
+    val extBId     = io.axi.map(_.b.bits.id).getOrElse(io.axi5.get.b.bits.id)
+    val extBResp   = io.axi.map(_.b.bits.resp).getOrElse(io.axi5.get.b.bits.resp)
+
+    clint.io.axi.ar.valid := snfArValid & arToClint
+    clint.io.axi.ar.bits  :<= snfArBits
+    clint.io.axi.aw.valid := snfAwValid & awToClint & !wFifoFull
+    clint.io.axi.aw.bits.id     := snf.io.axi.map(_.aw.bits.id).getOrElse(snf.io.axi5.get.aw.bits.id)
+    clint.io.axi.aw.bits.addr   := snfAwAddr
+    clint.io.axi.aw.bits.len    := snf.io.axi.map(_.aw.bits.len).getOrElse(snf.io.axi5.get.aw.bits.len)
+    clint.io.axi.aw.bits.size   := snf.io.axi.map(_.aw.bits.size).getOrElse(snf.io.axi5.get.aw.bits.size)
+    clint.io.axi.aw.bits.burst  := snf.io.axi.map(_.aw.bits.burst).getOrElse(snf.io.axi5.get.aw.bits.burst)
+    clint.io.axi.aw.bits.lock   := snf.io.axi.map(_.aw.bits.lock).getOrElse(snf.io.axi5.get.aw.bits.lock)
+    clint.io.axi.aw.bits.cache  := snf.io.axi.map(_.aw.bits.cache).getOrElse(snf.io.axi5.get.aw.bits.cache)
+    clint.io.axi.aw.bits.prot   := snf.io.axi.map(_.aw.bits.prot).getOrElse(snf.io.axi5.get.aw.bits.prot)
+    clint.io.axi.aw.bits.qos    := snf.io.axi.map(_.aw.bits.qos).getOrElse(snf.io.axi5.get.aw.bits.qos)
+    clint.io.axi.aw.bits.region.foreach(_ := 0.U(axiP.regionBits))
+    clint.io.axi.aw.bits.user.foreach(_ := 0.U(axiP.userBits))
+
+    val snfArReadyVal = arToClint.?(clint.io.axi.ar.ready, extArReady)
+    val snfAwReadyVal = !wFifoFull & awToClint.?(clint.io.axi.aw.ready, extAwReady)
+    val snfAwFire     = snfAwValid & snfAwReadyVal
+
+    val wRouteClint   = !wFifoEmpty & wFifoHead
+    val wRouteExt     = !wFifoEmpty & !wFifoHead
+    clint.io.axi.w.valid     := snfWValid & wRouteClint
+    clint.io.axi.w.bits.data := snfWData
+    clint.io.axi.w.bits.strb := snfWStrb
+    clint.io.axi.w.bits.last := snfWLast
+    clint.io.axi.w.bits.user.foreach(_ := 0.U(axiP.userBits))
+
+    val snfWReadyVal = !wFifoEmpty & wFifoHead.?(clint.io.axi.w.ready, extWReady)
+    val snfWLastFire = snfWValid & snfWReadyVal & snfWLast
+
+    when(snfAwFire) {
+      for k <- 0 until 8 do when(wFifoWr === k.U(3)) { wFifoMem(k) := awToClint }
+      wFifoWr := (wFifoWr + 1.U(3)).asBits.bits(2, 0).asUInt
+    }
+    when(snfWLastFire) {
+      wFifoRd := (wFifoRd + 1.U(3)).asBits.bits(2, 0).asUInt
+    }
+    when(snfAwFire & !snfWLastFire) {
+      wFifoCnt := (wFifoCnt + 1.U(4)).asBits.bits(3, 0).asUInt
+    }
+    when(!snfAwFire & snfWLastFire) {
+      wFifoCnt := (wFifoCnt - 1.U(4)).asBits.bits(3, 0).asUInt
+    }
+
+    val pickClintR = rLock.?(rLockClint, clint.io.axi.r.valid)
+    val rOutValid  = pickClintR.?(clint.io.axi.r.valid, extRValid)
+    val rOutId     = pickClintR.?(clint.io.axi.r.bits.id, extRId)
+    val rOutData   = pickClintR.?(clint.io.axi.r.bits.data, extRData)
+    val rOutResp   = pickClintR.?(clint.io.axi.r.bits.resp, extRResp)
+    val rOutLast   = pickClintR.?(clint.io.axi.r.bits.last, extRLast)
+    clint.io.axi.r.ready := pickClintR & snfRReady
+    val extRReadyVal     = !pickClintR & snfRReady
+    when(rOutValid & snfRReady) {
+      when(rOutLast) {
+        rLock := false.B
+      }.otherwise {
+        rLock      := true.B
+        rLockClint := pickClintR
+      }
+    }
+
+    val pickClintB = clint.io.axi.b.valid
+    val bOutValid  = pickClintB | extBValid
+    val bOutId     = pickClintB.?(clint.io.axi.b.bits.id, extBId)
+    val bOutResp   = pickClintB.?(clint.io.axi.b.bits.resp, extBResp)
+    clint.io.axi.b.ready := pickClintB & snfBReady
+    val extBReadyVal     = !pickClintB & snfBReady
+
+    if !parameter.externalAxi5 then
+      val s = snf.io.axi.get
+      val e = io.axi.get
+      s.ar.ready     := snfArReadyVal
+      s.aw.ready     := snfAwReadyVal
+      s.w.ready      := snfWReadyVal
+      s.r.valid      := rOutValid
+      s.r.bits.id    := rOutId
+      s.r.bits.data  := rOutData
+      s.r.bits.resp  := rOutResp
+      s.r.bits.last  := rOutLast
+      s.r.bits.user.foreach(_ := 0.U(axiP.userBits))
+      s.b.valid      := bOutValid
+      s.b.bits.id    := bOutId
+      s.b.bits.resp  := bOutResp
+      s.b.bits.user.foreach(_ := 0.U(axiP.userBits))
+
+      e.ar.valid := s.ar.valid & !arToClint
+      e.ar.bits  :<= s.ar.bits
+      e.aw.valid := s.aw.valid & !awToClint & !wFifoFull
+      e.aw.bits  :<= s.aw.bits
+      e.w.valid  := s.w.valid & wRouteExt
+      e.w.bits   :<= s.w.bits
+      e.r.ready  := extRReadyVal
+      e.b.ready  := extBReadyVal
+    else
+      val s = snf.io.axi5.get
+      val e = io.axi5.get
+      s.ar.ready     := snfArReadyVal
+      s.aw.ready     := snfAwReadyVal
+      s.w.ready      := snfWReadyVal
+      s.r.valid      := rOutValid
+      s.r.bits.id    := rOutId
+      s.r.bits.data  := rOutData
+      s.r.bits.resp  := rOutResp
+      s.r.bits.last  := rOutLast
+      s.r.bits.user.foreach(_ := 0.U(axiP.userBits))
+      s.r.bits.poison.foreach(_ := 0.U(axiP.poisonBits))
+      s.b.valid      := bOutValid
+      s.b.bits.id    := bOutId
+      s.b.bits.resp  := bOutResp
+      s.b.bits.user.foreach(_ := 0.U(axiP.userBits))
+
+      e.ar.valid := s.ar.valid & !arToClint
+      e.ar.bits  :<= s.ar.bits
+      e.aw.valid := s.aw.valid & !awToClint & !wFifoFull
+      e.aw.bits  :<= s.aw.bits
+      e.w.valid  := s.w.valid & wRouteExt
+      e.w.bits   :<= s.w.bits
+      e.r.ready  := extRReadyVal
+      e.b.ready  := extBReadyVal
+      e.awakeup.foreach(_ := s.awakeup.get)
+
+    // -------------------------------------------------------------------------
+    // 5. Status & CHI-E Snoop Activity Counter
+    // -------------------------------------------------------------------------
+    val snpCntReg = RegInit(0.U(32))
+    val snpFlitsThisCyc = rnfs
+      .map[Referable[UInt]](r => r.io.chi.rxSnp.get.flitV.?(1.U(32), 0.U(32)))
+      .reduce((a, b) => (a + b).asBits.bits(31, 0).asUInt)
+    snpCntReg := (snpCntReg + snpFlitsThisCyc).asBits.bits(31, 0).asUInt
+
+    io.hartTrapped := cores.reverse.map[Referable[Bits]](_.io.status.trapped.asBits).reduce(_ ## _).asUInt
+    io.hartBusy    := cores.reverse.map[Referable[Bits]](_.io.status.busy.asBits).reduce(_ ## _).asUInt
+    val rnfsIdle   = rnfs.map[Referable[Bool]](_.io.idle).reduce(_ & _)
+    val l2sIdle    = l2s.map[Referable[Bool]](l => !l.io.busy).reduce(_ & _)
+    val rniIdle    = rniOpt.map[Referable[Bool]](_.io.idle).getOrElse(true.B)
+    io.fabricIdle  := rnfsIdle & l2sIdle & icn.io.idle.get & hnf.io.idle.get & snf.io.idle & rniIdle
+    io.snoopCount  := snpCntReg

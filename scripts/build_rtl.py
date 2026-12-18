@@ -30,6 +30,8 @@ TOP_GENERATORS = {
     "DitDahA3FpPrf": "DitDahA3FpPrf",
     "DitDahA3Lsq": "DitDahA3Lsq",
     "DitDahA3DCache": "DitDahA3DCache",
+    "DitDahA3L2Cache": "DitDahA3L2Cache",
+    "DitDahA3Cluster": "DitDahA3Cluster",
     "DitDahA3Atomic": "DitDahA3Atomic",
     "DitDahA3BitManip": "DitDahA3BitManip",
     "DitDahA3MulDiv": "DitDahA3MulDiv",
@@ -37,7 +39,137 @@ TOP_GENERATORS = {
     "DitDahA3Mmu": "DitDahA3Mmu",
     "DitDahA3Csr": "DitDahA3Csr",
     "DitDahA3FpuPipe": "DitDahA3Fpu",
+    "DitDahA3ChiLink": "DitDahA3ChiLink",
+    "DitDahA3ChiRnf": "DitDahA3ChiRnf",
+    "DitDahA3ChiHnf": "DitDahA3ChiHnf",
+    "DitDahA3ChiIcn": "DitDahA3ChiIcn",
+    "DitDahA3ChiSnfAxiBridge": "DitDahA3ChiSnfAxiBridge",
+    "DitDahA3ChiRniDmaBridge": "DitDahA3ChiRniDmaBridge",
+    "DitDahA3ChiExtSyntheke": "DitDahA3ChiExtSyntheke",
 }
+
+CHI_UNIT_TOPS = {
+    "DitDahA3ChiLink",
+    "DitDahA3ChiRnf",
+    "DitDahA3ChiHnf",
+    "DitDahA3ChiIcn",
+    "DitDahA3ChiSnfAxiBridge",
+    "DitDahA3ChiRniDmaBridge",
+    "DitDahA3ChiExtSyntheke",
+}
+
+
+def build_chi_unit_params(top: str, formal_layers: bool, config_path: Path | None) -> dict:
+    """Build parameter JSON for standalone CHI-E unit elaboration."""
+    chi_base = {
+        "nodeIdBits": 7,
+        "txnIdBits": 12,
+        "addrBits": 48,
+        "dataBits": 256,
+        "lCreditDepth": 4,
+        "pipelineStages": 1,
+        "enableDct": True,
+        "enableDmt": True,
+        "reqRsvdcBits": 0,
+        "enableSysco": False,
+        "enableFormalLayers": False,
+    }
+    if config_path is not None:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        if "parameters" in raw and isinstance(raw["parameters"], dict):
+            raw = raw["parameters"]
+        if "chi" in raw or "nodeIdBits" in raw:
+            params = dict(raw)
+            params["enableFormalLayers"] = formal_layers
+            return params
+        chi_base["nodeIdBits"] = raw.get("chiNodeIdBits", chi_base["nodeIdBits"])
+        chi_base["dataBits"] = raw.get("chiDataBits", chi_base["dataBits"])
+        chi_base["lCreditDepth"] = raw.get("chiLCreditDepth", chi_base["lCreditDepth"])
+        chi_base["pipelineStages"] = raw.get("chiPipelineStages", chi_base["pipelineStages"])
+        chi_base["enableDct"] = raw.get("chiEnableDct", chi_base["enableDct"])
+        chi_base["enableDmt"] = raw.get("chiEnableDmt", chi_base["enableDmt"])
+        chi_base["enableSysco"] = raw.get("enableChiSysco", chi_base["enableSysco"])
+        topology = raw.get("chiTopology", "Crossbar")
+        enable_axi5 = raw.get("externalAxi5", False)
+        ext_mode = raw.get("externalChiMode", "Rnf")
+    else:
+        topology = "Crossbar"
+        enable_axi5 = False
+        ext_mode = "Rnf"
+
+    if top == "DitDahA3ChiLink":
+        return dict(chi_base, enableFormalLayers=formal_layers)
+    if top == "DitDahA3ChiRnf":
+        return {
+            "chi": chi_base,
+            "mshrCount": 4,
+            "nodeId": 1,
+            "defaultHomeNodeId": 16,
+            "enableFormalLayers": formal_layers,
+        }
+    if top == "DitDahA3ChiHnf":
+        return {
+            "chi": chi_base,
+            "hnfNodeId": 16,
+            "snfNodeId": 32,
+            "rnfNodeIds": [0, 1],
+            "rniNodeIds": [8],
+            "pocEntries": 4,
+            "dirEntries": 8,
+            "dirWays": 1,
+            "enableFormalLayers": formal_layers,
+            "exportIdle": True,
+        }
+    if top == "DitDahA3ChiIcn":
+        return {
+            "chi": chi_base,
+            "topology": topology,
+            "rnfNodeIds": [0, 1],
+            "rniNodeIds": [8],
+            "hnfNodeIds": [16],
+            "snfNodeIds": [32],
+            "samRanges": [{"name": "hnf0", "base": "0x80000000", "size": "0x40000000"}],
+            "samHnfIndex": [0],
+            "enableFormalLayers": formal_layers,
+            "exportIdle": True,
+        }
+    if top == "DitDahA3ChiSnfAxiBridge":
+        return {
+            "chi": chi_base,
+            "axiAddressBits": 48,
+            "axiDataBits": 128,
+            "axiIdBits": 4,
+            "axiRegionBits": 4,
+            "slots": 4,
+            "nodeId": 32,
+            "enableAxi5": enable_axi5,
+            "enableAxi5Atomic": enable_axi5,
+            "enableAxi5Wakeup": enable_axi5,
+            "enableFormalLayers": formal_layers,
+        }
+    if top == "DitDahA3ChiRniDmaBridge":
+        return {
+            "chi": chi_base,
+            "axiAddressBits": 48,
+            "axiDataBits": 128,
+            "axiIdBits": 4,
+            "axiRegionBits": 4,
+            "maxOutstanding": 4,
+            "srcNodeId": 8,
+            "homeNodeId": 16,
+            "homeNodeCount": 1,
+            "enableFormalLayers": formal_layers,
+        }
+    if top == "DitDahA3ChiExtSyntheke":
+        mode = "Peer" if ext_mode in ("Peer", "ExposeCoherentPeer") else "Rnf"
+        return {
+            "chi": chi_base,
+            "mode": mode,
+            "nodeId": 1,
+            "homeNodeId": 16,
+            "enableFormalLayers": formal_layers,
+        }
+    raise ValueError(f"Unsupported CHI unit top: {top}")
 
 
 def emit_fpu_library(out_dir: Path) -> None:
@@ -101,18 +233,34 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="ditdah-a3-rtl-") as tmp:
         work = Path(tmp)
-        cfg_out = work / "ditdah_a3_config.json"
-        cfg_cmd = ["configure-ditdah-a3", "--rtl", "--output", str(cfg_out)]
-        if args.config is not None:
-            cfg_cmd += ["--config", str(args.config.resolve())]
-        subprocess.run(cfg_cmd, cwd=REPO_ROOT, check=True)
-        manifest = json.loads(cfg_out.read_text(encoding="utf-8"))
-        manifest["parameters"]["enableTrace"] = trace
-        manifest["parameters"]["enableFormalLayers"] = formal_layers
-        manifest["implementation"]["enableTrace"] = trace
-        manifest["implementation"]["enableFormalLayers"] = formal_layers
-        param_path = work / "parameter.json"
-        param_path.write_text(json.dumps(manifest["parameters"], indent=2) + "\n", encoding="utf-8")
+        if args.top in CHI_UNIT_TOPS:
+            chi_params = build_chi_unit_params(args.top, formal_layers, args.config)
+            manifest = {
+                "product": "DitDah-A3",
+                "schemaVersion": 1,
+                "status": "development",
+                "implementation": {
+                    "enableTrace": trace,
+                    "enableFormalLayers": formal_layers,
+                    "interconnect": "CHI-E",
+                },
+                "parameters": chi_params,
+            }
+            param_path = work / "parameter.json"
+            param_path.write_text(json.dumps(chi_params, indent=2) + "\n", encoding="utf-8")
+        else:
+            cfg_out = work / "ditdah_a3_config.json"
+            cfg_cmd = ["configure-ditdah-a3", "--rtl", "--output", str(cfg_out)]
+            if args.config is not None:
+                cfg_cmd += ["--config", str(args.config.resolve())]
+            subprocess.run(cfg_cmd, cwd=REPO_ROOT, check=True)
+            manifest = json.loads(cfg_out.read_text(encoding="utf-8"))
+            manifest["parameters"]["enableTrace"] = trace
+            manifest["parameters"]["enableFormalLayers"] = formal_layers
+            manifest["implementation"]["enableTrace"] = trace
+            manifest["implementation"]["enableFormalLayers"] = formal_layers
+            param_path = work / "parameter.json"
+            param_path.write_text(json.dumps(manifest["parameters"], indent=2) + "\n", encoding="utf-8")
 
         env = dict(
             os.environ,

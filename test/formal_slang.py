@@ -56,9 +56,9 @@ FORMAL_UNIT_CONFIG = {
     "axiDataBits": 128,
     "l1IBytes": 0,
     "l1DBytes": 4096,
-    "l2CacheBytes": 0,
+    "l2CacheBytes": 8192,
     "l3CacheBytes": 0,
-    "chiInterconnect": False,
+    "chiInterconnect": True,
     "enableTrace": False,
     "enableFormalLayers": True,
 }
@@ -75,6 +75,7 @@ UNITS = [
     ("DitDahA3FpRename", 6, 6, "fp_free_conservation"),
     ("DitDahA3Lsq", 16, 16, "no_spec_store_mem_req"),
     ("DitDahA3DCache", 8, 40, "distinct_miss_0_1"),
+    ("DitDahA3L2Cache", 8, 76, "down_ar_stable"),
     ("DitDahA3Atomic", 16, 20, "amo_trap_clears_res"),
     ("DitDahA3BitManip", 4, 4, "bm_czero_eqz_exact"),
     ("DitDahA3MulDiv", 12, 16, "mdu_div0_quot_all_ones"),
@@ -176,7 +177,17 @@ def mutate_assert(safety_sv: Path, label: str, dst: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=REPO_ROOT / "result" / "verify-formal")
+    parser.add_argument("--unit", action="append", default=[], help="Restrict run to named unit(s)")
     args = parser.parse_args()
+
+    selected = UNITS
+    if args.unit:
+        wanted = set(args.unit)
+        known = {u[0] for u in UNITS}
+        unknown = wanted - known
+        if unknown:
+            raise ValueError(f"Unknown formal unit(s): {sorted(unknown)}")
+        selected = [u for u in UNITS if u[0] in wanted]
 
     slang_plugin = os.environ.get("YOSYS_SLANG_PLUGIN", "")
     if not slang_plugin or not Path(slang_plugin).is_file():
@@ -188,7 +199,7 @@ def main() -> int:
         cfg_path = work / "formal_unit.json"
         cfg_path.write_text(json.dumps(FORMAL_UNIT_CONFIG, indent=2) + "\n", encoding="utf-8")
 
-        for top, prove_depth, cover_depth, mut_label in UNITS:
+        for top, prove_depth, cover_depth, mut_label in selected:
             unit_dir = work / top
             rtl_dir = unit_dir / "rtl"
             t0 = time.monotonic()

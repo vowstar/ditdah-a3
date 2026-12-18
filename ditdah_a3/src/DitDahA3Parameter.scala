@@ -101,7 +101,16 @@ case class DitDahA3Parameter(
   l3CacheBytes: Int = 0,
   chiInterconnect: Boolean = false,
   chiTopology: String = "Crossbar",
+  chiNodeIdBits: Int = 7,
+  chiDataBits: Int = 256,
+  chiLCreditDepth: Int = 4,
+  chiPipelineStages: Int = 1,
+  chiEnableDct: Boolean = true,
+  chiEnableDmt: Boolean = true,
+  enableChiSysco: Boolean = false,
   externalChiMode: String = "None",
+  externalAxi5: Boolean = false,
+  enableCoherentDma: Boolean = false,
   enableTrace: Boolean = false,
   enableFormalLayers: Boolean = false,
   memoryRegions: Seq[MemoryRegion] = Seq(
@@ -148,14 +157,22 @@ case class DitDahA3Parameter(
   require(Set(64, 128, 256).contains(axiDataBits), "axiDataBits must be 64, 128, or 256")
   require(l1IBytes == 0 || Set(32768, 65536).contains(l1IBytes), "l1IBytes must be 0, 32768, or 65536")
   require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes), "l1DBytes must be 0, 4096, 32768, or 65536")
-  require(l2CacheBytes == 0 || Set(131072, 262144, 524288).contains(l2CacheBytes),
-    "l2CacheBytes must be 0, 131072, 262144, or 524288")
+  require(l2CacheBytes == 0 || Set(8192, 65536, 131072, 262144, 524288).contains(l2CacheBytes),
+    "l2CacheBytes must be 0, 8192, 65536, 131072, 262144, or 524288")
   require(l3CacheBytes == 0 || (isPow2(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 8388608),
     "l3CacheBytes must be 0 or a power of two between 524288 and 8388608")
   require(chiTopology == "Crossbar" || chiTopology == "Ring", "chiTopology must be Crossbar or Ring")
-  require(Set("None", "ExposeRnf", "ExposeCoherentPeer", "ExposeSnf").contains(externalChiMode),
-    "externalChiMode must be None, ExposeRnf, ExposeCoherentPeer, or ExposeSnf")
+  require(chiNodeIdBits >= 7 && chiNodeIdBits <= 11, "chiNodeIdBits must be between 7 and 11")
+  require(Set(128, 256, 512).contains(chiDataBits), "chiDataBits must be 128, 256, or 512")
+  require(chiPipelineStages >= 0 && chiPipelineStages <= 4, "chiPipelineStages must be between 0 and 4")
+  require(chiLCreditDepth >= 2 && chiLCreditDepth <= 15, "chiLCreditDepth must be between 2 and 15")
+  require(chiLCreditDepth >= 2 * chiPipelineStages + 2, "chiLCreditDepth must be at least 2 * chiPipelineStages + 2")
+  require(Set("None", "Rnf", "Peer", "Snf", "ExposeRnf", "ExposeCoherentPeer", "ExposeSnf").contains(externalChiMode),
+    "externalChiMode must be None, Rnf, Peer, Snf, ExposeRnf, ExposeCoherentPeer, or ExposeSnf")
   require(externalChiMode == "None" || chiInterconnect, "externalChiMode requires chiInterconnect")
+  require(!enableChiSysco || chiInterconnect, "enableChiSysco requires chiInterconnect")
+  require(!externalAxi5 || chiInterconnect, "externalAxi5 requires chiInterconnect")
+  require(!enableCoherentDma || chiInterconnect, "enableCoherentDma requires chiInterconnect")
   require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits),
     "resetVector must fit physicalAddressBits")
   require((resetVector & (if enableC then 1 else 3)) == 0,
@@ -191,15 +208,40 @@ case class DitDahA3Parameter(
   def l1DSets: Int     = if l1DBytes == 0 then 0 else l1DBytes / (l1DWays * cacheLineBytes)
   val ghrBits: Int     = 12
   def axiIdBits: Int   = 2
+  def isExternalChiRnf: Boolean  = chiInterconnect && (externalChiMode == "ExposeRnf" || externalChiMode == "Rnf")
+  def isExternalChiPeer: Boolean = chiInterconnect && (externalChiMode == "ExposeCoherentPeer" || externalChiMode == "Peer")
+  def isExternalChiSnf: Boolean  = chiInterconnect && (externalChiMode == "ExposeSnf" || externalChiMode == "Snf")
+  def chiParameter: ChiEParameter = ChiEParameter(
+    nodeIdBits = chiNodeIdBits,
+    txnIdBits = 12,
+    addrBits = math.max(44, math.min(52, physicalAddressBits)),
+    dataBits = chiDataBits,
+    lCreditDepth = chiLCreditDepth,
+    pipelineStages = chiPipelineStages,
+    enableDct = chiEnableDct,
+    enableDmt = chiEnableDmt,
+    enableSysco = enableChiSysco,
+    enableFormalLayers = enableFormalLayers
+  )
+  def axi5Parameter: protocol.Axi5Parameter = protocol.Axi5Parameter(
+    addressBits = physicalAddressBits,
+    dataBits = axiDataBits,
+    idBits = math.max(4, axiIdBits),
+    atomicTransactions = externalAxi5,
+    wakeup = externalAxi5,
+    poison = false
+  )
 
   def validateRtl(): Unit =
-    require(hartCount == 1, "Current RTL baseline supports hartCount == 1")
+    require(hartCount >= 1 && hartCount <= 16, "hartCount must be between 1 and 16")
     require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must be 0, 39, or 48")
-    require(l1IBytes == 0 && l2CacheBytes == 0 && l3CacheBytes == 0,
-      "Current RTL baseline supports uncached L1I/L2/L3 only")
+    require(l1IBytes == 0 && l3CacheBytes == 0,
+      "Current RTL baseline supports uncached L1I/L3 only")
     require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes),
       "l1DBytes must be 0, 4096, 32768, or 65536")
-    require(!chiInterconnect, "CHI interconnect is scheduled for multi-core integration")
+    require(!chiInterconnect || l1DBytes > 0, "chiInterconnect requires l1DBytes > 0")
+    require(l2CacheBytes == 0 || Set(8192, 65536, 131072, 262144, 524288).contains(l2CacheBytes),
+      "l2CacheBytes must be 0, 8192, 65536, 131072, 262144, or 524288")
     require(axiDataBits == 128, "Current RTL baseline requires axiDataBits == 128 for 4-wide fetch")
     memoryRegions.filter(_.executable).foreach { r =>
       require((r.base & 15) == 0 && (r.size & 15) == 0,
@@ -294,7 +336,16 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "l3CacheBytes" -> writeJs(p.l3CacheBytes),
       "chiInterconnect" -> writeJs(p.chiInterconnect),
       "chiTopology" -> writeJs(p.chiTopology),
+      "chiNodeIdBits" -> writeJs(p.chiNodeIdBits),
+      "chiDataBits" -> writeJs(p.chiDataBits),
+      "chiLCreditDepth" -> writeJs(p.chiLCreditDepth),
+      "chiPipelineStages" -> writeJs(p.chiPipelineStages),
+      "chiEnableDct" -> writeJs(p.chiEnableDct),
+      "chiEnableDmt" -> writeJs(p.chiEnableDmt),
+      "enableChiSysco" -> writeJs(p.enableChiSysco),
       "externalChiMode" -> writeJs(p.externalChiMode),
+      "externalAxi5" -> writeJs(p.externalAxi5),
+      "enableCoherentDma" -> writeJs(p.enableCoherentDma),
       "enableTrace" -> writeJs(p.enableTrace),
       "enableFormalLayers" -> writeJs(p.enableFormalLayers),
       "memoryRegions" -> writeJs(p.memoryRegions)
@@ -355,7 +406,16 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         l3CacheBytes = get("l3CacheBytes", d.l3CacheBytes),
         chiInterconnect = get("chiInterconnect", d.chiInterconnect),
         chiTopology = get("chiTopology", d.chiTopology),
+        chiNodeIdBits = get("chiNodeIdBits", d.chiNodeIdBits),
+        chiDataBits = get("chiDataBits", d.chiDataBits),
+        chiLCreditDepth = get("chiLCreditDepth", d.chiLCreditDepth),
+        chiPipelineStages = get("chiPipelineStages", d.chiPipelineStages),
+        chiEnableDct = get("chiEnableDct", d.chiEnableDct),
+        chiEnableDmt = get("chiEnableDmt", d.chiEnableDmt),
+        enableChiSysco = get("enableChiSysco", d.enableChiSysco),
         externalChiMode = get("externalChiMode", d.externalChiMode),
+        externalAxi5 = get("externalAxi5", d.externalAxi5),
+        enableCoherentDma = get("enableCoherentDma", d.enableCoherentDma),
         enableTrace = get("enableTrace", d.enableTrace),
         enableFormalLayers = get("enableFormalLayers", d.enableFormalLayers),
         memoryRegions = get("memoryRegions", d.memoryRegions)
