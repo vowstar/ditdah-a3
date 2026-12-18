@@ -41,6 +41,7 @@ class DitDahA3CsrIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val trapPc       = Flipped(UInt(64))
   val trapCause    = Flipped(UInt(64))
   val trapValue    = Flipped(UInt(64))
+  val trapGuestAddr = Flipped(UInt(64))
   val mret         = Flipped(Bool())
   val sret         = Flipped(Bool())
   val mretLegal    = Aligned(Bool())
@@ -52,10 +53,19 @@ class DitDahA3CsrIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val privilege        = Aligned(UInt(2))
   val dataPrivilege    = Aligned(UInt(2))
   val virtualMode      = Aligned(Bool())
+  val dataVirtualMode  = Aligned(Bool())
   val fpEnabled        = Aligned(Bool())
   val frm              = Aligned(UInt(3))
   val fflags           = Aligned(UInt(5))
   val satp             = Aligned(UInt(64))
+  val vsatp            = Aligned(UInt(64))
+  val hgatp            = Aligned(UInt(64))
+  val sum              = Aligned(Bool())
+  val mxr              = Aligned(Bool())
+  val hsMxr            = Aligned(Bool())
+  val pbmte            = Aligned(Bool())
+  val hpbmte           = Aligned(Bool())
+  val pmm              = Aligned(UInt(2))
   val tvm              = Aligned(Bool())
   val tw               = Aligned(Bool())
   val vtvm             = Aligned(Bool())
@@ -85,6 +95,11 @@ object DitDahA3Csr
     vstimeExpired: Referable[Bool],
     stce: Referable[Bool],
     hstce: Option[Referable[Bool]],
+    pbmte: Referable[Bool],
+    hpbmte: Referable[Bool],
+    mPmm: Referable[UInt],
+    sPmm: Referable[UInt],
+    hPmm: Referable[UInt],
     menvcfgFiom: Referable[Bool],
     senvcfgFiom: Option[Referable[Bool]],
     henvcfgFiom: Option[Referable[Bool]]
@@ -198,6 +213,11 @@ object DitDahA3Csr
 
     val stce        = RegInit(false.B)
     val hstce       = Option.when(parameter.enableHypervisor)(RegInit(false.B))
+    val pbmte       = RegInit(false.B)
+    val hpbmte      = Option.when(parameter.enableHypervisor)(RegInit(false.B))
+    val mPmm        = RegInit(0.U(2))
+    val sPmm        = Option.when(parameter.enableSupervisor)(RegInit(0.U(2)))
+    val hPmm        = Option.when(parameter.enableHypervisor)(RegInit(0.U(2)))
     val menvcfgFiom = RegInit(false.B)
     val senvcfgFiom = Option.when(parameter.enableSupervisor)(RegInit(false.B))
     val henvcfgFiom = Option.when(parameter.enableHypervisor)(RegInit(false.B))
@@ -237,27 +257,47 @@ object DitDahA3Csr
       when(csrWriteEn & (writeAddr === 0x605.U(12))) { td := io.writeData }
     }
 
+    def legalPmm(bits2: Referable[Bits])(using Block): Referable[UInt] =
+      if !parameter.enableSsnpm then 0.U(2)
+      else (bits2 === 1.B(2)).?(0.U(2), bits2.asUInt)
+
     // menvcfg (0x30a), senvcfg (0x10a), henvcfg (0x60a).
+    val effPbmte  = parameter.enableSvpbmt.B & pbmte
+    val effMPmm   = parameter.enableSsnpm.B.?(mPmm, 0.U(2))
+    val effSPmm   = parameter.enableSsnpm.B.?(sPmm.getOrElse(0.U(2)), 0.U(2))
+    val effHPmm   = parameter.enableSsnpm.B.?(hPmm.getOrElse(0.U(2)), 0.U(2))
+    val effHpbmte = parameter.enableSvpbmt.B & hpbmte.getOrElse(false.B) & pbmte
+
     when(readAddr === 0x30a.U(12)) {
-      readData         := (stce.asBits ## 0.B(62) ## menvcfgFiom.asBits).asUInt
+      readData         := (stce.asBits ## effPbmte.asBits ## 0.B(28) ## effMPmm.asBits ## 0.B(31) ## menvcfgFiom.asBits).asUInt
       implementedLegal := true.B
     }
     when(csrWriteEn & (writeAddr === 0x30a.U(12))) {
       stce        := io.writeData.asBits.bit(63)
+      if parameter.enableSvpbmt then pbmte := io.writeData.asBits.bit(62)
+      if parameter.enableSsnpm then mPmm   := legalPmm(io.writeData.asBits.bits(33, 32))
       menvcfgFiom := io.writeData.asBits.bit(0)
     }
     senvcfgFiom.foreach { sf =>
-      when(readAddr === 0x10a.U(12)) { readData := (0.B(63) ## sf.asBits).asUInt; implementedLegal := true.B }
-      when(csrWriteEn & (writeAddr === 0x10a.U(12))) { sf := io.writeData.asBits.bit(0) }
+      when(readAddr === 0x10a.U(12)) {
+        readData         := (0.B(30) ## effSPmm.asBits ## 0.B(31) ## sf.asBits).asUInt
+        implementedLegal := true.B
+      }
+      when(csrWriteEn & (writeAddr === 0x10a.U(12))) {
+        if parameter.enableSsnpm then sPmm.get := legalPmm(io.writeData.asBits.bits(33, 32))
+        sf := io.writeData.asBits.bit(0)
+      }
     }
     henvcfgFiom.foreach { hf =>
       val effHstce = hstce.get & stce
       when(readAddr === 0x60a.U(12)) {
-        readData         := (effHstce.asBits ## 0.B(62) ## hf.asBits).asUInt
+        readData         := (effHstce.asBits ## effHpbmte.asBits ## 0.B(28) ## effHPmm.asBits ## 0.B(31) ## hf.asBits).asUInt
         implementedLegal := true.B
       }
       when(csrWriteEn & (writeAddr === 0x60a.U(12))) {
         hstce.get := io.writeData.asBits.bit(63) & stce
+        if parameter.enableSvpbmt then hpbmte.get := io.writeData.asBits.bit(62) & pbmte
+        if parameter.enableSsnpm then hPmm.get    := legalPmm(io.writeData.asBits.bits(33, 32))
         hf        := io.writeData.asBits.bit(0)
       }
     }
@@ -296,7 +336,7 @@ object DitDahA3Csr
       vstimeExpired := stce & hstce.get & (guestTime >= vstc)
     }
 
-    CounterBundle(stimeExpired, vstimeExpired, stce, hstce, menvcfgFiom, senvcfgFiom, henvcfgFiom)
+    CounterBundle(stimeExpired, vstimeExpired, stce, hstce, effPbmte, effHpbmte, effMPmm, effSPmm, effHPmm, menvcfgFiom, senvcfgFiom, henvcfgFiom)
 
   private def wirePmpCsrs(
     parameter: DitDahA3Parameter,
@@ -646,7 +686,13 @@ object DitDahA3Csr
     io.vtvm          := hstatus.map(_.asBits.bit(20)).getOrElse(false.B)
     io.vtw           := hstatus.map(_.asBits.bit(21)).getOrElse(false.B)
     val effMprv      = status.asBits.bit(17)
-    io.dataPrivilege := (if parameter.enableSupervisor then ((privilege === 3.U(2)) & effMprv).?(status.asBits.bits(12, 11).asUInt, privilege) else 3.U(2))
+    val mprvDataPriv = status.asBits.bits(12, 11).asUInt
+    io.dataPrivilege := (if parameter.enableSupervisor then ((privilege === 3.U(2)) & effMprv).?(mprvDataPriv, privilege) else 3.U(2))
+    val dataVirt =
+      if parameter.enableHypervisor then
+        ((privilege === 3.U(2)) & effMprv & (mprvDataPriv =/= 3.U(2))).?(status.asBits.bit(39), virtualMode)
+      else false.B
+    io.dataVirtualMode := dataVirt
 
     // Virtualization S->VS address aliasing when V == 1.
     val readAddr  = Wire(UInt(12))
@@ -737,7 +783,19 @@ object DitDahA3Csr
     val mtval2    = Option.when(parameter.enableHypervisor)(RegInit(0.U(64)))
     val mtinst    = Option.when(parameter.enableHypervisor)(RegInit(0.U(64)))
 
-    io.satp := satp.getOrElse(0.U(64))
+    io.satp   := satp.getOrElse(0.U(64))
+    io.vsatp  := vsatp.getOrElse(0.U(64))
+    io.hgatp  := hgatp.getOrElse(0.U(64))
+    io.sum    := dataVirt.?(vsstatus.map(_.asBits.bit(18)).getOrElse(false.B), status.asBits.bit(18))
+    io.mxr    := dataVirt.?(vsstatus.map(_.asBits.bit(19)).getOrElse(false.B), status.asBits.bit(19))
+    io.hsMxr  := status.asBits.bit(19)
+    io.pbmte  := counters.pbmte
+    io.hpbmte := counters.hpbmte
+    val effDataPmm = Wire(UInt(2))
+    effDataPmm := 0.U(2)
+    when(io.dataPrivilege === 1.U(2)) { effDataPmm := dataVirt.?(counters.hPmm, counters.mPmm) }
+    when(io.dataPrivilege === 0.U(2)) { effDataPmm := counters.sPmm }
+    io.pmm := effDataPmm
 
     // Interrupt subsystem.
     wireInterrupts(
@@ -768,18 +826,23 @@ object DitDahA3Csr
         else reg := io.writeData
       }
 
-    // Address translation CSRs (satp, vsatp, hgatp).
-    val ppnMask = (BigInt(1) << (parameter.physicalAddressBits - 12)) - 1
+    // Address translation CSRs (satp, vsatp, hgatp) preserving ASID / VMID.
+    val ppnMask  = (BigInt(1) << (parameter.physicalAddressBits - 12)) - 1
+    val asidMask = (BigInt(1) << parameter.asidBits) - 1
+    val vmidMask = (BigInt(1) << parameter.vmidBits) - 1
     def legalAtpWrite(curr: Referable[UInt], isHgatp: Boolean)(using Block): Referable[UInt] =
       if parameter.virtualAddressBits == 0 then 0.U(64)
       else
-        val reqMode = io.writeData.asBits.bits(63, 60)
-        val okSv39  = reqMode === 8.B(4)
-        val okSv48  = (parameter.virtualAddressBits == 48).B & (reqMode === 9.B(4))
-        val modeOk  = (reqMode === 0.B(4)) | okSv39 | okSv48
-        val pMask   = if isHgatp then ppnMask & ~BigInt(3) else ppnMask
-        val ppn     = io.writeData.asBits.bits(43, 0) & pMask.B(44)
-        modeOk.?((reqMode === 0.B(4)).?(0.U(64), (reqMode ## 0.B(16) ## ppn).asUInt), curr)
+        val reqMode  = io.writeData.asBits.bits(63, 60)
+        val okSv39   = reqMode === 8.B(4)
+        val okSv48   = (parameter.virtualAddressBits == 48).B & (reqMode === 9.B(4))
+        val modeOk   = (reqMode === 0.B(4)) | okSv39 | okSv48
+        val pMask    = if isHgatp then ppnMask & ~BigInt(3) else ppnMask
+        val ppn      = io.writeData.asBits.bits(43, 0) & pMask.B(44)
+        val tagField =
+          if isHgatp then 0.B(2) ## (io.writeData.asBits.bits(57, 44) & vmidMask.B(14))
+          else io.writeData.asBits.bits(59, 44) & asidMask.B(16)
+        modeOk.?((reqMode ## tagField ## ppn).asUInt, curr)
 
     satp.foreach { r =>
       when(readAddr === 0x180.U(12)) { readData := r; implementedLegal := true.B }
@@ -917,6 +980,13 @@ object DitDahA3Csr
     }
 
     // Trap entry update (highest priority).
+    val isVaCause = Seq(0, 1, 3, 4, 5, 6, 7, 12, 13, 15, 20, 21, 23)
+      .map[Referable[Bool]](c => io.trapCause === c.U(64))
+      .reduce(_ | _)
+    val isDataVaCause = Seq(4, 5, 6, 7, 13, 15, 21, 23)
+      .map[Referable[Bool]](c => io.trapCause === c.U(64))
+      .reduce(_ | _)
+    val setGva = !isIrqTrap & isVaCause & (virtualMode | (isDataVaCause & dataVirt))
     when(io.trap) {
       val alignedPc = (io.trapPc.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt
       when(guestTrap) {
@@ -939,21 +1009,30 @@ object DitDahA3Csr
             (privilege === 1.U(2)).?(0x100.B(64), 0.B(64)) |
             status.asBits.bit(1).?(0x20.B(64), 0.B(64))).asUInt
           if parameter.enableHypervisor then
+            val isGpf = !isIrqTrap & ((io.trapCause === 20.U(64)) | (io.trapCause === 21.U(64)) | (io.trapCause === 23.U(64)))
+            htval.get  := isGpf.?(io.trapGuestAddr, 0.U(64))
+            htinst.get := 0.U(64)
             virtReg.get := false.B
             val spvpMask = virtualMode.?(BigInt("fffffffffffffeff", 16).B(64), BigInt("ffffffffffffffff", 16).B(64))
             val virtBits = virtualMode.?(0x80.B(64) | (privilege === 1.U(2)).?(0x100.B(64), 0.B(64)), 0.B(64))
-            hstatus.get := ((hstatus.get.asBits & BigInt("ffffffffffffff3f", 16).B(64) & spvpMask) | virtBits).asUInt
+            val gvaBit   = setGva.?(0x40.B(64), 0.B(64))
+            hstatus.get := ((hstatus.get.asBits & BigInt("ffffffffffffff3f", 16).B(64) & spvpMask) | virtBits | gvaBit).asUInt
       }
       when(!supervisorTrap) {
         mepc   := alignedPc
         mcause := io.trapCause
         mtval  := io.trapValue
+        if parameter.enableHypervisor then
+          val isGpf = !isIrqTrap & ((io.trapCause === 20.U(64)) | (io.trapCause === 21.U(64)) | (io.trapCause === 23.U(64)))
+          mtval2.get := isGpf.?(io.trapGuestAddr, 0.U(64))
+          mtinst.get := 0.U(64)
         privReg.foreach(_ := 3.U(2))
         virtReg.foreach(_ := false.B)
         val savedPriv = if parameter.enableSupervisor then (privilege.asBits ## 0.B(11)).asUInt else 0.U(64)
         val mpvBits   = if parameter.enableHypervisor then virtualMode.?((BigInt(1) << 39).B(64), 0.B(64)) else 0.B(64)
+        val gvaBits   = if parameter.enableHypervisor then setGva.?((BigInt(1) << 38).B(64), 0.B(64)) else 0.B(64)
         val clrMask   = if parameter.enableHypervisor then BigInt("ffffff3fffffe777", 16) else BigInt("ffffffffffffe777", 16)
-        status := ((status.asBits & clrMask.B(64)) | savedPriv.asBits | mpvBits |
+        status := ((status.asBits & clrMask.B(64)) | savedPriv.asBits | mpvBits | gvaBits |
           status.asBits.bit(3).?(0x80.B(64), 0.B(64))).asUInt
       }
     }

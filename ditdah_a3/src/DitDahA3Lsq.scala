@@ -40,10 +40,13 @@ class LsqAguInput(idxBits: Int) extends Bundle:
   val isStore     = Aligned(Bool())
   val qIdx        = Aligned(UInt(idxBits))
   val addr        = Aligned(UInt(64))
+  val vaddr       = Aligned(UInt(64))
   val wdata       = Aligned(UInt(64))
   val hasData     = Aligned(Bool())
   val misaligned  = Aligned(Bool())
   val accessFault = Aligned(Bool())
+  val faultCause  = Aligned(UInt(6))
+  val trapGaddr   = Aligned(UInt(64))
   val uncached    = Aligned(Bool())
 
 class LsqWbOut(robPtrBits: Int, physBits: Int) extends Bundle:
@@ -56,6 +59,7 @@ class LsqWbOut(robPtrBits: Int, physBits: Int) extends Bundle:
   val trap      = Aligned(Bool())
   val trapCause = Aligned(UInt(6))
   val trapTval  = Aligned(UInt(64))
+  val trapGaddr = Aligned(UInt(64))
   val memValid  = Aligned(Bool())
   val memWrite  = Aligned(Bool())
   val memAddr   = Aligned(UInt(64))
@@ -202,7 +206,9 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val lqDone      = Seq.fill(lqN)(RegInit(false.B))
     val lqValue     = Seq.fill(lqN)(RegInit(0.U(64)))
     val lqTrap      = Seq.fill(lqN)(RegInit(false.B))
-    val lqTrapCause = Seq.fill(lqN)(RegInit(0.U(4)))
+    val lqTrapCause = Seq.fill(lqN)(RegInit(0.U(6)))
+    val lqTrapTval  = Seq.fill(lqN)(RegInit(0.U(64)))
+    val lqTrapGaddr = Seq.fill(lqN)(RegInit(0.U(64)))
     val lqWbSent    = Seq.fill(lqN)(RegInit(false.B))
     // In-flight tracking persists across squash/flush until the memory response drains.
     val lqInFlight  = Seq.fill(lqN)(RegInit(false.B))
@@ -222,7 +228,9 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val sqData      = Seq.fill(sqN)(RegInit(0.U(64)))
     val sqUncached  = Seq.fill(sqN)(RegInit(false.B))
     val sqTrap      = Seq.fill(sqN)(RegInit(false.B))
-    val sqTrapCause = Seq.fill(sqN)(RegInit(0.U(4)))
+    val sqTrapCause = Seq.fill(sqN)(RegInit(0.U(6)))
+    val sqTrapTval  = Seq.fill(sqN)(RegInit(0.U(64)))
+    val sqTrapGaddr = Seq.fill(sqN)(RegInit(0.U(64)))
     val sqWbSent    = Seq.fill(sqN)(RegInit(false.B))
 
     // Registered memory request buffer guarantees Decoupled stability across squashes.
@@ -641,9 +649,9 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.wb.writesFrd := wbPickLoad.?(readBoolSeq(lqWritesFrd, wbLdIdx, lqIdxB) & !wbLdTrap, false.B)
     io.wb.value     := wbPickLoad.?(wbLdVal, 0.U(64))
     io.wb.trap      := wbPickLoad.?(wbLdTrap, wbStTrap)
-    val wbCause4    = wbPickLoad.?(readUIntSeq(lqTrapCause, wbLdIdx, lqIdxB, 4), readUIntSeq(sqTrapCause, wbStIdx, sqIdxB, 4))
-    io.wb.trapCause := (0.B(2) ## wbCause4.asBits).asUInt
-    io.wb.trapTval  := wbPickLoad.?(wbLdAddr, wbStAddr)
+    io.wb.trapCause := wbPickLoad.?(readUIntSeq(lqTrapCause, wbLdIdx, lqIdxB, 6), readUIntSeq(sqTrapCause, wbStIdx, sqIdxB, 6))
+    io.wb.trapTval  := wbPickLoad.?(readUIntSeq(lqTrapTval, wbLdIdx, lqIdxB, 64), readUIntSeq(sqTrapTval, wbStIdx, sqIdxB, 64))
+    io.wb.trapGaddr := wbPickLoad.?(readUIntSeq(lqTrapGaddr, wbLdIdx, lqIdxB, 64), readUIntSeq(sqTrapGaddr, wbStIdx, sqIdxB, 64))
     io.wb.memValid  := wbPickLoad.?(!wbLdTrap, !wbStTrap)
     io.wb.memWrite  := !wbPickLoad
     io.wb.memAddr   := wbPickLoad.?(wbLdAddr, wbStAddr)
@@ -691,7 +699,9 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           lqDone(e)      := false.B
           lqValue(e)     := 0.U(64)
           lqTrap(e)      := false.B
-          lqTrapCause(e) := 0.U(4)
+          lqTrapCause(e) := 0.U(6)
+          lqTrapTval(e)  := 0.U(64)
+          lqTrapGaddr(e) := 0.U(64)
           lqWbSent(e)    := false.B
         }
 
@@ -701,15 +711,21 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         when(hit) {
           lqAddrReady(e) := true.B
           lqAddr(e)      := io.agu(p).addr
+          lqTrapTval(e)  := io.agu(p).vaddr
           lqRmask(e)     := shiftMask8(lqSize(e), io.agu(p).addr.asBits.bits(2, 0).asUInt)
           lqUncached(e)  := io.agu(p).uncached
           when(io.agu(p).misaligned | io.agu(p).accessFault) {
+            val effCause = (io.agu(p).faultCause =/= 0.U(6)).?(
+              io.agu(p).faultCause,
+              DitDahA3Op.CauseLoadAccessFault.U(6)
+            )
             lqDone(e)      := true.B
             lqTrap(e)      := true.B
             lqTrapCause(e) := io.agu(p).misaligned.?(
-              DitDahA3Op.CauseLoadAddrMisaligned.U(4),
-              DitDahA3Op.CauseLoadAccessFault.U(4)
+              DitDahA3Op.CauseLoadAddrMisaligned.U(6),
+              effCause
             )
+            lqTrapGaddr(e) := io.agu(p).misaligned.?(0.U(64), io.agu(p).trapGaddr)
           }
         }
 
@@ -730,7 +746,8 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         lqDone(e)      := true.B
         lqValue(e)     := memRespLdVal
         lqTrap(e)      := io.memResp.bits.busError
-        lqTrapCause(e) := DitDahA3Op.CauseLoadAccessFault.U(4)
+        lqTrapCause(e) := DitDahA3Op.CauseLoadAccessFault.U(6)
+        lqTrapGaddr(e) := 0.U(64)
       }
 
       // Writeback mark.
@@ -770,7 +787,9 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           sqData(s)      := 0.U(64)
           sqUncached(s)  := false.B
           sqTrap(s)      := false.B
-          sqTrapCause(s) := 0.U(4)
+          sqTrapCause(s) := 0.U(6)
+          sqTrapTval(s)  := 0.U(64)
+          sqTrapGaddr(s) := 0.U(64)
           sqWbSent(s)    := false.B
         }
 
@@ -780,14 +799,20 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           when(!sqAddrReady(s)) {
             sqAddrReady(s) := true.B
             sqAddr(s)      := io.agu(p).addr
+            sqTrapTval(s)  := io.agu(p).vaddr
             sqWmask(s)     := shiftMask8(sqSize(s), io.agu(p).addr.asBits.bits(2, 0).asUInt)
             sqUncached(s)  := io.agu(p).uncached
             when(io.agu(p).misaligned | io.agu(p).accessFault) {
+              val effCause = (io.agu(p).faultCause =/= 0.U(6)).?(
+                io.agu(p).faultCause,
+                DitDahA3Op.CauseStoreAccessFault.U(6)
+              )
               sqTrap(s)      := true.B
               sqTrapCause(s) := io.agu(p).misaligned.?(
-                DitDahA3Op.CauseStoreAddrMisaligned.U(4),
-                DitDahA3Op.CauseStoreAccessFault.U(4)
+                DitDahA3Op.CauseStoreAddrMisaligned.U(6),
+                effCause
               )
+              sqTrapGaddr(s) := io.agu(p).misaligned.?(0.U(64), io.agu(p).trapGaddr)
             }
           }
           when(io.agu(p).hasData) {

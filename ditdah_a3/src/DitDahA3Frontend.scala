@@ -48,6 +48,9 @@ class DitDahA3FrontendIO(parameter: DitDahA3Parameter) extends HWBundle(paramete
   val ifuRData   = Flipped(Bits(128))
   val ifuRResp   = Flipped(Bits(2))
 
+  val instReq  = Aligned(new MmuReq)
+  val instResp = Flipped(new MmuResp(parameter.physicalAddressBits))
+
   val fbValid = Aligned(Bool())
   val fbCount = Aligned(UInt(3))
   val fbUops  = Aligned(Vec(4, new DecodedUop(parameter.ftqPtrBits)))
@@ -57,10 +60,8 @@ class DitDahA3FrontendIO(parameter: DitDahA3Parameter) extends HWBundle(paramete
 object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3FrontendIO, DitDahA3UnitProbe]:
   override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3Frontend"
 
-  private def execCheck(
+  private def regionExecCheck(
     parameter: DitDahA3Parameter,
-    pmpState: Option[Referable[PmpState]],
-    privilege: Referable[UInt],
     addr: Referable[UInt],
     byteLen: Referable[UInt]
   )(using Arena, Context, Block, InstanceContext): Referable[Bool] =
@@ -71,7 +72,16 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       val limU  = (r.base + r.size).U(64)
       noWrap & (addr >= baseU) & (endAddr <= limU)
     }
-    val regionOk = if hits.isEmpty then false.B else hits.reduce(_ | _)
+    if hits.isEmpty then false.B else hits.reduce(_ | _)
+
+  private def execCheck(
+    parameter: DitDahA3Parameter,
+    pmpState: Option[Referable[PmpState]],
+    privilege: Referable[UInt],
+    addr: Referable[UInt],
+    byteLen: Referable[UInt]
+  )(using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    val regionOk = regionExecCheck(parameter, addr, byteLen)
     val pmpSize  = (byteLen === 4.U(64)).?(2.U(3), 1.U(3))
     val pmpOk    = DitDahA3Pmp.checkAllowed(
       parameter, pmpState, addr, pmpSize, write = false.B, fetch = true.B, atomic = false.B, privilege = privilege
@@ -101,6 +111,10 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     val ftqFetchPtr   = RegInit(0.U(ftqPtrB))
     val ifuArPending  = RegInit(false.B)
     val ifuArAddrReg  = RegInit(0.U(paB))
+    val fetchLinePa   = RegInit(0.U(paB))
+    val itlbWait      = RegInit(false.B)
+    val itlbStraddle  = RegInit(false.B)
+    val itlbStrWait   = RegInit(false.B)
     val fetchInFlight = RegInit(false.B)
     val fetchDiscard  = RegInit(false.B)
     val fetchReqFtqP  = RegInit(0.U(ftqPtrB))
@@ -179,26 +193,35 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
         when(idx === k.U(4)) { h := rHalves(k) }
       h
 
+    val paPadBits = 64 - paB
+    def linePaOf(va: Referable[UInt])(using Block): Referable[UInt] =
+      val paLo = fetchLinePa.asBits.bits(paB - 1, 4) ## va.asBits.bits(3, 0)
+      (if paPadBits > 0 then 0.B(paPadBits) ## paLo else paLo).asUInt
+
+    val fetchLineNext      = ((fetchReqPc.asBits.bits(63, 4).asUInt + 1.U(60)).asBits.bits(59, 0) ## 0.B(4)).asUInt
     val startHalf          = (0.B(1) ## fetchReqPc.asBits.bits(3, 1)).asUInt
-    val straddleExecOk0    = execCheck(parameter, io.pmpState, io.privilege, fetchReqPc, 2.U(64))
-    val straddleHiOk       = execCheck(parameter, io.pmpState, io.privilege, (fetchReqPc + 2.U(64)).asBits.bits(63, 0).asUInt, 2.U(64))
+    val straddleExecOk0    = execCheck(parameter, io.pmpState, io.privilege, linePaOf(fetchReqPc), 2.U(64))
     val rawSlot0Straddle   = !carryValid & (startHalf === 7.U(4)) &
       ((!parameter.enableC).B | (rHalves(7).bits(1, 0) === 3.B(2)))
-    val slot0StraddleFault = rawSlot0Straddle & (rBusErr | !straddleExecOk0 | !straddleHiOk)
+    val slot0StraddleFault = rawSlot0Straddle & (rBusErr | !straddleExecOk0)
     val slot0Straddle      = rawSlot0Straddle & !slot0StraddleFault
 
     val straddleRaw32 = (rHalves(0) ## carryHalf.asBits).asUInt
     val straddleDec   = DitDahA3Decode.decode(
-      parameter, true.B, fetchReqPc, straddleRaw32, carryFault | rBusErr | !straddleHiOk,
+      parameter, true.B, fetchReqPc, straddleRaw32, carryFault | rBusErr,
       io.privilege, io.virtualMode, io.fpEnabled, io.csrFrm,
-      Some(straddleRaw32), Some(false.B)
+      Some(straddleRaw32), Some(false.B),
+      Some(DitDahA3Op.CauseInsnAccessFault.U(6)),
+      Some(carryFault.?(fetchReqPc, fetchLineNext))
     )
     val straddlePredHit  = straddleDec.isBranch & fetchPredTkn & (fetchReqPc.asBits.bits(3, 0).asUInt === fetchPredOff)
     val straddleFaultUop = Wire(new DecodedUop(ftqPtrB))
     straddleFaultUop :<= DitDahA3Decode.decode(
       parameter, true.B, fetchReqPc, 0.U(32), true.B,
       io.privilege, io.virtualMode, io.fpEnabled, io.csrFrm,
-      None, Some(false.B)
+      None, Some(false.B),
+      Some(DitDahA3Op.CauseInsnAccessFault.U(6)),
+      Some(fetchReqPc)
     )
     straddleFaultUop.ftqPtr := fetchReqFtqP
     straddleFaultUop.ftqEnd := true.B
@@ -228,13 +251,18 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       val exp16   = DitDahA3Compressed.expand(lo16.asUInt, parameter.enableZcb, parameter.enableD).asUInt
       val decInsn = is32.?(raw32, exp16)
       val repInsn = is32.?(raw32, raw16)
-      val execLo  = execCheck(parameter, io.pmpState, io.privilege, pcS, 2.U(64))
-      val execHi  = execCheck(parameter, io.pmpState, io.privilege, (pcS + 2.U(64)).asBits.bits(63, 0).asUInt, 2.U(64))
+      val physLo  = linePaOf(pcS)
+      val physHi  = (physLo + 2.U(64)).asBits.bits(63, 0).asUInt
+      val execLo  = execCheck(parameter, io.pmpState, io.privilege, physLo, 2.U(64))
+      val execHi  = execCheck(parameter, io.pmpState, io.privilege, physHi, 2.U(64))
       val execOk  = is32.?(execLo & execHi, execLo)
+      val tvalS   = (!rBusErr & execLo & is32 & !execHi).?((pcS + 2.U(64)).asBits.bits(63, 0).asUInt, pcS)
       val rawDec  = DitDahA3Decode.decode(
         parameter, alive & fitsLine, pcS, decInsn, rBusErr | !execOk,
         io.privilege, io.virtualMode, io.fpEnabled, io.csrFrm,
-        Some(repInsn), Some(!is32)
+        Some(repInsn), Some(!is32),
+        Some(DitDahA3Op.CauseInsnAccessFault.U(6)),
+        Some(tvalS)
       )
 
       val isMduS   = rawDec.valid & (rawDec.execUnit === DitDahA3Op.UnitMdu.U(3))
@@ -297,22 +325,50 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       u
     }
 
-    val fetchLineNext     = ((fetchReqPc.asBits.bits(63, 4).asUInt + 1.U(60)).asBits.bits(59, 0) ## 0.B(4)).asUInt
     val predNextBlockPc   = fetchPredTkn.?(fetchPredTgt, fetchLineNext)
     val beatCompletesBlk  = io.ifuRFire & !fetchDiscard & !redirect & !slot0Straddle
     val blockNeedsResteer = beatCompletesBlk & (finalEndPc =/= predNextBlockPc)
 
-    val ftqHasWork    = ftqFetchPtr =/= ftq.io.enqPtr
-    val ftqStartPc    = ftq.io.fetchEntry.startPc
-    val ftqExecOk     = execCheck(parameter, io.pmpState, io.privilege, ftqStartPc, 2.U(64))
+    val ftqHasWork   = ftqFetchPtr =/= ftq.io.enqPtr
+    val ftqStartPc   = ftq.io.fetchEntry.startPc
+    val wantNewFetch = !redirect & !feRedirect & !ifuArPending & !fetchInFlight & !carryValid & !itlbStraddle &
+      (!fbValid | io.dispFire) & ftqHasWork
+
+    // Drive ITLB translation port (straddle second-half translation has priority while carryValid).
+    io.instReq.valid    := !redirect & ((itlbStraddle & !itlbStrWait) | (!itlbStraddle & wantNewFetch & !itlbWait))
+    io.instReq.vaddr    := itlbStraddle.?(fetchLineNext, ftqStartPc)
+    io.instReq.size     := 1.U(3)
+    io.instReq.isWrite  := false.B
+    io.instReq.isFetch  := true.B
+    io.instReq.isAtomic := false.B
+    io.instReq.cancel   := redirect
+
+    val respPa64      = (if paPadBits > 0 then 0.B(paPadBits) ## io.instResp.paddr.asBits else io.instResp.paddr.asBits).asUInt
+    val respRegOk     = regionExecCheck(parameter, respPa64, 2.U(64))
+    val respOk        = !io.instResp.fault & respRegOk
+    val respCause     = io.instResp.fault.?(io.instResp.cause, DitDahA3Op.CauseInsnAccessFault.U(6))
+    val respGaddr     = io.instResp.fault.?(io.instResp.gaddr, 0.U(64))
+    val respReady     = io.instResp.hit | io.instResp.done
+
     val fetchFaultUop = Wire(new DecodedUop(ftqPtrB))
     fetchFaultUop :<= DitDahA3Decode.decode(
       parameter, true.B, ftqStartPc, 0.U(32), true.B,
       io.privilege, io.virtualMode, io.fpEnabled, io.csrFrm,
-      None, Some(false.B)
+      None, Some(false.B),
+      Some(respCause), Some(ftqStartPc), Some(respGaddr)
     )
     fetchFaultUop.ftqPtr := ftqFetchPtr
     fetchFaultUop.ftqEnd := true.B
+
+    val straddleHiFaultUop = Wire(new DecodedUop(ftqPtrB))
+    straddleHiFaultUop :<= DitDahA3Decode.decode(
+      parameter, true.B, fetchReqPc, 0.U(32), true.B,
+      io.privilege, io.virtualMode, io.fpEnabled, io.csrFrm,
+      None, Some(false.B),
+      Some(respCause), Some(fetchLineNext), Some(respGaddr)
+    )
+    straddleHiFaultUop.ftqPtr := fetchReqFtqP
+    straddleHiFaultUop.ftqEnd := true.B
 
     feRedirect   := blockNeedsResteer
     feRedirectPc := finalEndPc
@@ -337,8 +393,8 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
           carryValid   := true.B
           carryHalf    := rHalves(7).asUInt
           carryFault   := rBusErr | !straddleExecOk0
-          ifuArPending := true.B
-          ifuArAddrReg := fetchLineNext.asBits.bits(paB - 1, 0).asUInt
+          itlbStraddle := true.B
+          itlbStrWait  := false.B
         }.otherwise {
           carryValid  := false.B
           fbValid     := true.B
@@ -350,17 +406,23 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     }
 
     when(coreFlush) {
-      bpuPc       := io.trapFlush.?(io.trapTargetPc, io.sysFlush.?(io.sysNextPc, io.replayPc))
-      ftqFetchPtr := 0.U(ftqPtrB)
-      carryValid  := false.B
-      fbValid     := false.B
+      bpuPc        := io.trapFlush.?(io.trapTargetPc, io.sysFlush.?(io.sysNextPc, io.replayPc))
+      ftqFetchPtr  := 0.U(ftqPtrB)
+      carryValid   := false.B
+      itlbWait     := false.B
+      itlbStraddle := false.B
+      itlbStrWait  := false.B
+      fbValid      := false.B
       when(ifuArPending | (fetchInFlight & !io.ifuRFire)) { fetchDiscard := true.B }
     }.otherwise {
       when(io.branchSquash) {
-        bpuPc       := io.redirectPc
-        ftqFetchPtr := bruNextFtqPtr
-        carryValid  := false.B
-        fbValid     := false.B
+        bpuPc        := io.redirectPc
+        ftqFetchPtr  := bruNextFtqPtr
+        carryValid   := false.B
+        itlbWait     := false.B
+        itlbStraddle := false.B
+        itlbStrWait  := false.B
+        fbValid      := false.B
         when(ifuArPending | (fetchInFlight & !io.ifuRFire)) { fetchDiscard := true.B }
       }.otherwise {
         when(feRedirect) {
@@ -368,27 +430,58 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
         }.otherwise {
           when(ftq.io.enqFire) { bpuPc := bpuNextPc }
         }
-        when(!ifuArPending & !fetchInFlight & !carryValid & (!fbValid | io.dispFire) & ftqHasWork) {
-          when(ftqExecOk) {
-            ifuArPending  := true.B
-            ifuArAddrReg  := (ftqStartPc.asBits.bits(paB - 1, 4) ## 0.B(4)).asUInt
-            fetchReqFtqP  := ftqFetchPtr
-            fetchReqPc    := ftqStartPc
-            fetchPredTkn  := ftq.io.fetchEntry.predTaken
-            fetchPredTgt  := ftq.io.fetchEntry.predTarget
-            fetchPredOff  := ftq.io.fetchEntry.predOffset
-            fetchPredGhr  := ftq.io.fetchEntry.predGhr
-            fetchPredRTos := ftq.io.fetchEntry.predRasTos
-            fetchPredRCnt := ftq.io.fetchEntry.predRasCount
-            fetchDiscard  := false.B
+        when(itlbStraddle) {
+          when(respReady) {
+            itlbStraddle := false.B
+            itlbStrWait  := false.B
+            when(respOk) {
+              val alignedPa = (io.instResp.paddr.asBits.bits(paB - 1, 4) ## 0.B(4)).asUInt
+              ifuArPending := true.B
+              ifuArAddrReg := alignedPa
+              fetchLinePa  := alignedPa
+            }.otherwise {
+              carryValid  := false.B
+              fbValid     := true.B
+              fbCount     := 1.U(3)
+              fbUops(0)   :<= straddleHiFaultUop
+              fbUops(1)   :<= zeroUop
+              fbUops(2)   :<= zeroUop
+              fbUops(3)   :<= zeroUop
+              ftqFetchPtr := nextFtqFetchPtr
+            }
           }.otherwise {
-            fbValid     := true.B
-            fbCount     := 1.U(3)
-            fbUops(0)   :<= fetchFaultUop
-            fbUops(1)   :<= zeroUop
-            fbUops(2)   :<= zeroUop
-            fbUops(3)   :<= zeroUop
-            ftqFetchPtr := nextFtqFetchPtr
+            itlbStrWait := true.B
+          }
+        }.otherwise {
+          when(wantNewFetch) {
+            when(respReady) {
+              itlbWait := false.B
+              when(respOk) {
+                val alignedPa = (io.instResp.paddr.asBits.bits(paB - 1, 4) ## 0.B(4)).asUInt
+                ifuArPending  := true.B
+                ifuArAddrReg  := alignedPa
+                fetchLinePa   := alignedPa
+                fetchReqFtqP  := ftqFetchPtr
+                fetchReqPc    := ftqStartPc
+                fetchPredTkn  := ftq.io.fetchEntry.predTaken
+                fetchPredTgt  := ftq.io.fetchEntry.predTarget
+                fetchPredOff  := ftq.io.fetchEntry.predOffset
+                fetchPredGhr  := ftq.io.fetchEntry.predGhr
+                fetchPredRTos := ftq.io.fetchEntry.predRasTos
+                fetchPredRCnt := ftq.io.fetchEntry.predRasCount
+                fetchDiscard  := false.B
+              }.otherwise {
+                fbValid     := true.B
+                fbCount     := 1.U(3)
+                fbUops(0)   :<= fetchFaultUop
+                fbUops(1)   :<= zeroUop
+                fbUops(2)   :<= zeroUop
+                fbUops(3)   :<= zeroUop
+                ftqFetchPtr := nextFtqFetchPtr
+              }
+            }.otherwise {
+              itlbWait := true.B
+            }
           }
         }
       }
@@ -399,4 +492,4 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     io.fbValid    := fbValid
     io.fbCount    := fbCount
     for s <- 0 until 4 do io.fbUops(s) :<= fbUops(s)
-    io.busy := fbValid | fetchInFlight | ifuArPending | carryValid
+    io.busy := fbValid | fetchInFlight | ifuArPending | carryValid | itlbWait | itlbStraddle

@@ -44,6 +44,7 @@ class RobAllocEntry(physBits: Int, fpPhysBits: Int) extends Bundle:
   val trap        = Aligned(Bool())
   val trapCause   = Aligned(UInt(6))
   val trapTval    = Aligned(UInt(64))
+  val trapGaddr   = Aligned(UInt(64))
 
 class RobWbPort(robPtrBits: Int) extends Bundle:
   val valid      = Aligned(Bool())
@@ -55,6 +56,7 @@ class RobWbPort(robPtrBits: Int) extends Bundle:
   val trap       = Aligned(Bool())
   val trapCause  = Aligned(UInt(6))
   val trapTval   = Aligned(UInt(64))
+  val trapGaddr  = Aligned(UInt(64))
   val memValid   = Aligned(Bool())
   val memWrite   = Aligned(Bool())
   val memAddr    = Aligned(UInt(64))
@@ -80,6 +82,7 @@ class RobRetireEntry(physBits: Int, fpPhysBits: Int) extends Bundle:
   val trap      = Aligned(Bool())
   val trapCause = Aligned(UInt(6))
   val trapTval  = Aligned(UInt(64))
+  val trapGaddr = Aligned(UInt(64))
   val memValid  = Aligned(Bool())
   val memWrite  = Aligned(Bool())
   val memAddr   = Aligned(UInt(64))
@@ -114,7 +117,9 @@ class RobHeadSysInfo(physBits: Int, robPtrBits: Int) extends Bundle:
   val isWfi    = Aligned(Bool())
   val isSfence = Aligned(Bool())
   val prs1     = Aligned(UInt(physBits))
+  val prs2     = Aligned(UInt(physBits))
   val usesRs1  = Aligned(Bool())
+  val usesRs2  = Aligned(Bool())
   val pdst     = Aligned(UInt(physBits))
   val writesRd = Aligned(Bool())
 
@@ -214,6 +219,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val trapArr      = Seq.fill(depth)(RegInit(false.B))
     val causeArr     = Seq.fill(depth)(RegInit(0.U(6)))
     val tvalArr      = Seq.fill(depth)(RegInit(0.U(64)))
+    val gaddrArr     = Seq.fill(depth)(RegInit(0.U(64)))
     val memValArr    = Seq.fill(depth)(RegInit(false.B))
     val memWrArr     = Seq.fill(depth)(RegInit(false.B))
     val memAddrArr   = Seq.fill(depth)(RegInit(0.U(64)))
@@ -314,7 +320,9 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.headSys.isWfi    := headWfi
     io.headSys.isSfence := headSfence
     io.headSys.prs1     := readUInt(prs1Arr, headIdx, physB)
+    io.headSys.prs2     := readUInt(prs2Arr, headIdx, physB)
     io.headSys.usesRs1  := readBool(usesRs1Arr, headIdx)
+    io.headSys.usesRs2  := readBool(usesRs2Arr, headIdx)
     io.headSys.pdst     := readUInt(pdstArr, headIdx, physB)
     io.headSys.writesRd := readBool(writesRdArr, headIdx)
 
@@ -362,6 +370,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       io.retire(i).trap      := laneTrap(i)
       io.retire(i).trapCause := readUInt(causeArr, idx, 6)
       io.retire(i).trapTval  := readUInt(tvalArr, idx, 64)
+      io.retire(i).trapGaddr := readUInt(gaddrArr, idx, 64)
       io.retire(i).memValid  := laneMemV(i)
       io.retire(i).memWrite  := readBool(memWrArr, idx)
       io.retire(i).memAddr   := readUInt(memAddrArr, idx, 64)
@@ -431,6 +440,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           trapArr(e)      := io.alloc(i).trap
           causeArr(e)     := io.alloc(i).trapCause
           tvalArr(e)      := io.alloc(i).trapTval
+          gaddrArr(e)     := io.alloc(i).trapGaddr
           memValArr(e)    := false.B
           memWrArr(e)     := false.B
           memAddrArr(e)   := 0.U(64)
@@ -456,6 +466,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
             trapArr(e)  := true.B
             causeArr(e) := io.wb(w).trapCause
             tvalArr(e)  := io.wb(w).trapTval
+            gaddrArr(e) := io.wb(w).trapGaddr
           }
           when(io.wb(w).memValid) {
             memValArr(e)  := true.B

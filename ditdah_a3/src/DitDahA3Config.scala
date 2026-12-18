@@ -39,11 +39,22 @@ object DitDahA3Config:
       (if p.enableZcb then Seq("Zcb") else Seq.empty) ++
       (if p.enableZfa then Seq("Zfa") else Seq.empty) ++
       (if p.enableZfhmin then Seq("Zfhmin") else Seq.empty) ++
-      (if p.enableHypervisor then Seq("H") else Seq.empty)
+      (if p.enableHypervisor then Seq("H") else Seq.empty) ++
+      (if p.virtualAddressBits != 0 then
+         Seq("Svade") ++
+           (if p.enableSvinval then Seq("Svinval") else Seq.empty) ++
+           (if p.enableSvpbmt then Seq("Svpbmt") else Seq.empty) ++
+           (if p.enableSvnapot then Seq("Svnapot") else Seq.empty) ++
+           (if p.enableSsnpm then Seq("Ssnpm") else Seq.empty)
+       else Seq.empty)
     val privStr =
       if p.enableHypervisor then "M/S/U/H"
       else if p.enableSupervisor then "M/S/U"
       else "M"
+    val transStr =
+      if p.virtualAddressBits == 48 then (if p.enableHypervisor then "Sv48/Sv48x4" else "Sv48")
+      else if p.virtualAddressBits == 39 then (if p.enableHypervisor then "Sv39/Sv39x4" else "Sv39")
+      else "Bare"
     ujson.Obj(
       "product" -> p.productName,
       "schemaVersion" -> 1,
@@ -51,7 +62,7 @@ object DitDahA3Config:
       "implementation" -> ujson.Obj(
         "extensions" -> ujson.Arr.from(exts.map(ujson.Str(_))),
         "privilege" -> privStr,
-        "translation" -> "Bare",
+        "translation" -> transStr,
         "executionModel" -> "out-of-order",
         "fetchWidth" -> p.fetchWidth,
         "decodeWidth" -> p.decodeWidth,

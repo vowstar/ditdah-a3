@@ -34,6 +34,7 @@ TOP_GENERATORS = {
     "DitDahA3BitManip": "DitDahA3BitManip",
     "DitDahA3MulDiv": "DitDahA3MulDiv",
     "DitDahA3Pmp": "DitDahA3Pmp",
+    "DitDahA3Mmu": "DitDahA3Mmu",
     "DitDahA3Csr": "DitDahA3Csr",
     "DitDahA3FpuPipe": "DitDahA3Fpu",
 }

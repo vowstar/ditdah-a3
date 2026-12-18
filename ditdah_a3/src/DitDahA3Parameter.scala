@@ -84,7 +84,16 @@ case class DitDahA3Parameter(
   sqEntries: Int = 16,
   l1DMshrEntries: Int = 4,
   physicalAddressBits: Int = 48,
-  virtualAddressBits: Int = 0,
+  virtualAddressBits: Int = 48,
+  l1ITlbEntries: Int = 48,
+  l1DTlbEntries: Int = 48,
+  l2TlbEntries: Int = 128,
+  asidBits: Int = 16,
+  vmidBits: Int = 14,
+  enableSvinval: Boolean = true,
+  enableSvpbmt: Boolean = true,
+  enableSvnapot: Boolean = true,
+  enableSsnpm: Boolean = true,
   axiDataBits: Int = 128,
   l1IBytes: Int = 0,
   l1DBytes: Int = 32768,
@@ -130,6 +139,12 @@ case class DitDahA3Parameter(
   require(Set(2, 4, 8).contains(l1DMshrEntries), "l1DMshrEntries must be 2, 4, or 8")
   require(physicalAddressBits >= 32 && physicalAddressBits <= 56, "physicalAddressBits must be between 32 and 56")
   require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must be 0, 39, or 48")
+  require(virtualAddressBits == 0 || enableSupervisor, "Paged translation requires enableSupervisor")
+  require(Set(0, 4, 16, 32, 48).contains(l1ITlbEntries), "l1ITlbEntries must be 0, 4, 16, 32, or 48")
+  require(Set(0, 4, 16, 32, 48).contains(l1DTlbEntries), "l1DTlbEntries must be 0, 4, 16, 32, or 48")
+  require(Set(0, 8, 64, 128, 256).contains(l2TlbEntries), "l2TlbEntries must be 0, 8, 64, 128, or 256")
+  require(Set(0, 4, 9, 16).contains(asidBits), "asidBits must be 0, 4, 9, or 16")
+  require(Set(0, 4, 7, 14).contains(vmidBits), "vmidBits must be 0, 4, 7, or 14")
   require(Set(64, 128, 256).contains(axiDataBits), "axiDataBits must be 64, 128, or 256")
   require(l1IBytes == 0 || Set(32768, 65536).contains(l1IBytes), "l1IBytes must be 0, 32768, or 65536")
   require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes), "l1DBytes must be 0, 4096, 32768, or 65536")
@@ -179,7 +194,7 @@ case class DitDahA3Parameter(
 
   def validateRtl(): Unit =
     require(hartCount == 1, "Current RTL baseline supports hartCount == 1")
-    require(virtualAddressBits == 0, "Current RTL baseline supports Bare translation only")
+    require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must be 0, 39, or 48")
     require(l1IBytes == 0 && l2CacheBytes == 0 && l3CacheBytes == 0,
       "Current RTL baseline supports uncached L1I/L2/L3 only")
     require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes),
@@ -214,6 +229,12 @@ object DitDahA3Parameter:
     sqEntries = 4,
     l1DMshrEntries = 2,
     l1DBytes = 4096,
+    virtualAddressBits = 48,
+    l1ITlbEntries = 4,
+    l1DTlbEntries = 4,
+    l2TlbEntries = 8,
+    asidBits = 4,
+    vmidBits = 4,
     enableFormalLayers = true
   )
 
@@ -257,6 +278,15 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "l1DMshrEntries" -> writeJs(p.l1DMshrEntries),
       "physicalAddressBits" -> writeJs(p.physicalAddressBits),
       "virtualAddressBits" -> writeJs(p.virtualAddressBits),
+      "l1ITlbEntries" -> writeJs(p.l1ITlbEntries),
+      "l1DTlbEntries" -> writeJs(p.l1DTlbEntries),
+      "l2TlbEntries" -> writeJs(p.l2TlbEntries),
+      "asidBits" -> writeJs(p.asidBits),
+      "vmidBits" -> writeJs(p.vmidBits),
+      "enableSvinval" -> writeJs(p.enableSvinval),
+      "enableSvpbmt" -> writeJs(p.enableSvpbmt),
+      "enableSvnapot" -> writeJs(p.enableSvnapot),
+      "enableSsnpm" -> writeJs(p.enableSsnpm),
       "axiDataBits" -> writeJs(p.axiDataBits),
       "l1IBytes" -> writeJs(p.l1IBytes),
       "l1DBytes" -> writeJs(p.l1DBytes),
@@ -309,6 +339,15 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         l1DMshrEntries = get("l1DMshrEntries", d.l1DMshrEntries),
         physicalAddressBits = get("physicalAddressBits", d.physicalAddressBits),
         virtualAddressBits = get("virtualAddressBits", d.virtualAddressBits),
+        l1ITlbEntries = get("l1ITlbEntries", d.l1ITlbEntries),
+        l1DTlbEntries = get("l1DTlbEntries", d.l1DTlbEntries),
+        l2TlbEntries = get("l2TlbEntries", d.l2TlbEntries),
+        asidBits = get("asidBits", d.asidBits),
+        vmidBits = get("vmidBits", d.vmidBits),
+        enableSvinval = get("enableSvinval", d.enableSvinval),
+        enableSvpbmt = get("enableSvpbmt", d.enableSvpbmt),
+        enableSvnapot = get("enableSvnapot", d.enableSvnapot),
+        enableSsnpm = get("enableSsnpm", d.enableSsnpm),
         axiDataBits = get("axiDataBits", d.axiDataBits),
         l1IBytes = get("l1IBytes", d.l1IBytes),
         l1DBytes = get("l1DBytes", d.l1DBytes),

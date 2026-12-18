@@ -47,7 +47,12 @@ FORMAL_UNIT_CONFIG = {
     "sqEntries": 4,
     "l1DMshrEntries": 2,
     "physicalAddressBits": 48,
-    "virtualAddressBits": 0,
+    "virtualAddressBits": 48,
+    "l1ITlbEntries": 4,
+    "l1DTlbEntries": 4,
+    "l2TlbEntries": 8,
+    "asidBits": 4,
+    "vmidBits": 4,
     "axiDataBits": 128,
     "l1IBytes": 0,
     "l1DBytes": 4096,
@@ -74,6 +79,7 @@ UNITS = [
     ("DitDahA3BitManip", 4, 4, "bm_czero_eqz_exact"),
     ("DitDahA3MulDiv", 12, 16, "mdu_div0_quot_all_ones"),
     ("DitDahA3Pmp", 6, 6, "pmp_locked_rwx0_denies_m"),
+    ("DitDahA3Mmu", 8, 24, "mmu_bare_0"),
     ("DitDahA3Csr", 8, 12, "csr_pmp_lock_immutable_0"),
 ]
 

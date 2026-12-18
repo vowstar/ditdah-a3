@@ -51,7 +51,13 @@ object DitDahA3Op:
   val CauseEcallS              = 9
   val CauseEcallVs             = 10
   val CauseEcallM              = 11
+  val CauseInsnPageFault       = 12
+  val CauseLoadPageFault       = 13
+  val CauseStorePageFault      = 15
+  val CauseInsnGuestPageFault  = 20
+  val CauseLoadGuestPageFault  = 21
   val CauseVirtualInsn         = 22
+  val CauseStoreGuestPageFault = 23
 
 class DecodedUop(ftqPtrBits: Int = 5) extends Bundle:
   val valid        = Aligned(Bool())
@@ -108,6 +114,7 @@ class DecodedUop(ftqPtrBits: Int = 5) extends Bundle:
   val trap         = Aligned(Bool())
   val trapCause    = Aligned(UInt(6))
   val trapTval     = Aligned(UInt(64))
+  val trapGaddr    = Aligned(UInt(64))
 
 object DitDahA3Decode:
   private def signExtend(raw: Referable[Bits], signBit: Referable[Bool], padBits: Int)(using
@@ -128,7 +135,10 @@ object DitDahA3Decode:
     fpEnabled: Referable[Bool],
     csrFrm: Referable[UInt],
     rawInsn: Option[Referable[UInt]] = None,
-    insnLen2: Option[Referable[Bool]] = None
+    insnLen2: Option[Referable[Bool]] = None,
+    fetchCause: Option[Referable[UInt]] = None,
+    fetchTval: Option[Referable[UInt]] = None,
+    fetchGaddr: Option[Referable[UInt]] = None
   )(using
     Arena, Context, Block, InstanceContext
   ): Referable[DecodedUop] =
@@ -273,8 +283,16 @@ object DitDahA3Decode:
     val isMret   = insn === 0x30200073.U(32)
     val isSret   = parameter.enableSupervisor.B & (insn === 0x10200073.U(32))
     val isWfi    = insn === 0x10500073.U(32)
-    val isSfence = parameter.enableSupervisor.B & (opcode === 0x73.B(7)) & (funct3 === 0.B(3)) & (rd === 0.U(5)) &
-      ((funct7 === 0x09.B(7)) | (parameter.enableHypervisor.B & ((funct7 === 0x11.B(7)) | (funct7 === 0x31.B(7)))))
+    val isSfence = parameter.enableSupervisor.B & (opcode === 0x73.B(7)) & (funct3 === 0.B(3)) & (rd === 0.U(5)) & (
+      (funct7 === 0x09.B(7)) |
+      (parameter.enableSvinval.B & (funct7 === 0x0b.B(7))) |
+      (parameter.enableSvinval.B & (rs1 === 0.U(5)) & ((insn === 0x18000073.U(32)) | (insn === 0x18100073.U(32)))) |
+      (parameter.enableHypervisor.B & (
+        (funct7 === 0x11.B(7)) | (funct7 === 0x31.B(7)) |
+        (parameter.enableSvinval.B & ((funct7 === 0x13.B(7)) | (funct7 === 0x33.B(7))))
+      ))
+    )
+    val sfenceUsesRegs = isSfence & (insn =/= 0x18000073.U(32)) & (insn =/= 0x18100073.U(32))
     val isCsr = (opcode === 0x73.B(7)) &
       ((funct3 === 1.B(3)) | (funct3 === 2.B(3)) | (funct3 === 3.B(3)) |
        (funct3 === 5.B(3)) | (funct3 === 6.B(3)) | (funct3 === 7.B(3)))
@@ -365,9 +383,9 @@ object DitDahA3Decode:
 
     val rawUsesRs1 = !isTrap & (
       isJalr | isBranch | isLoad | isStore | isAtomic | isOpImm | isOpImm32 | isOp | isOp32 |
-      isBitManip | isMdu | fpUsesIntRs1 | (isCsr & !isCsrImm)
+      isBitManip | isMdu | fpUsesIntRs1 | (isCsr & !isCsrImm) | sfenceUsesRegs
     )
-    val rawUsesRs2 = !isTrap & (isBranch | isIntSt | (isAtomic & !isLr) | isOp | isOp32 | bmUsesRs2 | isMdu)
+    val rawUsesRs2 = !isTrap & (isBranch | isIntSt | (isAtomic & !isLr) | isOp | isOp32 | bmUsesRs2 | isMdu | sfenceUsesRegs)
     val rawWritesRd = !isTrap & (
       isLui | isAuipc | isJal | isJalr | isIntLd | isAtomic | isOpImm | isOpImm32 | isOp | isOp32 |
       isBitManip | isMdu | fpWritesInt | isCsr
@@ -408,13 +426,16 @@ object DitDahA3Decode:
     }
 
     uop.trap := isTrap
+    val effFetchCause = fetchCause.getOrElse(DitDahA3Op.CauseInsnAccessFault.U(6))
     uop.trapCause := fetchFault.?(
-      DitDahA3Op.CauseInsnAccessFault.U(6),
+      effFetchCause,
       isEcall.?(
         ecallCause,
         isEbreak.?(DitDahA3Op.CauseBreakpoint.U(6), DitDahA3Op.CauseIllegalInsn.U(6))
       )
     )
     val reportedInsn = rawInsn.getOrElse(insn)
-    uop.trapTval := fetchFault.?(pc, isIllegal.?((0.B(32) ## reportedInsn.asBits).asUInt, 0.U(64)))
+    val effFetchTval = fetchTval.getOrElse(pc)
+    uop.trapTval  := fetchFault.?(effFetchTval, isIllegal.?((0.B(32) ## reportedInsn.asBits).asUInt, 0.U(64)))
+    uop.trapGaddr := fetchFault.?(fetchGaddr.getOrElse(0.U(64)), 0.U(64))
     uop

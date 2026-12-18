@@ -27,7 +27,7 @@ class DCacheResp(reqIdBits: Int) extends Bundle:
 class DitDahA3DCacheIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val clock     = Flipped(Clock())
   val reset     = Flipped(Reset())
-  val reqIdBits = math.max(parameter.lqIdxBits, parameter.sqIdxBits)
+  val reqIdBits = math.max(parameter.lqIdxBits, parameter.sqIdxBits) + 1
   val req       = Flipped(new Decoupled(new DCacheReq(parameter.physicalAddressBits, reqIdBits)))
   val resp      = Aligned(new Decoupled(new DCacheResp(reqIdBits)))
   val flushReq  = Flipped(Bool())
@@ -54,7 +54,7 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
 
     require(parameter.axiDataBits == 128, "Data cache requires 128-bit beats")
     val addrBits = parameter.physicalAddressBits
-    val idBits   = math.max(parameter.lqIdxBits, parameter.sqIdxBits)
+    val idBits   = math.max(parameter.lqIdxBits, parameter.sqIdxBits) + 1
     val axiId    = 0.U(parameter.axiIdBits)
     val axi      = io.axi
     val req      = Reg(new DCacheReq(addrBits, idBits))

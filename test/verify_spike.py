@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "test"))
 
 import fp_ext_helpers as fpx
+import mmu_verify_suites as mvs
 import priv_pmp_helpers as pp
 import rv64_scalar_ext_helpers as sx
 import rv64i_model as rv
@@ -30,7 +31,10 @@ BASE_ADDR = 0x80000000
 HALT_ADDR = BASE_ADDR + 4
 MEM_SIZE = 1048576
 
-SPIKE_ISA = "rv64imafdch_zicsr_zifencei_zba_zbb_zbs_zicond_zcb_zfa_zfhmin_sstc"
+SPIKE_ISA = (
+    "rv64imafdch_zicsr_zifencei_zba_zbb_zbs_zicond_zcb_zfa_zfhmin_sstc"
+    "_svinval_svpbmt_svnapot_ssnpm_smnpm"
+)
 
 SPIKE_TB_SIM_CPP = verify_ooo.SIM_CPP.replace(
     "constexpr size_t MEM_SIZE = 1048576;",
@@ -429,6 +433,8 @@ def build_spike_programs() -> dict[str, tuple[bytes, int]]:
     priv_words[ue + 4] = rv.ECALL()                         # U-mode ECALL (8) -> M_HANDLER -> EBREAK -> HALT!
 
     progs["spike_priv_csr_pmp_trap_mret_sret"] = (verify_ooo.words_to_bytes(priv_words), 3)
+    for mmu_name, builder in mvs.MMU_SPIKE_SUITES:
+        progs[mmu_name] = (builder(), 3)
     return progs
 
 

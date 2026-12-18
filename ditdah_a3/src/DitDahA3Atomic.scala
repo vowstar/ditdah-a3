@@ -18,8 +18,13 @@ class DitDahA3AtomicIO(parameter: DitDahA3Parameter) extends HWBundle(parameter)
 
   val headLsu      = Flipped(new RobHeadLsuInfo(parameter.physRegBits, parameter.robPtrBits))
   val op1          = Flipped(UInt(64))
+  val paddr        = Flipped(UInt(64))
   val op2          = Flipped(UInt(64))
   val pmpAllowed   = Flipped(Bool())
+  val mmuFault     = Flipped(Bool())
+  val mmuCause     = Flipped(UInt(6))
+  val mmuGaddr     = Flipped(UInt(64))
+  val mmuUncached  = Flipped(Bool())
   val start        = Flipped(Bool())
   val coreFlush    = Flipped(Bool())
   val trapFlush    = Flipped(Bool())
@@ -118,12 +123,14 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
     val opReg     = RegInit(0.U(5))
     val sizeReg   = RegInit(2.U(2))
     val addrReg   = RegInit(0.U(64))
+    val vaddrReg  = RegInit(0.U(64))
     val rs2Reg    = RegInit(0.U(64))
     val uncReg    = RegInit(false.B)
     val retValReg = RegInit(0.U(64))
     val wrDataReg = RegInit(0.U(64))
     val trapReg   = RegInit(false.B)
-    val causeReg  = RegInit(0.U(4))
+    val causeReg  = RegInit(0.U(6))
+    val gaddrReg  = RegInit(0.U(64))
     val memValReg = RegInit(false.B)
     val memWrReg  = RegInit(false.B)
     val memDatReg = RegInit(0.U(64))
@@ -135,8 +142,8 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
 
     val startLen  = (io.headLsu.memSize === 2.U(2)).?(4.U(64), 8.U(64))
     val startMis  = (io.headLsu.memSize === 2.U(2)).?(io.op1.asBits.bits(1, 0) =/= 0.B(2), io.op1.asBits.bits(2, 0) =/= 0.B(3))
-    val startPerm = regionAtomic(parameter, io.op1, startLen) & io.pmpAllowed
-    val startUnc  = !regionCacheable(parameter, io.op1, startLen)
+    val startPerm = !io.mmuFault & regionAtomic(parameter, io.paddr, startLen) & io.pmpAllowed
+    val startUnc  = !regionCacheable(parameter, io.paddr, startLen) | io.mmuUncached
     val startLr   = io.headLsu.amoOp === 0x02.U(5)
     val startSc   = io.headLsu.amoOp === 0x03.U(5)
 
@@ -180,8 +187,9 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
     io.wb.writesFrd := false.B
     io.wb.value     := retValReg
     io.wb.trap      := trapReg
-    io.wb.trapCause := (0.B(2) ## causeReg.asBits).asUInt
-    io.wb.trapTval  := addrReg
+    io.wb.trapCause := causeReg
+    io.wb.trapTval  := vaddrReg
+    io.wb.trapGaddr := gaddrReg
     io.wb.memValid  := memValReg
     io.wb.memWrite  := memWrReg
     io.wb.memAddr   := addrReg
@@ -197,11 +205,13 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         wrRdReg   := io.headLsu.writesRd
         opReg     := io.headLsu.amoOp
         sizeReg   := io.headLsu.memSize
-        addrReg   := io.op1
+        addrReg   := io.paddr
+        vaddrReg  := io.op1
         rs2Reg    := io.op2
         uncReg    := startUnc
         trapReg   := false.B
-        causeReg  := 0.U(4)
+        causeReg  := 0.U(6)
+        gaddrReg  := 0.U(64)
         memValReg := false.B
         memWrReg  := false.B
         memDatReg := 0.U(64)
@@ -209,13 +219,17 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         when(startMis | !startPerm) {
           trapReg  := true.B
           causeReg := startMis.?(
-            startLr.?(DitDahA3Op.CauseLoadAddrMisaligned.U(4), DitDahA3Op.CauseStoreAddrMisaligned.U(4)),
-            startLr.?(DitDahA3Op.CauseLoadAccessFault.U(4), DitDahA3Op.CauseStoreAccessFault.U(4))
+            startLr.?(DitDahA3Op.CauseLoadAddrMisaligned.U(6), DitDahA3Op.CauseStoreAddrMisaligned.U(6)),
+            io.mmuFault.?(
+              io.mmuCause,
+              startLr.?(DitDahA3Op.CauseLoadAccessFault.U(6), DitDahA3Op.CauseStoreAccessFault.U(6))
+            )
           )
+          gaddrReg := (!startMis & io.mmuFault).?(io.mmuGaddr, 0.U(64))
           state := 5.U(3)
         }.otherwise {
           when(startSc) {
-            val scOk = resValid & (io.op1 === resAddr) & (io.headLsu.memSize === resSize)
+            val scOk = resValid & (io.paddr === resAddr) & (io.headLsu.memSize === resSize)
             resValid := false.B
             when(scOk) {
               retValReg := 0.U(64)
@@ -238,7 +252,8 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
             val isLr = opReg === 0x02.U(5)
             when(io.memResp.bits.busError) {
               trapReg  := true.B
-              causeReg := isLr.?(DitDahA3Op.CauseLoadAccessFault.U(4), DitDahA3Op.CauseStoreAccessFault.U(4))
+              causeReg := isLr.?(DitDahA3Op.CauseLoadAccessFault.U(6), DitDahA3Op.CauseStoreAccessFault.U(6))
+              gaddrReg := 0.U(64)
               state    := 5.U(3)
             }.otherwise {
               retValReg := oldExt
@@ -267,7 +282,8 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
           when(respFire) {
             val bErr = io.memResp.bits.busError
             trapReg   := bErr
-            causeReg  := DitDahA3Op.CauseStoreAccessFault.U(4)
+            causeReg  := DitDahA3Op.CauseStoreAccessFault.U(6)
+            gaddrReg  := 0.U(64)
             memValReg := !bErr
             memWrReg  := true.B
             memDatReg := wrDataReg
