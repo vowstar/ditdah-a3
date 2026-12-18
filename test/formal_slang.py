@@ -61,31 +61,40 @@ FORMAL_UNIT_CONFIG = {
     "l2CacheBytes": 8192,
     "l3CacheBytes": 0,
     "chiInterconnect": True,
+    "enableDebug": True,
+    "debugTriggers": 4,
+    "enablePowerCtrl": True,
+    "enableSmrnmi": True,
     "enableTrace": False,
     "enableFormalLayers": True,
 }
 
 UNITS = [
-    ("DitDahA3Bpu", 16, 16, "ras_count_in_range"),
-    ("DitDahA3Ftq", 16, 16, "used_count_in_range"),
-    ("DitDahA3Prf", 4, 6, "prf_p0_zero"),
-    ("DitDahA3FpPrf", 4, 6, "fp_prf_write_p0_0"),
-    ("DitDahA3Rob", 20, 20, "rob_count_bounded"),
-    ("DitDahA3IssueQueue", 20, 20, "iq_count_bounded"),
-    ("DitDahA3FpIssueQueue", 20, 20, "fpiq_count_bounded"),
-    ("DitDahA3Rename", 6, 6, "p0_never_free"),
-    ("DitDahA3FpRename", 6, 6, "fp_free_conservation"),
-    ("DitDahA3VectorRename", 6, 6, "vec_free_conservation"),
-    ("DitDahA3VectorVrf", 4, 6, "vrf_v0_shadow_exact"),
-    ("DitDahA3Lsq", 16, 16, "no_spec_store_mem_req"),
-    ("DitDahA3DCache", 8, 40, "distinct_miss_0_1"),
-    ("DitDahA3L2Cache", 8, 76, "down_ar_stable"),
-    ("DitDahA3Atomic", 16, 20, "amo_trap_clears_res"),
-    ("DitDahA3BitManip", 4, 4, "bm_czero_eqz_exact"),
-    ("DitDahA3MulDiv", 12, 16, "mdu_div0_quot_all_ones"),
-    ("DitDahA3Pmp", 6, 6, "pmp_locked_rwx0_denies_m"),
-    ("DitDahA3Mmu", 8, 24, "mmu_bare_0"),
-    ("DitDahA3Csr", 8, 12, "csr_pmp_lock_immutable_0"),
+    ("DitDahA3Bpu", 16, 16, "ras_count_in_range", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Ftq", 16, 16, "used_count_in_range", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Prf", 4, 6, "prf_p0_zero", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3FpPrf", 4, 6, "fp_prf_write_p0_0", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Rob", 20, 20, "rob_count_bounded", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3IssueQueue", 20, 20, "iq_count_bounded", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3FpIssueQueue", 20, 20, "fpiq_count_bounded", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Rename", 6, 6, "p0_never_free", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3FpRename", 6, 6, "fp_free_conservation", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3VectorRename", 6, 6, "vec_free_conservation", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3VectorVrf", 4, 6, "vrf_v0_shadow_exact", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Lsq", 16, 16, "no_spec_store_mem_req", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3DCache", 8, 40, "distinct_miss_0_1", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3L2Cache", 8, 76, "down_ar_stable", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Atomic", 16, 20, "amo_trap_clears_res", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3BitManip", 4, 4, "bm_czero_eqz_exact", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3MulDiv", 12, 16, "mdu_div0_quot_all_ones", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Pmp", 6, 6, "pmp_locked_rwx0_denies_m", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Mmu", 8, 24, "mmu_bare_0", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Csr", 8, 12, "csr_pmp_lock_immutable_0", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3JtagDtm", 10, 130, "jtag_dtm_sticky_never_reserved", "tck", True, "abc pdr"),
+    ("DitDahA3DmiBridge", 10, 36, "dmi_bridge_down_resp_ready_exact", "clock", True, "abc pdr"),
+    ("DitDahA3DebugModule", 12, 16, "dm_inactive_clears_busy_and_error", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Triggers", 8, 12, "triggers_mte_gates_m_action0", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3PowerCtrl", 10, 12, "qch_no_accept_and_deny", "alwaysOnClock", False, "smtbmc bitwuzla"),
 ]
 
 SYNC_RESET_SV = """\
@@ -102,6 +111,26 @@ module ditdah_formal_sync_reset(
 endmodule
 """
 
+MULTICLOCK_RESET_SV = """\
+module ditdah_formal_multiclock_reset(
+  input logic clock,
+  input logic reset
+);
+  (* gclk *) reg f_gclk;
+  reg f_clk = 1'b0;
+  reg [1:0] f_rst = 2'd2;
+  always @* begin
+    assume (clock == f_clk);
+    if (f_rst != 2'd0) assume (reset);
+    else assume (!reset);
+  end
+  always @(posedge f_gclk) begin
+    f_clk <= ~f_clk;
+    if (f_rst != 2'd0 && f_clk) f_rst <= f_rst - 2'd1;
+  end
+endmodule
+"""
+
 
 def run_sby(
     work: Path,
@@ -110,25 +139,40 @@ def run_sby(
     depth: int,
     sv_paths: list[Path],
     slang_plugin: str,
+    *,
+    clock_signal: str = "clock",
+    multiclock: bool = False,
+    engine: str = "smtbmc bitwuzla",
 ) -> tuple[bool, str, float]:
     reset_sv = work / f"{top}_{mode}_reset.sv"
-    reset_sv.write_text(
-        SYNC_RESET_SV
-        + f"bind {top} ditdah_formal_sync_reset u_ditdah_formal_sync_reset (.clock(clock), .reset(reset));\n",
-        encoding="utf-8",
-    )
+    if multiclock:
+        reset_sv.write_text(
+            MULTICLOCK_RESET_SV
+            + f"bind {top} ditdah_formal_multiclock_reset u_ditdah_formal_multiclock_reset "
+            + f"(.clock({clock_signal}), .reset(reset));\n",
+            encoding="utf-8",
+        )
+    else:
+        reset_sv.write_text(
+            SYNC_RESET_SV
+            + f"bind {top} ditdah_formal_sync_reset u_ditdah_formal_sync_reset (.clock({clock_signal}), .reset(reset));\n",
+            encoding="utf-8",
+        )
     all_sv = [*sv_paths, reset_sv]
     sby_file = work / f"{top}_{mode}.sby"
     files_block = "\n".join(str(p) for p in all_sv)
     read_names = " ".join(p.name for p in all_sv)
     options = f"mode {mode}\ndepth {depth}\nvcd off\n"
+    if multiclock:
+        options += "multiclock on\n"
     if mode == "prove":
         options += "expect pass\n"
+    eff_engine = engine if mode == "prove" else "smtbmc bitwuzla"
     sby_content = f"""\
 [options]
 {options}
 [engines]
-smtbmc bitwuzla
+{eff_engine}
 
 [script]
 plugin -i {slang_plugin}
@@ -203,7 +247,7 @@ def main() -> int:
         cfg_path = work / "formal_unit.json"
         cfg_path.write_text(json.dumps(FORMAL_UNIT_CONFIG, indent=2) + "\n", encoding="utf-8")
 
-        for top, prove_depth, cover_depth, mut_label in selected:
+        for top, prove_depth, cover_depth, mut_label, clk_sig, is_mc, prove_eng in selected:
             unit_dir = work / top
             rtl_dir = unit_dir / "rtl"
             t0 = time.monotonic()
@@ -222,13 +266,19 @@ def main() -> int:
             t_gen = time.monotonic() - t0
 
             prove_sv = collect_unit_sv(rtl_dir, include_cover=False)
-            ok_prove, log_prove, t_prove = run_sby(unit_dir, top, "prove", prove_depth, prove_sv, slang_plugin)
+            ok_prove, log_prove, t_prove = run_sby(
+                unit_dir, top, "prove", prove_depth, prove_sv, slang_plugin,
+                clock_signal=clk_sig, multiclock=is_mc, engine=prove_eng,
+            )
             if not ok_prove:
                 print(log_prove[-4000:])
                 raise RuntimeError(f"SBY prove FAILED for {top}")
 
             cover_sv = collect_unit_sv(rtl_dir, include_cover=True)
-            ok_cover, log_cover, t_cover = run_sby(unit_dir, top, "cover", cover_depth, cover_sv, slang_plugin)
+            ok_cover, log_cover, t_cover = run_sby(
+                unit_dir, top, "cover", cover_depth, cover_sv, slang_plugin,
+                clock_signal=clk_sig, multiclock=is_mc, engine="smtbmc bitwuzla",
+            )
             if not ok_cover:
                 print(log_cover[-4000:])
                 raise RuntimeError(f"SBY cover FAILED for {top}")
@@ -247,7 +297,11 @@ def main() -> int:
                 else:
                     neg_sv.append(p)
             assert mutated_any, f"No *_Formal_Safety.sv found for {top}"
-            ok_neg, _, t_neg = run_sby(neg_dir, top, "bmc", 4, neg_sv, slang_plugin)
+            neg_depth = 16 if is_mc else 4
+            ok_neg, _, t_neg = run_sby(
+                neg_dir, top, "bmc", neg_depth, neg_sv, slang_plugin,
+                clock_signal=clk_sig, multiclock=is_mc, engine="smtbmc bitwuzla",
+            )
             if ok_neg:
                 raise RuntimeError(f"Negative fault injection for {top} unexpectedly PASSED!")
 

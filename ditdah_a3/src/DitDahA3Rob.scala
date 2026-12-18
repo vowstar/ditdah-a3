@@ -37,6 +37,9 @@ class RobAllocEntry(physBits: Int, fpPhysBits: Int, vecPhysBits: Int = 6) extend
   val isCsr       = Aligned(Bool())
   val isMret      = Aligned(Bool())
   val isSret      = Aligned(Bool())
+  val isMnret     = Aligned(Bool())
+  val isDret      = Aligned(Bool())
+  val isEbreak    = Aligned(Bool())
   val isWfi       = Aligned(Bool())
   val isSfence    = Aligned(Bool())
   val amoOp       = Aligned(UInt(5))
@@ -92,6 +95,7 @@ class RobRetireEntry(physBits: Int, fpPhysBits: Int, vecPhysBits: Int = 6) exten
   val fflags    = Aligned(UInt(5))
   val value     = Aligned(UInt(64))
   val trap      = Aligned(Bool())
+  val isEbreak  = Aligned(Bool())
   val trapCause = Aligned(UInt(6))
   val trapTval  = Aligned(UInt(64))
   val trapGaddr = Aligned(UInt(64))
@@ -126,6 +130,8 @@ class RobHeadSysInfo(physBits: Int, robPtrBits: Int) extends Bundle:
   val isCsr    = Aligned(Bool())
   val isMret   = Aligned(Bool())
   val isSret   = Aligned(Bool())
+  val isMnret  = Aligned(Bool())
+  val isDret   = Aligned(Bool())
   val isWfi    = Aligned(Bool())
   val isSfence = Aligned(Bool())
   val prs1     = Aligned(UInt(physBits))
@@ -153,11 +159,22 @@ class DitDahA3RobIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val violRobPtr     = Flipped(UInt(parameter.robPtrBits))
   val fenceCanRetire = Flipped(Bool())
   val irqTake        = Flipped(Bool())
+  val trigSerialize  = Option.when(parameter.debugTriggers > 0 || parameter.enableDebug)(Flipped(Bool()))
+  val stepFlush      = Option.when(parameter.enableDebug)(Flipped(Bool()))
+  val trigFire       = Option.when(parameter.debugTriggers > 0)(Flipped(Bool()))
+  val trigDebug      = Option.when(parameter.debugTriggers > 0)(Flipped(Bool()))
+  val trigTval       = Option.when(parameter.debugTriggers > 0)(Flipped(UInt(64)))
 
   val headPtr       = Aligned(UInt(parameter.robPtrBits))
   val tailPtr       = Aligned(UInt(parameter.robPtrBits))
   val empty         = Aligned(Bool())
   val headPc         = Aligned(UInt(64))
+  val headDone       = Aligned(Bool())
+  val headInsnLen2   = Aligned(Bool())
+  val headMemValid   = Aligned(Bool())
+  val headMemWrite   = Aligned(Bool())
+  val headMemAddr    = Aligned(UInt(64))
+  val headMemSize    = Aligned(UInt(2))
   val headTrap       = Aligned(Bool())
   val headAtomicDone = Aligned(Bool())
   val headIsFence    = Aligned(Bool())
@@ -199,6 +216,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val doneArr      = Seq.fill(depth)(RegInit(false.B))
     val pcArr        = Seq.fill(depth)(RegInit(0.U(64)))
     val insnArr      = Seq.fill(depth)(RegInit(0.U(32)))
+    val insnLen2Arr  = Seq.fill(depth)(RegInit(false.B))
     val nextPcArr    = Seq.fill(depth)(RegInit(0.U(64)))
     val ftqEndArr    = Seq.fill(depth)(RegInit(false.B))
     val rdArr        = Seq.fill(depth)(RegInit(0.U(5)))
@@ -225,6 +243,9 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val isCsrArr     = Seq.fill(depth)(RegInit(false.B))
     val isMretArr    = Seq.fill(depth)(RegInit(false.B))
     val isSretArr    = Seq.fill(depth)(RegInit(false.B))
+    val isMnretArr   = Seq.fill(depth)(RegInit(false.B))
+    val isDretArr    = Seq.fill(depth)(RegInit(false.B))
+    val isEbreakArr  = Seq.fill(depth)(RegInit(false.B))
     val isWfiArr     = Seq.fill(depth)(RegInit(false.B))
     val isSfenceArr  = Seq.fill(depth)(RegInit(false.B))
     val amoOpArr     = Seq.fill(depth)(RegInit(0.U(5)))
@@ -243,6 +264,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val memValArr    = Seq.fill(depth)(RegInit(false.B))
     val memWrArr     = Seq.fill(depth)(RegInit(false.B))
     val memAddrArr   = Seq.fill(depth)(RegInit(0.U(64)))
+    val memVaddrArr  = Seq.fill(depth)(RegInit(0.U(64)))
     val memMaskArr   = Seq.fill(depth)(RegInit(0.U(8)))
     val memDataArr   = Seq.fill(depth)(RegInit(0.U(64)))
 
@@ -283,13 +305,26 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val headCsr    = readBool(isCsrArr, headIdx)
     val headMret   = readBool(isMretArr, headIdx)
     val headSret   = readBool(isSretArr, headIdx)
+    val headMnret  = readBool(isMnretArr, headIdx)
+    val headDret   = readBool(isDretArr, headIdx)
     val headWfi    = readBool(isWfiArr, headIdx)
     val headSfence = readBool(isSfenceArr, headIdx)
     val headVector = readBool(isVectorArr, headIdx)
-    val headSysOp  = headCsr | headMret | headSret | headWfi | headSfence
-    val headFlushOp = headCsr | headMret | headSret | headSfence | headFenceI
+    val headSysOp  = headCsr | headMret | headSret | headMnret | headDret | headWfi | headSfence
+    val headFlushOp = headCsr | headMret | headSret | headMnret | headDret | headSfence | headFenceI
+    val trigFireIn    = io.trigFire.getOrElse(false.B)
+    val trigDebugIn   = io.trigDebug.getOrElse(false.B)
+    val trigTrapFire  = trigFireIn & !trigDebugIn
+    val stepFlushIn   = io.stepFlush.getOrElse(false.B)
+    val trigSerIn     = io.trigSerialize.getOrElse(false.B) | stepFlushIn
 
     io.headPc         := readUInt(pcArr, headIdx, 64)
+    io.headDone       := (usedCount > 0.U(pb)) & headDone
+    io.headInsnLen2   := readBool(insnLen2Arr, headIdx)
+    io.headMemValid   := (usedCount > 0.U(pb)) & readBool(memValArr, headIdx)
+    io.headMemWrite   := readBool(memWrArr, headIdx)
+    io.headMemAddr    := readUInt(memVaddrArr, headIdx, 64)
+    io.headMemSize    := readUInt(memSizeArr, headIdx, 2)
     io.headTrap       := (usedCount > 0.U(pb)) & headTrap
     io.headAtomicDone := (usedCount > 0.U(pb)) & headAtomic & headDone & !headTrap
     io.headIsFence    := (usedCount > 0.U(pb)) & (headFence | headFenceI | headSfence) & !headTrap
@@ -308,6 +343,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       val isBar = liveK & (
         readBool(isFenceArr, idxK) | readBool(isFenceIArr, idxK) | readBool(isAtomicArr, idxK) |
         readBool(isCsrArr, idxK) | readBool(isMretArr, idxK) | readBool(isSretArr, idxK) |
+        readBool(isMnretArr, idxK) | readBool(isDretArr, idxK) |
         readBool(isSfenceArr, idxK) | readBool(vecIsStoreArr, idxK)
       )
       when(isBar) {
@@ -317,7 +353,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.hasBarrier    := hasBar
     io.barrierRobPtr := barPtr
 
-    io.headLsu.valid       := (usedCount > 0.U(pb)) & !headDone & !headTrap & headAtomic
+    io.headLsu.valid       := (usedCount > 0.U(pb)) & !headDone & !headTrap & !trigFireIn & headAtomic
     io.headLsu.robPtr      := head
     io.headLsu.isLoad      := headLoad
     io.headLsu.isStore     := headStore
@@ -333,13 +369,15 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.headLsu.writesRd    := readBool(writesRdArr, headIdx)
     io.headLsu.imm         := readUInt(immArr, headIdx, 64)
 
-    io.headSys.valid    := (usedCount > 0.U(pb)) & !headDone & !headTrap & headSysOp
+    io.headSys.valid    := (usedCount > 0.U(pb)) & !headDone & !headTrap & !trigFireIn & headSysOp
     io.headSys.robPtr   := head
     io.headSys.pc       := readUInt(pcArr, headIdx, 64)
     io.headSys.insn     := readUInt(insnArr, headIdx, 32)
     io.headSys.isCsr    := headCsr
     io.headSys.isMret   := headMret
     io.headSys.isSret   := headSret
+    io.headSys.isMnret  := headMnret
+    io.headSys.isDret   := headDret
     io.headSys.isWfi    := headWfi
     io.headSys.isSfence := headSfence
     io.headSys.prs1     := readUInt(prs1Arr, headIdx, physB)
@@ -359,6 +397,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val laneFence  = laneIdxs.map(idx => readBool(isFenceArr, idx) | readBool(isFenceIArr, idx) | readBool(isSfenceArr, idx))
     val laneSysSer = laneIdxs.map(idx =>
       readBool(isCsrArr, idx) | readBool(isMretArr, idx) | readBool(isSretArr, idx) |
+      readBool(isMnretArr, idx) | readBool(isDretArr, idx) |
       readBool(isWfiArr, idx) | readBool(isSfenceArr, idx) | readBool(isFenceIArr, idx)
     )
     val laneReplay = laneIdxs.map(readBool(replayArr, _))
@@ -366,15 +405,19 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
 
     val headReplay     = (usedCount > 0.U(pb)) & laneDone(0) & !laneTrap(0) & laneReplay(0)
     val headFenceStall = (headFence | headFenceI | headSfence) & !laneTrap(0) & !io.fenceCanRetire
+    val effTrap0       = laneTrap(0) | trigTrapFire
 
     val laneCanRet = new Array[Referable[Bool]](4)
-    laneCanRet(0) = !io.irqTake & (usedCount > 0.U(pb)) & laneDone(0) & !headReplay & !headFenceStall
+    laneCanRet(0) = !io.irqTake & (usedCount > 0.U(pb)) & !headReplay & ((laneDone(0) & !headFenceStall) | trigTrapFire)
     for i <- 1 until 4 do
-      laneCanRet(i) = laneCanRet(i - 1) & !laneTrap(0) & !headFlushOp & !laneFtqEnd(i - 1) & (usedCount > i.U(pb)) &
+      laneCanRet(i) = laneCanRet(i - 1) & !effTrap0 & !trigSerIn & !headFlushOp & !laneFtqEnd(i - 1) & (usedCount > i.U(pb)) &
         laneDone(i) & !laneTrap(i) & !laneReplay(i) & !laneFence(i) & !laneSysSer(i) & !laneMemV(i) & !laneVec(i)
 
     for i <- 0 until 4 do
-      val idx = laneIdxs(i)
+      val idx     = laneIdxs(i)
+      val lTrap   = if i == 0 then effTrap0 else laneTrap(i)
+      val lCause  = if i == 0 then trigTrapFire.?(DitDahA3Op.CauseBreakpoint.U(6), readUInt(causeArr, idx, 6)) else readUInt(causeArr, idx, 6)
+      val lTval   = if i == 0 then trigTrapFire.?(io.trigTval.getOrElse(0.U(64)), readUInt(tvalArr, idx, 64)) else readUInt(tvalArr, idx, 64)
       io.retireRobPtr(i)     := lanePtrs(i)
       io.retire(i).valid     := laneCanRet(i)
       io.retire(i).pc        := readUInt(pcArr, idx, 64)
@@ -382,24 +425,25 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       io.retire(i).nextPc    := readUInt(nextPcArr, idx, 64)
       io.retire(i).ftqEnd    := readBool(ftqEndArr, idx)
       io.retire(i).rd        := readUInt(rdArr, idx, 5)
-      io.retire(i).writesRd  := readBool(writesRdArr, idx) & !laneTrap(i)
+      io.retire(i).writesRd  := readBool(writesRdArr, idx) & !lTrap
       io.retire(i).pdst      := readUInt(pdstArr, idx, physB)
       io.retire(i).oldPdst   := readUInt(oldPdstArr, idx, physB)
       io.retire(i).frd       := readUInt(frdArr, idx, 5)
-      io.retire(i).writesFrd := readBool(writesFrdArr, idx) & !laneTrap(i)
+      io.retire(i).writesFrd := readBool(writesFrdArr, idx) & !lTrap
       io.retire(i).fpPdst       := readUInt(fpPdstArr, idx, fpPhysB)
       io.retire(i).fpOldPdst    := readUInt(fpOldPdstArr, idx, fpPhysB)
       io.retire(i).isVector     := readBool(isVectorArr, idx)
       io.retire(i).vecIsStore   := readBool(vecIsStoreArr, idx)
-      io.retire(i).vecWritesVd  := readBool(vecWritesVdArr, idx) & !laneTrap(i)
+      io.retire(i).vecWritesVd  := readBool(vecWritesVdArr, idx) & !lTrap
       io.retire(i).vecVd        := readUInt(vecVdArr, idx, 5)
       io.retire(i).vecPhysVd    := readUInt(vecPhysVdArr, idx, vecPhysB)
       io.retire(i).vecOldPhysVd := readUInt(vecOldPhysVdArr, idx, vecPhysB)
-      io.retire(i).fflags    := laneTrap(i).?(0.U(5), readUInt(fflagsArr, idx, 5))
+      io.retire(i).fflags    := lTrap.?(0.U(5), readUInt(fflagsArr, idx, 5))
       io.retire(i).value     := readUInt(valueArr, idx, 64)
-      io.retire(i).trap      := laneTrap(i)
-      io.retire(i).trapCause := readUInt(causeArr, idx, 6)
-      io.retire(i).trapTval  := readUInt(tvalArr, idx, 64)
+      io.retire(i).trap      := lTrap
+      io.retire(i).isEbreak  := readBool(isEbreakArr, idx) & !trigTrapFire
+      io.retire(i).trapCause := lCause
+      io.retire(i).trapTval  := lTval
       io.retire(i).trapGaddr := readUInt(gaddrArr, idx, 64)
       io.retire(i).memValid  := laneMemV(i)
       io.retire(i).memWrite  := readBool(memWrArr, idx)
@@ -414,8 +458,8 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     when(laneCanRet(2)) { retCnt := 3.U(3) }
     when(laneCanRet(3)) { retCnt := 4.U(3) }
 
-    val retireTrap = laneCanRet(0) & laneTrap(0)
-    val sysFlush   = laneCanRet(0) & !laneTrap(0) & headFlushOp
+    val retireTrap = laneCanRet(0) & effTrap0
+    val sysFlush   = laneCanRet(0) & !effTrap0 & (headFlushOp | stepFlushIn)
     val trapFlush  = retireTrap | io.irqTake
     val anyFlush   = trapFlush | sysFlush | headReplay
     io.retireCount := retCnt
@@ -436,6 +480,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           doneArr(e)      := io.alloc(i).done
           pcArr(e)        := io.alloc(i).pc
           insnArr(e)      := io.alloc(i).insn
+          insnLen2Arr(e)  := io.alloc(i).insnLen2
           nextPcArr(e)    := (io.alloc(i).pc + io.alloc(i).insnLen2.?(2.U(64), 4.U(64))).asBits.bits(63, 0).asUInt
           ftqEndArr(e)    := io.alloc(i).ftqEnd
           rdArr(e)        := io.alloc(i).rd
@@ -462,6 +507,9 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           isCsrArr(e)     := io.alloc(i).isCsr
           isMretArr(e)    := io.alloc(i).isMret
           isSretArr(e)    := io.alloc(i).isSret
+          isMnretArr(e)   := io.alloc(i).isMnret
+          isDretArr(e)    := io.alloc(i).isDret
+          isEbreakArr(e)  := io.alloc(i).isEbreak
           isWfiArr(e)     := io.alloc(i).isWfi
           isSfenceArr(e)  := io.alloc(i).isSfence
           amoOpArr(e)     := io.alloc(i).amoOp
@@ -480,6 +528,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           memValArr(e)    := false.B
           memWrArr(e)     := false.B
           memAddrArr(e)   := 0.U(64)
+          memVaddrArr(e)  := 0.U(64)
           memMaskArr(e)   := 0.U(8)
           memDataArr(e)   := 0.U(64)
         }
@@ -505,11 +554,12 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
             gaddrArr(e) := io.wb(w).trapGaddr
           }
           when(io.wb(w).memValid) {
-            memValArr(e)  := true.B
-            memWrArr(e)   := io.wb(w).memWrite
-            memAddrArr(e) := io.wb(w).memAddr
-            memMaskArr(e) := io.wb(w).memMask
-            memDataArr(e) := io.wb(w).memData
+            memValArr(e)   := true.B
+            memWrArr(e)    := io.wb(w).memWrite
+            memAddrArr(e)  := io.wb(w).memAddr
+            memVaddrArr(e) := io.wb(w).trapTval
+            memMaskArr(e)  := io.wb(w).memMask
+            memDataArr(e)  := io.wb(w).memData
           }
         }
 

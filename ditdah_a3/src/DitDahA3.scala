@@ -43,15 +43,37 @@ class ExPipeReg(
   val imm          = Aligned(UInt(64))
 
 class SysExecOut extends Bundle:
-  val fire    = Aligned(Bool())
-  val trap    = Aligned(Bool())
-  val cause   = Aligned(UInt(6))
-  val tval    = Aligned(UInt(64))
-  val rdVal   = Aligned(UInt(64))
-  val hasNpc  = Aligned(Bool())
-  val nextPc   = Aligned(UInt(64))
-  val pending  = Aligned(Bool())
-  val execPriv = Aligned(UInt(2))
+  val fire        = Aligned(Bool())
+  val trap        = Aligned(Bool())
+  val cause       = Aligned(UInt(6))
+  val tval        = Aligned(UInt(64))
+  val rdVal       = Aligned(UInt(64))
+  val hasNpc      = Aligned(Bool())
+  val nextPc      = Aligned(UInt(64))
+  val pending     = Aligned(Bool())
+  val execPriv    = Aligned(UInt(2))
+  val wfiSleeping = Aligned(Bool())
+
+class DebugCtrlOut(archBits: Int) extends Bundle:
+  val rnmiTake       = Aligned(Bool())
+  val irqTake        = Aligned(Bool())
+  val ebreakDebug    = Aligned(Bool())
+  val trigDebugEnter = Aligned(Bool())
+  val debugHaltFlush = Aligned(Bool())
+  val robAsyncFlush  = Aligned(Bool())
+  val debugHaltReq   = Aligned(Bool())
+  val debugResume    = Aligned(Bool())
+  val wfiWakeAny     = Aligned(Bool())
+  val stepPending    = Aligned(Bool())
+  val dbgIsCsr       = Aligned(Bool())
+  val dbgIsGpr       = Aligned(Bool())
+  val dbgIsFpr       = Aligned(Bool())
+  val dbgRegWrite    = Aligned(Bool())
+  val dbgCsrAddr     = Aligned(UInt(12))
+  val dbgRegWdata    = Aligned(UInt(64))
+  val dbgArchIdx     = Aligned(UInt(archBits))
+  val dbgGprWval     = Aligned(UInt(64))
+  val dbgFprWval     = Aligned(UInt(64))
 
 class VecQueueEntry(parameter: DitDahA3Parameter) extends Bundle:
   val robPtr       = Aligned(UInt(parameter.robPtrBits))
@@ -952,6 +974,15 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     vecIdle: Referable[Bool],
     vecRetFpDirty: Referable[Bool],
     irqTake: Referable[Bool],
+    rnmiTake: Referable[Bool],
+    ebreakDebug: Referable[Bool],
+    wfiWakeAny: Referable[Bool],
+    debugHalted: Referable[Bool],
+    debugResume: Referable[Bool],
+    debugCsrEn: Referable[Bool],
+    debugCsrWr: Referable[Bool],
+    debugCsrAddr: Referable[UInt],
+    debugCsrWdata: Referable[UInt],
     coreFlush: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[SysExecOut] =
     val physN = parameter.intPrfEntries
@@ -969,7 +1000,12 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val execPrivReg       = RegInit(3.U(2))
     val rdy1              = !headSys.usesRs1 | prfReady(headSys.prs1)
     val rdy2              = !headSys.usesRs2 | prfReady(headSys.prs2)
-    val canExec           = headSys.valid & !pendingReg & !coreFlush & !irqTake & rdy1 & rdy2 & lsqIo.memIdle & !dcBusy & !amoBusy & vecIdle
+    val wfiOkEarly        = (csrIo.privilege === 3.U(2)) | (!csrIo.tw & !(csrIo.virtualMode & csrIo.vtw))
+    val wfiSleeping       = parameter.enablePowerCtrl.B & headSys.valid & headSys.isWfi & wfiOkEarly &
+      !wfiWakeAny & !pendingReg & !coreFlush & !irqTake & !rnmiTake & !debugHalted &
+      lsqIo.memIdle & !dcBusy & !amoBusy & vecIdle
+    val canExec           = headSys.valid & !pendingReg & !coreFlush & !irqTake & !rnmiTake & !debugHalted & !wfiSleeping &
+      rdy1 & rdy2 & lsqIo.memIdle & !dcBusy & !amoBusy & vecIdle
 
     val insnB       = headSys.insn.asBits
     val csrAddr     = insnB.bits(31, 20).asUInt
@@ -1002,19 +1038,21 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     csrIo.retireFpDirty := retFpDirty
     csrIo.retireFflags  := retFflags
 
-    csrIo.readAddress  := csrAddr
-    csrIo.writeAddress := csrAddr
+    csrIo.readAddress  := debugCsrEn.?(debugCsrAddr, csrAddr)
+    csrIo.writeAddress := debugCsrEn.?(debugCsrAddr, csrAddr)
     val oldCsrData = csrIo.readData
     val newCsrData = Wire(UInt(64))
     newCsrData := csrSrc
     when(csrOp === 2.B(2)) { newCsrData := (oldCsrData.asBits | csrSrc.asBits).asUInt }
     when(csrOp === 3.B(2)) { newCsrData := (oldCsrData.asBits & (csrSrc.asBits ^ BigInt("ffffffffffffffff", 16).B(64))).asUInt }
-    csrIo.writeData := newCsrData
+    csrIo.writeData := debugCsrEn.?(debugCsrWdata, newCsrData)
 
-    val csrOk  = csrWrIntent.?(csrIo.writeLegal, csrIo.legal)
-    val mretOk = csrIo.mretLegal
-    val sretOk = csrIo.sretLegal
-    val wfiOk  = (csrIo.privilege === 3.U(2)) | (!csrIo.tw & !(csrIo.virtualMode & csrIo.vtw))
+    val csrOk   = csrWrIntent.?(csrIo.writeLegal, csrIo.legal)
+    val mretOk  = csrIo.mretLegal
+    val sretOk  = csrIo.sretLegal
+    val mnretOk = csrIo.mnretLegal.getOrElse(false.B)
+    val dretOk  = csrIo.dretLegal.getOrElse(false.B)
+    val wfiOk   = (csrIo.privilege === 3.U(2)) | (!csrIo.tw & !(csrIo.virtualMode & csrIo.vtw))
     val isSvinvalBar = funct7 === 0x0c.B(7)
     val isHfenceV    = (funct7 === 0x11.B(7)) | (funct7 === 0x13.B(7))
     val isHfenceG    = (funct7 === 0x31.B(7)) | (funct7 === 0x33.B(7))
@@ -1030,6 +1068,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     )
 
     val sysLegal = (headSys.isCsr & csrOk) | (headSys.isMret & mretOk) | (headSys.isSret & sretOk) |
+      (headSys.isMnret & mnretOk) | (headSys.isDret & dretOk) |
       (headSys.isWfi & wfiOk) | (headSys.isSfence & sfenceOk)
     val sysTrap = !sysLegal
     val isVirtTrap = csrIo.virtualMode & (
@@ -1053,13 +1092,16 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     mmuMaint.vmid     := src2Val.asBits.bits(13, 0).asUInt
 
     val doCsrWrite = canExec & headSys.isCsr & csrWrIntent & csrOk
-    csrIo.write := doCsrWrite
+    csrIo.write := debugCsrEn.?(debugCsrWr & csrIo.writeLegal, doCsrWrite)
     csrIo.mret  := canExec & headSys.isMret & mretOk
     csrIo.sret  := canExec & headSys.isSret & sretOk
+    csrIo.mnret.foreach(_ := canExec & headSys.isMnret & mnretOk)
+    csrIo.dret.foreach(_ := debugResume | (canExec & headSys.isDret & dretOk))
+    csrIo.rnmiTrap.foreach(_ := rnmiTake)
 
     // Trap / asynchronous interrupt entry into CSR on retire.
-    csrIo.trap          := robIo.retireTrap | irqTake
-    csrIo.trapPc        := irqTake.?(robIo.headPc, robIo.retire(0).pc)
+    csrIo.trap          := (robIo.retireTrap & !ebreakDebug) | irqTake
+    csrIo.trapPc        := (irqTake | rnmiTake).?(robIo.headPc, robIo.retire(0).pc)
     csrIo.trapCause     := irqTake.?(csrIo.interruptCause, (0.B(58) ## robIo.retire(0).trapCause.asBits).asUInt)
     csrIo.trapValue     := irqTake.?(0.U(64), robIo.retire(0).trapTval)
     csrIo.trapGuestAddr := irqTake.?(0.U(64), robIo.retire(0).trapGaddr)
@@ -1076,15 +1118,17 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     }
 
     val out = Wire(new SysExecOut)
-    out.fire     := canExec
-    out.trap     := sysTrap
-    out.cause    := isVirtTrap.?(DitDahA3Op.CauseVirtualInsn.U(6), DitDahA3Op.CauseIllegalInsn.U(6))
-    out.tval     := (0.B(32) ## headSys.insn.asBits).asUInt
-    out.rdVal    := oldCsrData
-    out.hasNpc   := !sysTrap & (headSys.isMret | headSys.isSret)
-    out.nextPc   := csrIo.retTargetPc
-    out.pending  := pendingReg
-    out.execPriv := execPrivReg
+    out.fire        := canExec
+    out.trap        := sysTrap
+    out.cause       := isVirtTrap.?(DitDahA3Op.CauseVirtualInsn.U(6), DitDahA3Op.CauseIllegalInsn.U(6))
+    out.tval        := (0.B(32) ## headSys.insn.asBits).asUInt
+    out.rdVal       := oldCsrData
+    out.hasNpc      := !sysTrap & (headSys.isMret | headSys.isSret | headSys.isMnret | headSys.isDret)
+    out.nextPc      := headSys.isMnret.?(csrIo.mnretTargetPc.getOrElse(0.U(64)),
+      headSys.isDret.?(csrIo.dpc.getOrElse(0.U(64)), csrIo.retTargetPc))
+    out.pending     := pendingReg
+    out.execPriv    := execPrivReg
+    out.wfiSleeping := wfiSleeping
     out
 
   private def wireRobAlloc(
@@ -1107,7 +1151,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
   )(using Arena, Context, Block, InstanceContext): Unit =
     for i <- 0 until 4 do
       val u = fbUops(i)
-      val headDeferred = u.isAtomic | u.isCsr | u.isMret | u.isSret | u.isWfi | u.isSfence
+      val headDeferred = u.isAtomic | u.isCsr | u.isMret | u.isSret | u.isMnret | u.isDret | u.isWfi | u.isSfence
       robIo.alloc(i).valid       := fbValid & u.valid
       robIo.alloc(i).done        := (u.isSys | u.trap) & !headDeferred
       robIo.alloc(i).pc          := u.pc
@@ -1137,6 +1181,9 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       robIo.alloc(i).isCsr       := u.isCsr
       robIo.alloc(i).isMret      := u.isMret
       robIo.alloc(i).isSret      := u.isSret
+      robIo.alloc(i).isMnret     := u.isMnret
+      robIo.alloc(i).isDret      := u.isDret
+      robIo.alloc(i).isEbreak    := u.isEbreak
       robIo.alloc(i).isWfi       := u.isWfi
       robIo.alloc(i).isSfence    := u.isSfence
       robIo.alloc(i).amoOp       := u.amoOp
@@ -1623,12 +1670,18 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     bruFire: Referable[Bool],
     branchSquash: Referable[Bool],
     redirectPc: Referable[UInt],
-    dispFire: Referable[Bool]
+    dispFire: Referable[Bool],
+    rnmiTake: Referable[Bool],
+    rnmiTargetPc: Referable[UInt],
+    debugResume: Referable[Bool],
+    debugResumePc: Referable[UInt],
+    debugPauseFetch: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext): Unit =
     feIo.trapFlush      := robIo.trapFlush
-    feIo.trapTargetPc   := csrIo.trapTargetPc
-    feIo.sysFlush       := robIo.sysFlush
-    feIo.sysNextPc      := robIo.sysNextPc
+    feIo.trapTargetPc   := rnmiTake.?(rnmiTargetPc, csrIo.trapTargetPc)
+    feIo.sysFlush       := robIo.sysFlush | debugResume
+    feIo.sysNextPc      := debugResume.?(debugResumePc, robIo.sysNextPc)
+    feIo.debugHalt.foreach(_ := debugPauseFetch)
     feIo.replayFlush    := robIo.replayFlush
     feIo.replayPc       := robIo.replayPc
     feIo.branchSquash   := branchSquash
@@ -1791,6 +1844,278 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     fpPrfIo.restoreReady  := branchSquash
     fpPrfIo.flushAll      := coreFlush
 
+  private def wireTriggerPowerAndArchPc(
+    parameter: DitDahA3Parameter,
+    io: Interface[DitDahA3Interface],
+    robIo: Interface[DitDahA3RobIO],
+    csrIo: Interface[DitDahA3CsrIO],
+    frontendIo: Interface[DitDahA3FrontendIO],
+    lsqIo: Interface[DitDahA3LsqIO],
+    dcacheIo: Interface[DitDahA3DCacheIO],
+    atomicIo: Interface[DitDahA3AtomicIO],
+    vecIdle: Referable[Bool],
+    triggers: Option[Instance[DitDahA3TriggersIO, DitDahA3UnitProbe]],
+    powerCtrl: Option[Instance[DitDahA3PowerCtrlIO, DitDahA3UnitProbe]],
+    debugHalted: Referable[Bool],
+    debugResume: Referable[Bool],
+    ebreakDebug: Referable[Bool],
+    rnmiTake: Referable[Bool],
+    irqTake: Referable[Bool],
+    debugHaltFlush: Referable[Bool],
+    trigFire: Referable[Bool],
+    trigDebug: Referable[Bool],
+    trigDebugEnter: Referable[Bool],
+    wfiSleeping: Referable[Bool],
+    wfiWakeAny: Referable[Bool],
+    archPcReg: Reg[UInt],
+    archBooted: Option[Reg[Bool]],
+    effArchPc: Referable[UInt]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    when(debugResume) {
+      archPcReg := csrIo.dpc.getOrElse(0.U(64))
+    }.otherwise {
+      when(rnmiTake) {
+        archPcReg := csrIo.rnmiTargetPc.getOrElse(0.U(64))
+      }.otherwise {
+        when((robIo.retireTrap & !ebreakDebug) | irqTake) {
+          archPcReg := csrIo.trapTargetPc
+        }.otherwise {
+          val anyRet = (0 until 4).map[Referable[Bool]](i => robIo.retire(i).valid & !robIo.retire(i).trap).reduce(_ | _)
+          when(anyRet) {
+            for i <- 0 until 4 do
+              when(robIo.retire(i).valid & !robIo.retire(i).trap) {
+                archPcReg := robIo.retire(i).nextPc
+              }
+          }.otherwise {
+            archBooted.foreach { b =>
+              when(!b) { archPcReg := effArchPc }
+            }
+          }
+        }
+      }
+    }
+    archBooted.foreach { b => when(!b) { b := true.B } }
+
+    triggers.foreach { t =>
+      t.io.commitTriggerFire := (robIo.retireTrap & trigFire & !trigDebug) | trigDebugEnter
+      t.io.commitTriggerMask := t.io.matchMask
+      t.io.commitRetire      := (robIo.retireCount > 0.U(3)) & !robIo.retireTrap & !debugHaltFlush
+      t.io.commitTrap        := ((robIo.retireTrap & !ebreakDebug) | irqTake) & !debugHaltFlush
+      t.io.commitTrapCause   := irqTake.?(csrIo.interruptCause, (0.B(58) ## robIo.retire(0).trapCause.asBits).asUInt)
+    }
+
+    io.coreSleeping.foreach(_ := wfiSleeping)
+    powerCtrl.foreach { pc =>
+      pc.io.clock          := io.clock
+      pc.io.alwaysOnClock  := io.alwaysOnClock.get
+      pc.io.reset          := io.reset
+      pc.io.allHartsSleep  := wfiSleeping
+      pc.io.fabricIdle     := frontendIo.axiIdle & lsqIo.memIdle & !dcacheIo.busy & !atomicIo.busy & vecIdle
+      pc.io.wakePending    := wfiWakeAny
+      pc.io.needL2Flush    := false.B
+      pc.io.dftScanEnable  := io.dft.map(_.dftScanEnable).getOrElse(false.B)
+      pc.io.dftClockBypass := io.dft.map(_.dftClockBypass).getOrElse(false.B)
+      pc.io.dftResetBypass := io.dft.map(_.dftResetBypass).getOrElse(false.B)
+      pc.io.dftMbistMode   := io.dft.map(_.dftMbistMode).getOrElse(false.B)
+      pc.io.syscoAck.foreach(_ := pc.io.syscoReq.get)
+      io.qChannel.get :<>= pc.io.qchannel
+    }
+
+  private def wireTriggerCheck(
+    robIo: Interface[DitDahA3RobIO],
+    csrIo: Interface[DitDahA3CsrIO],
+    triggers: Option[Instance[DitDahA3TriggersIO, DitDahA3UnitProbe]],
+    debugHalted: Referable[Bool],
+    stepPending: Referable[Bool],
+    trigFire: Wire[Bool],
+    trigDebug: Wire[Bool],
+    postTrigDebug: Wire[Bool],
+    trigTval: Wire[UInt],
+    trigActive: Wire[Bool]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    trigFire      := false.B
+    trigDebug     := false.B
+    postTrigDebug := false.B
+    trigTval      := 0.U(64)
+    trigActive    := false.B
+    triggers.foreach { t =>
+      t.io.csr :<>= csrIo.triggerCsr.get
+      t.io.priv              := csrIo.privilege
+      t.io.virt              := csrIo.virtualMode
+      t.io.dataPriv          := csrIo.dataPrivilege
+      t.io.dataVirt          := csrIo.dataVirtualMode
+      t.io.checkExecValid    := !robIo.empty & !debugHalted & !robIo.headTrap
+      t.io.checkExecHalfword := robIo.headInsnLen2
+      t.io.checkPc           := robIo.headPc
+      t.io.checkMemValid     := !robIo.empty & !debugHalted & !robIo.headTrap & robIo.headDone & robIo.headMemValid
+      t.io.checkLoad         := !robIo.headMemWrite
+      t.io.checkStore        := robIo.headMemWrite
+      t.io.checkAddr         := robIo.headMemAddr
+      t.io.checkSize         := (0.B(1) ## robIo.headMemSize.asBits).asUInt
+      trigFire      := t.io.matchFire
+      trigDebug     := t.io.matchDebug
+      postTrigDebug := t.io.postTriggerDebug
+      trigTval      := t.io.matchTval
+      trigActive    := t.io.anyActive
+    }
+    robIo.trigFire.foreach(_ := trigFire)
+    robIo.trigDebug.foreach(_ := trigDebug)
+    robIo.trigTval.foreach(_ := trigTval)
+    robIo.trigSerialize.foreach(_ := trigActive | stepPending)
+    robIo.stepFlush.foreach(_ := stepPending)
+
+  private def wireDebugAndIrq(
+    parameter: DitDahA3Parameter,
+    io: Interface[DitDahA3Interface],
+    robIo: Interface[DitDahA3RobIO],
+    csrIo: Interface[DitDahA3CsrIO],
+    frontendIo: Interface[DitDahA3FrontendIO],
+    lsqIo: Interface[DitDahA3LsqIO],
+    dcacheIo: Interface[DitDahA3DCacheIO],
+    atomicIo: Interface[DitDahA3AtomicIO],
+    prfIo: Interface[DitDahA3PrfIO],
+    fpPrfIo: Interface[DitDahA3FpPrfIO],
+    renIo: Interface[DitDahA3RenameIO],
+    fpRenIo: Interface[DitDahA3FpRenameIO],
+    sysExecOut: Referable[SysExecOut],
+    vecAnySent: Referable[Bool],
+    trigFire: Referable[Bool],
+    trigDebug: Referable[Bool],
+    postTrigDebug: Referable[Bool],
+    effArchPc: Referable[UInt]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[DebugCtrlOut] =
+    val debugHalted       = csrIo.debugMode.getOrElse(false.B)
+    val stepPending       = Option.when(parameter.enableDebug)(RegInit(false.B))
+    val stepTrapPend      = Option.when(parameter.enableDebug)(RegInit(false.B))
+    val postTrigDebugPend = Option.when(parameter.enableDebug && parameter.debugTriggers > 0)(RegInit(false.B))
+    val haveResetReg      = Option.when(parameter.enableDebug)(RegInit(true.B))
+    val resumeAckReg      = Option.when(parameter.enableDebug)(RegInit(false.B))
+    val rnmiHeld          = Option.when(parameter.enableSmrnmi)(RegInit(false.B))
+
+    val debugHaltReq     = io.debugCtrl.map(c => c.haltReq | c.resetHaltReq).getOrElse(false.B)
+    val debugResumeReq   = io.debugCtrl.map(c => c.resumeReq & !c.haltReq).getOrElse(false.B)
+    val debugResume      = parameter.enableDebug.B & debugHalted & debugResumeReq
+    val ebreakDebug =
+      if parameter.enableDebug then
+        val isVirt = csrIo.virtualMode
+        val ebrAllow = ((csrIo.privilege === 3.U(2)) & csrIo.dcsrEbreakM.get) |
+          ((csrIo.privilege === 1.U(2)) & !isVirt & csrIo.dcsrEbreakS.get) |
+          ((csrIo.privilege === 0.U(2)) & !isVirt & csrIo.dcsrEbreakU.get) |
+          ((csrIo.privilege === 1.U(2)) & isVirt & csrIo.dcsrEbreakVS.get) |
+          ((csrIo.privilege === 0.U(2)) & isVirt & csrIo.dcsrEbreakVU.get)
+        !debugHalted & robIo.retire(0).valid & robIo.retire(0).trap & robIo.retire(0).isEbreak & ebrAllow
+      else false.B
+    val trigDebugEnter   = parameter.enableDebug.B & !debugHalted & !robIo.empty & trigFire & trigDebug
+    val postTrigDebugNow = parameter.enableDebug.B & !debugHalted & postTrigDebugPend.getOrElse(false.B)
+    val stepRetireOk = parameter.enableDebug.B & !debugHalted & stepPending.getOrElse(false.B) &
+      robIo.retire(0).valid & !robIo.retire(0).trap
+    val stepRetireTrap = parameter.enableDebug.B & !debugHalted & stepPending.getOrElse(false.B) &
+      robIo.retire(0).valid & robIo.retire(0).trap & !ebreakDebug
+    val stepTrapNow = parameter.enableDebug.B & !debugHalted & stepTrapPend.getOrElse(false.B)
+    val extHaltTake = parameter.enableDebug.B & !debugHalted & debugHaltReq &
+      !atomicIo.busy & !robIo.headAtomicDone & !lsqIo.headUncachedActive &
+      !sysExecOut.pending & !vecAnySent & lsqIo.sqCommittedEmpty & !dcacheIo.busy & frontendIo.axiIdle
+    val debugHaltFlush = trigDebugEnter | postTrigDebugNow | stepTrapNow | extHaltTake
+    val debugEnterNow  = debugHaltFlush | ebreakDebug | stepRetireOk
+
+    val rnmiPending: Referable[Bool] =
+      if parameter.enableSmrnmi then
+        csrIo.rnmi.get := io.rnmi.get | rnmiHeld.get
+        csrIo.rnmiPending.get
+      else false.B
+    val rnmiTake = rnmiPending & !debugHalted & !debugHaltFlush & !robIo.empty & !robIo.headTrap & !robIo.replayFlush &
+      !atomicIo.busy & !robIo.headAtomicDone & !lsqIo.headUncachedActive &
+      !(robIo.headSys.valid & !robIo.headSys.isWfi) & !sysExecOut.pending & !vecAnySent
+    rnmiHeld.foreach { h => h := (h | io.rnmi.get) & !rnmiTake }
+
+    val stepMaskIrq = stepPending.getOrElse(false.B) & !csrIo.dcsrStepIe.getOrElse(false.B)
+    val irqTake = csrIo.interruptPending & !rnmiTake & !debugHalted & !debugHaltFlush & !stepMaskIrq &
+      !robIo.empty & !robIo.headTrap & !robIo.replayFlush &
+      !atomicIo.busy & !robIo.headAtomicDone & !lsqIo.headUncachedActive &
+      !robIo.headSys.valid & !sysExecOut.pending & !vecAnySent
+
+    val dbgRegValid = io.debugReg.map(r => debugHalted & r.valid).getOrElse(false.B)
+    val dbgRegWrite = io.debugReg.map(_.write).getOrElse(false.B)
+    val dbgRegNo    = io.debugReg.map(_.regno).getOrElse(0.U(16))
+    val dbgRegSize  = io.debugReg.map(_.size).getOrElse(3.U(3))
+    val dbgRegWdata = io.debugReg.map(_.wdata).getOrElse(0.U(64))
+    val dbgIsCsr    = dbgRegValid & (dbgRegNo.asBits.bits(15, 12) === 0.B(4))
+    val dbgIsGpr    = dbgRegValid & (dbgRegNo.asBits.bits(15, 5) === 0x80.B(11))
+    val dbgIsFpr    = parameter.enableF.B & dbgRegValid & (dbgRegNo.asBits.bits(15, 5) === 0x81.B(11))
+    val dbgArchIdx  = dbgRegNo.asBits.bits(parameter.archRegBits - 1, 0).asUInt
+    val dbgGprWval  = (dbgRegSize === 2.U(3)).?((0.B(32) ## dbgRegWdata.asBits.bits(31, 0)).asUInt, dbgRegWdata)
+    val dbgFprWval  = (dbgRegSize === 2.U(3)).?((0xffffffffL.B(32) ## dbgRegWdata.asBits.bits(31, 0)).asUInt, dbgRegWdata)
+    renIo.debugArchReg.foreach(_ := dbgArchIdx)
+    fpRenIo.debugArchReg.foreach(_ := dbgArchIdx)
+
+    if parameter.enableDebug then
+      val enterCause = (trigDebugEnter | postTrigDebugNow).?(2.U(3),
+        ebreakDebug.?(1.U(3),
+        (stepRetireOk | stepTrapNow).?(4.U(3),
+        io.debugCtrl.get.resetHaltReq.?(5.U(3), 3.U(3)))))
+      val enterPc = trigDebugEnter.?(robIo.headPc,
+        postTrigDebugNow.?(effArchPc,
+        ebreakDebug.?(robIo.retire(0).pc,
+        stepRetireOk.?(robIo.retire(0).nextPc,
+        stepTrapNow.?(effArchPc,
+        (!robIo.empty).?(robIo.headPc, effArchPc))))))
+      csrIo.debugEnter.get      := debugEnterNow
+      csrIo.debugEnterPc.get    := enterPc
+      csrIo.debugEnterCause.get := enterCause
+
+      when(debugResume) {
+        stepPending.get  := csrIo.dcsrStep.get
+        stepTrapPend.get := false.B
+        postTrigDebugPend.foreach(_ := false.B)
+        resumeAckReg.get := true.B
+      }.otherwise {
+        when(stepRetireTrap | (stepPending.get & (irqTake | rnmiTake))) {
+          stepPending.get  := false.B
+          stepTrapPend.get := true.B
+        }
+        postTrigDebugPend.foreach { p => when(postTrigDebug) { p := true.B } }
+        when(debugEnterNow) {
+          stepPending.get  := false.B
+          stepTrapPend.get := false.B
+          postTrigDebugPend.foreach(_ := false.B)
+          resumeAckReg.get := false.B
+        }
+        when(debugHaltReq) { resumeAckReg.get := false.B }
+      }
+      when(io.debugCtrl.get.ackHaveReset) { haveResetReg.get := false.B }
+
+      io.debugStatus.get.halted    := debugHalted
+      io.debugStatus.get.running   := !debugHalted
+      io.debugStatus.get.resumeAck := resumeAckReg.get
+      io.debugStatus.get.haveReset := haveResetReg.get
+
+      val csrErr = dbgRegWrite.?(!csrIo.writeLegal, !csrIo.legal)
+      io.debugReg.get.done  := dbgRegValid
+      io.debugReg.get.error := dbgIsCsr.?(csrErr, !(dbgIsGpr | dbgIsFpr))
+      io.debugReg.get.rdata := dbgIsCsr.?(csrIo.readData, dbgIsGpr.?(prfIo.readData(0), fpPrfIo.readData(0)))
+
+    val out = Wire(new DebugCtrlOut(parameter.archRegBits))
+    out.rnmiTake       := rnmiTake
+    out.irqTake        := irqTake
+    out.ebreakDebug    := ebreakDebug
+    out.trigDebugEnter := trigDebugEnter
+    out.debugHaltFlush := debugHaltFlush
+    out.robAsyncFlush  := irqTake | rnmiTake | debugHaltFlush
+    out.debugHaltReq   := debugHaltReq
+    out.debugResume    := debugResume
+    out.wfiWakeAny     := csrIo.wfiWake | rnmiPending | debugHaltReq
+    out.stepPending    := stepPending.getOrElse(false.B)
+    out.dbgIsCsr       := dbgIsCsr
+    out.dbgIsGpr       := dbgIsGpr
+    out.dbgIsFpr       := dbgIsFpr
+    out.dbgRegWrite    := dbgRegWrite
+    out.dbgCsrAddr     := dbgRegNo.asBits.bits(11, 0).asUInt
+    out.dbgRegWdata    := dbgGprWval
+    out.dbgArchIdx     := dbgArchIdx
+    out.dbgGprWval     := dbgGprWval
+    out.dbgFprWval     := dbgFprWval
+    out
+
   def architecture(parameter: DitDahA3Parameter) =
     parameter.validateRtl()
     require(parameter.archRegs == 32, "Top-level DitDahA3 requires archRegs == 32")
@@ -1831,6 +2156,8 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val csr       = DitDahA3Csr.instantiate(parameter)
     val mmu       = DitDahA3Mmu.instantiate(parameter)
     val vectorTop = Option.when(parameter.enableVector)(DitDahA3VectorTop.instantiate(parameter))
+    val triggers  = Option.when(parameter.debugTriggers > 0)(DitDahA3Triggers.instantiate(parameter))
+    val powerCtrl = Option.when(parameter.enablePowerCtrl)(DitDahA3PowerCtrl.instantiate(parameter))
 
     for sub <- Seq(
       frontend.io.clock, rename.io.clock, fpRename.io.clock, rob.io.clock,
@@ -1838,14 +2165,16 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       fpIq0.io.clock, fpIq1.io.clock, prf.io.clock, fpPrf.io.clock,
       mdu.io.clock, fpu0.io.clock, fpu1.io.clock,
       lsq.io.clock, dcache.io.clock, atomic.io.clock, csr.io.clock, mmu.io.clock
-    ) ++ vecRename.map(_.io.clock) ++ vectorTop.map(_.io.clock) do sub := io.clock
+    ) ++ vecRename.map(_.io.clock) ++ vectorTop.map(_.io.clock) ++ triggers.map(_.io.clock) do sub := io.clock
     for sub <- Seq(
       frontend.io.reset, rename.io.reset, fpRename.io.reset, rob.io.reset,
       iq0.io.reset, iq1.io.reset, brIq.io.reset, lsuIq0.io.reset, lsuIq1.io.reset, mduIq.io.reset,
       fpIq0.io.reset, fpIq1.io.reset, prf.io.reset, fpPrf.io.reset,
       mdu.io.reset, fpu0.io.reset, fpu1.io.reset,
       lsq.io.reset, dcache.io.reset, atomic.io.reset, csr.io.reset, mmu.io.reset
-    ) ++ vecRename.map(_.io.reset) ++ vectorTop.map(_.io.reset) do sub := io.reset
+    ) ++ vecRename.map(_.io.reset) ++ vectorTop.map(_.io.reset) ++ triggers.map(_.io.reset) do sub := io.reset
+
+    frontend.io.resetVectorStrap.foreach(_ := io.resetVectorStrap.get)
 
     mmu.io.csr.satp          := csr.io.satp
     mmu.io.csr.vsatp         := csr.io.vsatp
@@ -1927,14 +2256,57 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       when(dcache.io.flushDone) { fenceIFlushed := true.B }
     }
 
-    // Precise asynchronous interrupt take at ROB head (never aborts committed-side-effect atomic, MMIO load, vector op, or pending CSR).
-    val sysExecOut = Wire(new SysExecOut)
-    val irqTake = csr.io.interruptPending & !rob.io.empty & !rob.io.headTrap & !rob.io.replayFlush &
-      !atomic.io.busy & !rob.io.headAtomicDone & !lsq.io.headUncachedActive &
-      !rob.io.headSys.valid & !sysExecOut.pending & !vecSub.anySent
+    // Precise asynchronous interrupt, Smrnmi, Sdtrig, and External Debug Mode control.
+    val sysExecOut    = Wire(new SysExecOut)
+    val debugHalted   = csr.io.debugMode.getOrElse(false.B)
+    val archPcReg     = RegInit(parameter.resetVector.U(64))
+    val archBooted    = Option.when(parameter.enableExternalResetVector)(RegInit(false.B))
+    val alignBits     = if parameter.enableC then 1 else 2
+    val alignedStrap  = io.resetVectorStrap
+      .map(rv => (rv.asBits.bits(63, alignBits) ## 0.B(alignBits)).asUInt)
+      .getOrElse(parameter.resetVector.U(64))
+    val effArchPc     = archBooted.map(b => b.?(archPcReg, alignedStrap)).getOrElse(archPcReg)
+    val trigFire      = Wire(Bool())
+    val trigDebug     = Wire(Bool())
+    val postTrigDebug = Wire(Bool())
+    val trigTval      = Wire(UInt(64))
+    val trigActive    = Wire(Bool())
+    val dbgOut = wireDebugAndIrq(
+      parameter, io, rob.io, csr.io, frontend.io, lsq.io, dcache.io, atomic.io,
+      prf.io, fpPrf.io, rename.io, fpRename.io, sysExecOut, vecSub.anySent,
+      trigFire, trigDebug, postTrigDebug, effArchPc
+    )
+    wireTriggerCheck(
+      rob.io, csr.io, triggers, debugHalted, dbgOut.stepPending,
+      trigFire, trigDebug, postTrigDebug, trigTval, trigActive
+    )
+    val rnmiTake       = dbgOut.rnmiTake
+    val irqTake        = dbgOut.irqTake
+    val ebreakDebug    = dbgOut.ebreakDebug
+    val trigDebugEnter = dbgOut.trigDebugEnter
+    val debugHaltFlush = dbgOut.debugHaltFlush
+    val robAsyncFlush  = dbgOut.robAsyncFlush
+    val debugHaltReq   = dbgOut.debugHaltReq
+    val debugResume    = dbgOut.debugResume
+    val wfiWakeAny     = dbgOut.wfiWakeAny
+    val dbgIsGpr       = dbgOut.dbgIsGpr
+    val dbgIsFpr       = dbgOut.dbgIsFpr
+    val dbgRegWrite    = dbgOut.dbgRegWrite
+    val dbgArchIdx     = dbgOut.dbgArchIdx
+    val dbgGprWval     = dbgOut.dbgGprWval
+    val dbgFprWval     = dbgOut.dbgFprWval
+
     sysExecOut :<= wireHeadSysAndCsr(
       parameter, io, rob.io, csr.io, lsq.io, mmu.io.maint, prf.io.readyMask, prf.io.readData(8), prf.io.readData(9),
-      dcache.io.busy, atomic.io.busy, vecSub.idle, vecSub.retFpDirty, irqTake, coreFlush
+      dcache.io.busy, atomic.io.busy, vecSub.idle, vecSub.retFpDirty, irqTake, rnmiTake, ebreakDebug, wfiWakeAny,
+      debugHalted, debugResume, dbgOut.dbgIsCsr, dbgRegWrite, dbgOut.dbgCsrAddr, dbgOut.dbgRegWdata, coreFlush
+    )
+
+    wireTriggerPowerAndArchPc(
+      parameter, io, rob.io, csr.io, frontend.io, lsq.io, dcache.io, atomic.io, vecSub.idle,
+      triggers, powerCtrl, debugHalted, debugResume, ebreakDebug, rnmiTake, irqTake,
+      debugHaltFlush, trigFire, trigDebug, trigDebugEnter, sysExecOut.wfiSleeping, wfiWakeAny,
+      archPcReg, archBooted, effArchPc
     )
 
     // Head-of-ROB RV64A Atomic + Dual AGU0/AGU1 + Vector DTLB translation (atomic and vector share mem0Req when exAgu0 is idle).
@@ -2125,31 +2497,40 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val fpu0WbFire = fpu0.io.resp.valid & fpu0.io.resp.ready
     val fpu1WbFire = fpu1.io.resp.valid & fpu1.io.resp.ready
 
-    wireFrontendControl(frontend.io, rob.io, csr.io, exBru, bruRes, bruFire, branchSquash, redirectPc, dispFire)
+    val debugPauseFetch = debugHalted | debugHaltReq | sysExecOut.wfiSleeping
+    wireFrontendControl(
+      frontend.io, rob.io, csr.io, exBru, bruRes, bruFire, branchSquash, redirectPc, dispFire,
+      rnmiTake, csr.io.rnmiTargetPc.getOrElse(0.U(64)), debugResume, csr.io.dpc.getOrElse(0.U(64)), debugPauseFetch
+    )
     wireRenamesAndLsq(
       parameter, fbValid, fbUops, rename.io, fpRename.io, vecRename.map(_.io), rob.io, lsq.io,
       dispFire, branchResolve, branchSquash, squashRobPtr, exBru.ckptId, coreFlush, atomic.io.busy
     )
     wireRobAlloc(
       parameter, fbValid, fbCount, fbUops, rename.io, fpRename.io, vecRename.map(_.io), rob.io, lsq.io,
-      dispFire, branchSquash, squashRobPtr, dcache.io.busy, vecSub.idle, fenceIFlushed, irqTake
+      dispFire, branchSquash, squashRobPtr, dcache.io.busy, vecSub.idle, fenceIFlushed, robAsyncFlush
     )
 
+    val dbgGprWr = dbgIsGpr & dbgRegWrite & (dbgArchIdx =/= 0.U(parameter.archRegBits))
+    val dbgFprWr = dbgIsFpr & dbgRegWrite
     val intCdbValids = Seq(
-      alu0Fire & exAlu0.writesRd,
+      dbgGprWr | (alu0Fire & exAlu0.writesRd),
       alu1Fire & exAlu1.writesRd,
       bruFire & exBru.writesRd & !bruRes.trap,
       lsuWbValid & lsuWbWrRd & !lsuWbTrap,
       wb4IntValid
     )
-    val intCdbPdsts = Seq(exAlu0.pdst, exAlu1.pdst, exBru.pdst, lsuWbPdst, wb4IntPdst)
+    val intCdbPdsts = Seq(
+      dbgGprWr.?(rename.io.debugPhysReg.getOrElse(0.U(pb)), exAlu0.pdst),
+      exAlu1.pdst, exBru.pdst, lsuWbPdst, wb4IntPdst
+    )
     val fpCdbValids = Seq(
-      fpu0WbFire & fpu0.io.resp.bits.writesFrd,
+      dbgFprWr | (fpu0WbFire & fpu0.io.resp.bits.writesFrd),
       fpu1WbFire & fpu1.io.resp.bits.writesFrd,
       lsuFpWr | vecSub.winsFp
     )
     val fpCdbPdsts = Seq(
-      fpu0.io.resp.bits.pdst.asBits.bits(fpb - 1, 0).asUInt,
+      dbgFprWr.?(fpRename.io.debugPhysReg.getOrElse(0.U(fpb)), fpu0.io.resp.bits.pdst.asBits.bits(fpb - 1, 0).asUInt),
       fpu1.io.resp.bits.pdst.asBits.bits(fpb - 1, 0).asUInt,
       lsuFpWr.?(lsq.io.wb.pdst.asBits.bits(fpb - 1, 0).asUInt, vecSub.commitPfd)
     )
@@ -2174,9 +2555,12 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       parameter, prf.io, fpPrf.io, allIqs, allFpIqs, rob.io, rename.io, fpRename.io, fbUops,
       dispFire, sysWantPrf, amoWantPrf, vecSub.wantPrf, vecSub.physRs1, vecSub.physRs2, vecSub.physFrs1,
       fpu0NeedInt, fpu1NeedInt, branchSquash, coreFlush,
-      intCdbValids, intCdbPdsts, Seq(alu0Val, alu1Val, bruRes.value, lsuWbValue, wb4IntData),
-      fpCdbValids, fpCdbPdsts, Seq(fpu0.io.resp.bits.value, fpu1.io.resp.bits.value, lsuFpWr.?(lsq.io.wb.value, vecSub.commitVal))
+      intCdbValids, intCdbPdsts, Seq(dbgGprWr.?(dbgGprWval, alu0Val), alu1Val, bruRes.value, lsuWbValue, wb4IntData),
+      fpCdbValids, fpCdbPdsts, Seq(dbgFprWr.?(dbgFprWval, fpu0.io.resp.bits.value), fpu1.io.resp.bits.value, lsuFpWr.?(lsq.io.wb.value, vecSub.commitVal))
     )
+    if parameter.enableDebug then
+      when(dbgIsGpr) { prf.io.readAddr(0) := rename.io.debugPhysReg.get }
+      when(dbgIsFpr) { fpPrf.io.readAddr(0) := fpRename.io.debugPhysReg.get }
 
     iq0.io.issue.ready    := true.B
     iq1.io.issue.ready    := true.B

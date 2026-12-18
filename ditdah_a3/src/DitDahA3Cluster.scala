@@ -1307,8 +1307,18 @@ class DitDahA3ClusterInterface(parameter: DitDahA3Parameter) extends HWBundle(pa
   val dmaAxi       = Option.when(parameter.enableCoherentDma)(Flipped(new AxiBundle(parameter.axi5Parameter.toAxi4Parameter)))
   val hartTrapped  = Aligned(UInt(parameter.hartCount))
   val hartBusy     = Aligned(UInt(parameter.hartCount))
-  val fabricIdle   = Aligned(Bool())
-  val snoopCount   = Aligned(UInt(32))
+  val fabricIdle       = Aligned(Bool())
+  val snoopCount       = Aligned(UInt(32))
+  val alwaysOnClock    = Option.when(parameter.enablePowerCtrl)(Flipped(Clock()))
+  val jtag             = Option.when(parameter.enableDebug)(Aligned(new JtagPort))
+  val ndmreset         = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val qChannel         = Option.when(parameter.enablePowerCtrl)(Aligned(new PowerQChannel))
+  val dft              = Option.when(parameter.enableDftPins)(Aligned(new DftPins))
+  val resetVectorStrap = Option.when(parameter.enableExternalResetVector)(Flipped(UInt(64)))
+  val perHartReset     = Option.when(parameter.enablePerHartReset)(Flipped(UInt(parameter.hartCount)))
+  val rnmi             = Option.when(parameter.enableSmrnmi)(Flipped(UInt(parameter.hartCount)))
+  val coreSleeping     = Option.when(parameter.enablePowerCtrl)(Aligned(UInt(parameter.hartCount)))
+  val hartHalted       = Option.when(parameter.enableDebug)(Aligned(UInt(parameter.hartCount)))
 
 @generator
 object DitDahA3Cluster
@@ -1391,6 +1401,177 @@ object DitDahA3Cluster
     src.datIn.bits   :<= dst.datIn.bits
     dst.datIn.ready  := src.datIn.ready
 
+  private def wireSbaOnlyToRni(
+    axiP: Axi5Parameter,
+    sba: Ref[SbaAxiPort],
+    dst: Ref[AxiBundle]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val sbaRdHi   = RegInit(false.B)
+    val sbaWrHi   = RegInit(false.B)
+    val sbaAwSeen = RegInit(false.B)
+    val wrHiEff   = sbaAwSeen.?(sbaWrHi, sba.aw.bits.addr.asBits.bit(3))
+
+    dst.ar.valid      := sba.ar.valid
+    dst.ar.bits.id    := (0.B(axiP.idBits - 1) ## sba.ar.bits.id.asBits).asUInt
+    dst.ar.bits.addr  := sba.ar.bits.addr
+    dst.ar.bits.len   := sba.ar.bits.len
+    dst.ar.bits.size  := sba.ar.bits.size
+    dst.ar.bits.burst := sba.ar.bits.burst
+    dst.ar.bits.lock  := sba.ar.bits.lock
+    dst.ar.bits.cache := sba.ar.bits.cache
+    dst.ar.bits.prot  := sba.ar.bits.prot
+    dst.ar.bits.qos   := sba.ar.bits.qos
+    dst.ar.bits.region.foreach(_ := 0.U(axiP.regionBits))
+    dst.ar.bits.user.foreach(_ := 0.U(axiP.userBits))
+    sba.ar.ready := dst.ar.ready
+    when(sba.ar.valid & sba.ar.ready) { sbaRdHi := sba.ar.bits.addr.asBits.bit(3) }
+
+    sba.r.valid     := dst.r.valid
+    sba.r.bits.id   := 0.U(1)
+    sba.r.bits.data := sbaRdHi.?(dst.r.bits.data.asBits.bits(127, 64).asUInt, dst.r.bits.data.asBits.bits(63, 0).asUInt)
+    sba.r.bits.resp := dst.r.bits.resp
+    sba.r.bits.last := dst.r.bits.last
+    dst.r.ready     := sba.r.ready
+
+    dst.aw.valid      := sba.aw.valid
+    dst.aw.bits.id    := (0.B(axiP.idBits - 1) ## sba.aw.bits.id.asBits).asUInt
+    dst.aw.bits.addr  := sba.aw.bits.addr
+    dst.aw.bits.len   := sba.aw.bits.len
+    dst.aw.bits.size  := sba.aw.bits.size
+    dst.aw.bits.burst := sba.aw.bits.burst
+    dst.aw.bits.lock  := sba.aw.bits.lock
+    dst.aw.bits.cache := sba.aw.bits.cache
+    dst.aw.bits.prot  := sba.aw.bits.prot
+    dst.aw.bits.qos   := sba.aw.bits.qos
+    dst.aw.bits.region.foreach(_ := 0.U(axiP.regionBits))
+    dst.aw.bits.user.foreach(_ := 0.U(axiP.userBits))
+    sba.aw.ready := dst.aw.ready
+    when(sba.aw.valid & sba.aw.ready) {
+      sbaWrHi   := sba.aw.bits.addr.asBits.bit(3)
+      sbaAwSeen := !(sba.w.valid & dst.w.ready)
+    }
+
+    dst.w.valid     := sba.w.valid
+    dst.w.bits.data := wrHiEff.?((sba.w.bits.data.asBits ## 0.B(64)).asUInt, (0.B(64) ## sba.w.bits.data.asBits).asUInt)
+    dst.w.bits.strb := wrHiEff.?((sba.w.bits.strb.asBits ## 0.B(8)).asUInt, (0.B(8) ## sba.w.bits.strb.asBits).asUInt)
+    dst.w.bits.last := sba.w.bits.last
+    dst.w.bits.user.foreach(_ := 0.U(axiP.userBits))
+    sba.w.ready := dst.w.ready
+    when(sba.w.valid & sba.w.ready) { sbaAwSeen := false.B }
+
+    sba.b.valid     := dst.b.valid
+    sba.b.bits.id   := 0.U(1)
+    sba.b.bits.resp := dst.b.bits.resp
+    dst.b.ready     := sba.b.ready
+
+  private def wireDmaAndSbaToRni(
+    axiP: Axi5Parameter,
+    extDma: Ref[AxiBundle],
+    sba: Ref[SbaAxiPort],
+    dst: Ref[AxiBundle]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val extIdW    = axiP.idBits
+    val sbaIdVal  = (1.B(1) ## 0.B(extIdW)).asUInt
+    val sbaRdHi   = RegInit(false.B)
+    val sbaWrHi   = RegInit(false.B)
+    val wrOwner   = RegInit(0.U(2)) // 0=idle, 1=dma, 2=sba
+    val arLock    = RegInit(false.B)
+    val arLockSba = RegInit(false.B)
+    val pickSbaAr = arLock.?(arLockSba, !extDma.ar.valid & sba.ar.valid)
+    val arOutV    = arLock.?(arLockSba.?(sba.ar.valid, extDma.ar.valid), extDma.ar.valid | sba.ar.valid)
+    dst.ar.valid      := arOutV
+    dst.ar.bits.id    := pickSbaAr.?(sbaIdVal, (0.B(1) ## extDma.ar.bits.id.asBits).asUInt)
+    dst.ar.bits.addr  := pickSbaAr.?(sba.ar.bits.addr, extDma.ar.bits.addr)
+    dst.ar.bits.len   := pickSbaAr.?(sba.ar.bits.len, extDma.ar.bits.len)
+    dst.ar.bits.size  := pickSbaAr.?(sba.ar.bits.size, extDma.ar.bits.size)
+    dst.ar.bits.burst := pickSbaAr.?(sba.ar.bits.burst, extDma.ar.bits.burst)
+    dst.ar.bits.lock  := pickSbaAr.?(sba.ar.bits.lock, extDma.ar.bits.lock)
+    dst.ar.bits.cache := pickSbaAr.?(sba.ar.bits.cache, extDma.ar.bits.cache)
+    dst.ar.bits.prot  := pickSbaAr.?(sba.ar.bits.prot, extDma.ar.bits.prot)
+    dst.ar.bits.qos   := pickSbaAr.?(sba.ar.bits.qos, extDma.ar.bits.qos)
+    dst.ar.bits.region.foreach(_ := 0.U(axiP.regionBits))
+    dst.ar.bits.user.foreach(_ := 0.U(axiP.userBits))
+    extDma.ar.ready := !pickSbaAr & dst.ar.ready
+    sba.ar.ready    := pickSbaAr & dst.ar.ready
+    when(dst.ar.valid & !dst.ar.ready) {
+      arLock    := true.B
+      arLockSba := pickSbaAr
+    }.otherwise {
+      arLock := false.B
+    }
+    when(sba.ar.valid & sba.ar.ready) { sbaRdHi := sba.ar.bits.addr.asBits.bit(3) }
+
+    val rIsSba = dst.r.bits.id.asBits.bit(extIdW)
+    extDma.r.valid     := dst.r.valid & !rIsSba
+    extDma.r.bits.id   := dst.r.bits.id.asBits.bits(extIdW - 1, 0).asUInt
+    extDma.r.bits.data := dst.r.bits.data
+    extDma.r.bits.resp := dst.r.bits.resp
+    extDma.r.bits.last := dst.r.bits.last
+    extDma.r.bits.user.foreach(_ := 0.U(axiP.userBits))
+    sba.r.valid     := dst.r.valid & rIsSba
+    sba.r.bits.id   := 0.U(1)
+    sba.r.bits.data := sbaRdHi.?(dst.r.bits.data.asBits.bits(127, 64).asUInt, dst.r.bits.data.asBits.bits(63, 0).asUInt)
+    sba.r.bits.resp := dst.r.bits.resp
+    sba.r.bits.last := dst.r.bits.last
+    dst.r.ready     := rIsSba.?(sba.r.ready, extDma.r.ready)
+
+    val awLock    = RegInit(false.B)
+    val awLockSba = RegInit(false.B)
+    val pickSbaAw = (wrOwner === 0.U(2)) & awLock.?(awLockSba & sba.aw.valid, !extDma.aw.valid & sba.aw.valid)
+    val pickDmaAw = (wrOwner === 0.U(2)) & awLock.?(!awLockSba & extDma.aw.valid, extDma.aw.valid)
+    dst.aw.valid      := pickDmaAw | pickSbaAw
+    dst.aw.bits.id    := pickSbaAw.?(sbaIdVal, (0.B(1) ## extDma.aw.bits.id.asBits).asUInt)
+    dst.aw.bits.addr  := pickSbaAw.?(sba.aw.bits.addr, extDma.aw.bits.addr)
+    dst.aw.bits.len   := pickSbaAw.?(sba.aw.bits.len, extDma.aw.bits.len)
+    dst.aw.bits.size  := pickSbaAw.?(sba.aw.bits.size, extDma.aw.bits.size)
+    dst.aw.bits.burst := pickSbaAw.?(sba.aw.bits.burst, extDma.aw.bits.burst)
+    dst.aw.bits.lock  := pickSbaAw.?(sba.aw.bits.lock, extDma.aw.bits.lock)
+    dst.aw.bits.cache := pickSbaAw.?(sba.aw.bits.cache, extDma.aw.bits.cache)
+    dst.aw.bits.prot  := pickSbaAw.?(sba.aw.bits.prot, extDma.aw.bits.prot)
+    dst.aw.bits.qos   := pickSbaAw.?(sba.aw.bits.qos, extDma.aw.bits.qos)
+    dst.aw.bits.region.foreach(_ := 0.U(axiP.regionBits))
+    dst.aw.bits.user.foreach(_ := 0.U(axiP.userBits))
+    extDma.aw.ready := pickDmaAw & dst.aw.ready
+    sba.aw.ready    := pickSbaAw & dst.aw.ready
+    when(dst.aw.valid & !dst.aw.ready) {
+      awLock    := true.B
+      awLockSba := pickSbaAw
+    }.otherwise {
+      awLock := false.B
+    }
+    when(extDma.aw.valid & extDma.aw.ready) { wrOwner := 1.U(2) }
+    when(sba.aw.valid & sba.aw.ready) {
+      wrOwner := 2.U(2)
+      sbaWrHi := sba.aw.bits.addr.asBits.bit(3)
+    }
+
+    val wIsSba = wrOwner === 2.U(2)
+    val wIsDma = wrOwner === 1.U(2)
+    dst.w.valid     := (wIsDma & extDma.w.valid) | (wIsSba & sba.w.valid)
+    dst.w.bits.data := wIsSba.?(
+      sbaWrHi.?((sba.w.bits.data.asBits ## 0.B(64)).asUInt, (0.B(64) ## sba.w.bits.data.asBits).asUInt),
+      extDma.w.bits.data
+    )
+    dst.w.bits.strb := wIsSba.?(
+      sbaWrHi.?((sba.w.bits.strb.asBits ## 0.B(8)).asUInt, (0.B(8) ## sba.w.bits.strb.asBits).asUInt),
+      extDma.w.bits.strb
+    )
+    dst.w.bits.last := wIsSba.?(sba.w.bits.last, extDma.w.bits.last)
+    dst.w.bits.user.foreach(_ := 0.U(axiP.userBits))
+    extDma.w.ready := wIsDma & dst.w.ready
+    sba.w.ready    := wIsSba & dst.w.ready
+    when(dst.w.valid & dst.w.ready & dst.w.bits.last) { wrOwner := 0.U(2) }
+
+    val bIsSba = dst.b.bits.id.asBits.bit(extIdW)
+    extDma.b.valid     := dst.b.valid & !bIsSba
+    extDma.b.bits.id   := dst.b.bits.id.asBits.bits(extIdW - 1, 0).asUInt
+    extDma.b.bits.resp := dst.b.bits.resp
+    extDma.b.bits.user.foreach(_ := 0.U(axiP.userBits))
+    sba.b.valid     := dst.b.valid & bIsSba
+    sba.b.bits.id   := 0.U(1)
+    sba.b.bits.resp := dst.b.bits.resp
+    dst.b.ready     := bIsSba.?(sba.b.ready, extDma.b.ready)
+
   def architecture(parameter: DitDahA3Parameter) =
     parameter.validateRtl()
     require(parameter.chiInterconnect, "DitDahA3Cluster requires chiInterconnect = true")
@@ -1408,7 +1589,8 @@ object DitDahA3Cluster
 
     val numRnf    = math.min(harts, 4)
     val rnfIds    = (0 until numRnf).toVector
-    val rniIds    = if parameter.enableCoherentDma then Vector(8) else Vector.empty[Int]
+    val needRni   = parameter.enableCoherentDma || parameter.enableDebug
+    val rniIds    = if needRni then Vector(8) else Vector.empty[Int]
     val hnfId     = 16
     val snfId     = 32
     val samSize   = BigInt(1) << (chiParam.addrBits - 1)
@@ -1424,56 +1606,102 @@ object DitDahA3Cluster
     // -------------------------------------------------------------------------
     // 2. Per-Hart Core + Private 8-Way L2 Cache + L2-CHI Adapter
     // -------------------------------------------------------------------------
-    val cores    = (0 until harts).map(_ => DitDahA3Module.instantiate(coreParam))
-    val l2s      = (0 until harts).map(_ => DitDahA3L2Cache.instantiate(coreParam))
-    val adapters = (0 until harts).map(_ => DitDahA3L2ChiAdapter.instantiate(coreParam))
+    val cores = (0 until harts).map { _ =>
+      val coreInst = DitDahA3Module.instantiate(coreParam)
+      coreInst
+    }
+    val l2s = (0 until harts).map { _ =>
+      val l2Inst = DitDahA3L2Cache.instantiate(coreParam)
+      l2Inst
+    }
+    val adapters = (0 until harts).map { _ =>
+      val l2AdapterInst = DitDahA3L2ChiAdapter.instantiate(coreParam)
+      l2AdapterInst
+    }
+
+    val dftResetBypass = io.dft.map(_.dftResetBypass).getOrElse(false.B)
+    val ndmresetWire   = Wire(Bool()); ndmresetWire := false.B
+    val ndmResetActive = !dftResetBypass & ndmresetWire
+    val l2ResetSig     = Wire(new DebugReset.Signal)
+    l2ResetSig.value  := (io.reset.asBool | ndmResetActive).asReset
+    val perHartRstMask = (0 until harts).map { h =>
+      val ph = io.perHartReset.map(_.asBits.bit(h)).getOrElse(false.B)
+      !dftResetBypass & (ph | ndmresetWire)
+    }
 
     for h <- 0 until harts do
       val c = cores(h)
       val l = l2s(h)
       val a = adapters(h)
+      val coreRstH = perHartRstMask(h)
 
+      val hartResetSig = Wire(new DebugReset.Signal)
+      hartResetSig.value := (io.reset.asBool | coreRstH).asReset
       c.io.clock        := io.clock
-      c.io.reset        := io.reset
+      c.io.reset        := hartResetSig.value
       c.io.hartId       := h.U(64)
       c.io.timeValue    := clint.io.timeValue
       c.io.irqSoftware  := clint.io.irqSoftware.asBits.bit(h)
       c.io.irqTimer     := clint.io.irqTimer.asBits.bit(h)
       c.io.irqExternalM := io.irqExternalM.asBits.bit(h)
       c.io.irqExternalS := io.irqExternalS.asBits.bit(h)
+      c.io.resetVectorStrap.foreach(_ := io.resetVectorStrap.get)
+      c.io.rnmi.foreach(_ := io.rnmi.get.asBits.bit(h))
+      c.io.alwaysOnClock.foreach(_ := io.alwaysOnClock.get)
+      c.io.qChannel.foreach { q =>
+        q.qreqn       := true.B
+        q.l2FlushDone := false.B
+      }
+      c.io.dft.foreach { d =>
+        val src = io.dft.get
+        d.dftScanEnable  := src.dftScanEnable
+        d.dftClockBypass := src.dftClockBypass
+        d.dftResetBypass := src.dftResetBypass
+        d.dftMbistMode   := src.dftMbistMode
+      }
 
       l.io.clock    := io.clock
-      l.io.reset    := io.reset
+      l.io.reset    := l2ResetSig.value
       l.io.flushReq := false.B
 
-      // Core AXI -> L2 upAxi
-      l.io.upAxi.ar.valid := c.io.axi.ar.valid
+      // Core AXI -> L2 upAxi (isolated while hart is held in per-hart/ndm reset)
+      l.io.upAxi.ar.valid := !coreRstH & c.io.axi.ar.valid
       l.io.upAxi.ar.bits  :<= c.io.axi.ar.bits
-      c.io.axi.ar.ready   := l.io.upAxi.ar.ready
-      c.io.axi.r.valid    := l.io.upAxi.r.valid
+      c.io.axi.ar.ready   := !coreRstH & l.io.upAxi.ar.ready
+      c.io.axi.r.valid    := !coreRstH & l.io.upAxi.r.valid
       c.io.axi.r.bits     :<= l.io.upAxi.r.bits
-      l.io.upAxi.r.ready  := c.io.axi.r.ready
-      l.io.upAxi.aw.valid := c.io.axi.aw.valid
+      l.io.upAxi.r.ready  := coreRstH | c.io.axi.r.ready
+      l.io.upAxi.aw.valid := !coreRstH & c.io.axi.aw.valid
       l.io.upAxi.aw.bits  :<= c.io.axi.aw.bits
-      c.io.axi.aw.ready   := l.io.upAxi.aw.ready
-      l.io.upAxi.w.valid  := c.io.axi.w.valid
+      c.io.axi.aw.ready   := !coreRstH & l.io.upAxi.aw.ready
+      l.io.upAxi.w.valid  := !coreRstH & c.io.axi.w.valid
       l.io.upAxi.w.bits   :<= c.io.axi.w.bits
-      c.io.axi.w.ready    := l.io.upAxi.w.ready
-      c.io.axi.b.valid    := l.io.upAxi.b.valid
+      c.io.axi.w.ready    := !coreRstH & l.io.upAxi.w.ready
+      c.io.axi.b.valid    := !coreRstH & l.io.upAxi.b.valid
       c.io.axi.b.bits     :<= l.io.upAxi.b.bits
-      l.io.upAxi.b.ready  := c.io.axi.b.ready
+      l.io.upAxi.b.ready  := coreRstH | c.io.axi.b.ready
 
-      // L2 back-invalidation <-> Core L1D back-invalidation
-      c.io.backInvReq.get.valid  := l.io.backInvReq.valid
+      // L2 back-invalidation <-> Core L1D (auto-ack clean when core is held in reset)
+      val autoInvPend = RegInit(false.B)
+      val useAutoInv  = coreRstH | autoInvPend
+      when(ndmResetActive) {
+        autoInvPend := false.B
+      }.otherwise {
+        when(autoInvPend & l.io.backInvResp.ready) { autoInvPend := false.B }
+        when(coreRstH & l.io.backInvReq.valid & !autoInvPend) { autoInvPend := true.B }
+      }
+      c.io.backInvReq.get.valid  := !useAutoInv & l.io.backInvReq.valid
       c.io.backInvReq.get.bits   :<= l.io.backInvReq.bits
-      l.io.backInvReq.ready      := c.io.backInvReq.get.ready
-      l.io.backInvResp.valid     := c.io.backInvResp.get.valid
-      l.io.backInvResp.bits      :<= c.io.backInvResp.get.bits
-      c.io.backInvResp.get.ready := l.io.backInvResp.ready
+      l.io.backInvReq.ready      := useAutoInv.?(coreRstH & !autoInvPend, c.io.backInvReq.get.ready)
+      l.io.backInvResp.valid     := autoInvPend | (!coreRstH & c.io.backInvResp.get.valid)
+      l.io.backInvResp.bits.dirty := !useAutoInv & c.io.backInvResp.get.bits.dirty
+      for b <- 0 until 4 do
+        l.io.backInvResp.bits.data(b) := useAutoInv.?(0.U(128), c.io.backInvResp.get.bits.data(b))
+      c.io.backInvResp.get.ready := !useAutoInv & l.io.backInvResp.ready
 
       // L2 downAxi + snoop <-> Adapter
       a.io.clock := io.clock
-      a.io.reset := io.reset
+      a.io.reset := l2ResetSig.value
       a.io.l2Axi.ar.valid := l.io.downAxi.ar.valid
       a.io.l2Axi.ar.bits  :<= l.io.downAxi.ar.bits
       l.io.downAxi.ar.ready := a.io.l2Axi.ar.ready
@@ -1502,7 +1730,7 @@ object DitDahA3Cluster
     // 3. CHI-E Fabric: RN-Fs (1..4), ICN (Crossbar/Ring), HN-F, SN-F, opt RN-I
     // -------------------------------------------------------------------------
     val rnfs = rnfIds.map { nid =>
-      DitDahA3ChiRnf.instantiate(
+      val chiRnfInst = DitDahA3ChiRnf.instantiate(
         DitDahA3ChiRnfParameter(
           chi = chiParam,
           mshrCount = 4,
@@ -1515,14 +1743,16 @@ object DitDahA3Cluster
           moduleNameOverride = s"DitDahA3ChiRnf_n$nid"
         )
       )
+      chiRnfInst
     }
 
+    val clusterSyscoReq = Wire(Bool()); clusterSyscoReq := !io.reset.asBool
     for g <- 0 until numRnf do
       val rnf = rnfs(g)
       rnf.io.clock.clock := io.clock
       rnf.io.reset.reset := io.reset
       rnf.io.linkEnable  := !io.reset.asBool
-      rnf.io.syscoReqIn.foreach(_ := !io.reset.asBool)
+      rnf.io.syscoReqIn.foreach(_ := clusterSyscoReq)
 
       val members = (0 until harts).filter(_ % numRnf == g)
       if members.size == 1 then
@@ -1591,13 +1821,15 @@ object DitDahA3Cluster
     snf.io.reset.reset := io.reset
     snf.io.txEnable    := !io.reset.asBool
 
-    val rniOpt = Option.when(parameter.enableCoherentDma) {
+    val dmaAndSba    = parameter.enableCoherentDma && parameter.enableDebug
+    val rniAxiIdBits = axiP.idBits + (if dmaAndSba then 1 else 0)
+    val rniOpt = Option.when(needRni) {
       val rni = DitDahA3ChiRniDmaBridge.instantiate(
         DitDahA3ChiRniDmaBridgeParameter(
           chi = chiNoSysco,
           axiAddressBits = axiP.addressBits,
           axiDataBits = axiP.dataBits,
-          axiIdBits = axiP.idBits,
+          axiIdBits = rniAxiIdBits,
           axiRegionBits = axiP.regionBits,
           maxOutstanding = 4,
           srcNodeId = 8,
@@ -1617,24 +1849,72 @@ object DitDahA3Cluster
     for g <- 0 until numRnf do
       wireChiLink(rnfs(g).io.chi, icnRnfPorts(g), hasSnp = true, hasSysco = chiParam.enableSysco)
 
+    // Optional JTAG DTM + DMI Bridge + Debug Module (1..16 harts + SBA AXI4 master).
+    val debugWakeSig = Wire(Bool()); debugWakeSig := false.B
+    val dbgModOpt = Option.when(parameter.enableDebug) {
+      val dtm = DitDahA3JtagDtm.instantiate(coreParam)
+      val br  = DitDahA3DmiBridge.instantiate(coreParam)
+      val dm  = DitDahA3DebugModule.instantiate(coreParam)
+      val j   = io.jtag.get
+
+      dtm.io.tck   := j.tck
+      dtm.io.reset := io.reset
+      dtm.io.trstN := j.trstN
+      dtm.io.tms   := j.tms
+      dtm.io.tdi   := j.tdi
+      j.tdo        := dtm.io.tdo
+      j.tdoEnable  := dtm.io.tdoEnable
+      dtm.io.dftClockBypass.foreach(_ := io.dft.get.dftClockBypass)
+      dtm.io.dftResetBypass.foreach(_ := io.dft.get.dftResetBypass)
+      dtm.io.scanClock.foreach(_ := io.clock)
+
+      br.io.clock := io.clock
+      br.io.tck   := j.tck
+      br.io.reset := io.reset
+      br.io.trstN := j.trstN
+      br.io.upstream :<>= dtm.io.dmi
+      br.io.dftClockBypass.foreach(_ := io.dft.get.dftClockBypass)
+      br.io.dftResetBypass.foreach(_ := io.dft.get.dftResetBypass)
+
+      dm.io.clock      := io.clock
+      dm.io.reset      := io.reset
+      dm.io.hartsReset := io.reset.asBool
+      for h <- 0 until harts do
+        dm.io.hartsResetVec(h) := perHartRstMask(h)
+        cores(h).io.debugCtrl.get   :<= dm.io.harts(h).ctrl
+        dm.io.harts(h).status       :<= cores(h).io.debugStatus.get
+        cores(h).io.debugReg.get    :<>= dm.io.harts(h).reg
+      dm.io.dmi :<>= br.io.downstream
+      ndmresetWire    := dm.io.ndmreset
+      io.ndmreset.get := dm.io.ndmreset
+      debugWakeSig    := br.io.wake.getOrElse(false.B) | dm.io.debugWake.getOrElse(false.B)
+      dm
+    }
+
     rniOpt.foreach { rni =>
       wireChiLink(rni.io.chi, icn.io.rni0.get, hasSnp = false, hasSysco = false)
-      val extDma = io.dmaAxi.get
-      rni.io.dmaAxi.ar.valid := extDma.ar.valid
-      rni.io.dmaAxi.ar.bits  :<= extDma.ar.bits
-      extDma.ar.ready        := rni.io.dmaAxi.ar.ready
-      extDma.r.valid         := rni.io.dmaAxi.r.valid
-      extDma.r.bits          :<= rni.io.dmaAxi.r.bits
-      rni.io.dmaAxi.r.ready  := extDma.r.ready
-      rni.io.dmaAxi.aw.valid := extDma.aw.valid
-      rni.io.dmaAxi.aw.bits  :<= extDma.aw.bits
-      extDma.aw.ready        := rni.io.dmaAxi.aw.ready
-      rni.io.dmaAxi.w.valid  := extDma.w.valid
-      rni.io.dmaAxi.w.bits   :<= extDma.w.bits
-      extDma.w.ready         := rni.io.dmaAxi.w.ready
-      extDma.b.valid         := rni.io.dmaAxi.b.valid
-      extDma.b.bits          :<= rni.io.dmaAxi.b.bits
-      rni.io.dmaAxi.b.ready  := extDma.b.ready
+      val dst = rni.io.dmaAxi
+      if parameter.enableCoherentDma && !parameter.enableDebug then
+        val extDma = io.dmaAxi.get
+        dst.ar.valid    := extDma.ar.valid
+        dst.ar.bits     :<= extDma.ar.bits
+        extDma.ar.ready := dst.ar.ready
+        extDma.r.valid  := dst.r.valid
+        extDma.r.bits   :<= dst.r.bits
+        dst.r.ready     := extDma.r.ready
+        dst.aw.valid    := extDma.aw.valid
+        dst.aw.bits     :<= extDma.aw.bits
+        extDma.aw.ready := dst.aw.ready
+        dst.w.valid     := extDma.w.valid
+        dst.w.bits      :<= extDma.w.bits
+        extDma.w.ready  := dst.w.ready
+        extDma.b.valid  := dst.b.valid
+        extDma.b.bits   :<= dst.b.bits
+        dst.b.ready     := extDma.b.ready
+      else if !parameter.enableCoherentDma && parameter.enableDebug then
+        wireSbaOnlyToRni(axiP, dbgModOpt.get.io.sba, dst)
+      else
+        wireDmaAndSbaToRni(axiP, io.dmaAxi.get, dbgModOpt.get.io.sba, dst)
     }
 
     wireChiLink(icn.io.hnf0, hnf.io.icn, hasSnp = true, hasSysco = chiParam.enableSysco)
@@ -1823,5 +2103,33 @@ object DitDahA3Cluster
     val rnfsIdle   = rnfs.map[Referable[Bool]](_.io.idle).reduce(_ & _)
     val l2sIdle    = l2s.map[Referable[Bool]](l => !l.io.busy).reduce(_ & _)
     val rniIdle    = rniOpt.map[Referable[Bool]](_.io.idle).getOrElse(true.B)
-    io.fabricIdle  := rnfsIdle & l2sIdle & icn.io.idle.get & hnf.io.idle.get & snf.io.idle & rniIdle
+    val clusterFabricIdle = rnfsIdle & l2sIdle & icn.io.idle.get & hnf.io.idle.get & snf.io.idle & rniIdle
+    io.fabricIdle  := clusterFabricIdle
     io.snoopCount  := snpCntReg
+    io.hartHalted.foreach(_ := cores.reverse.map[Referable[Bits]](_.io.debugStatus.get.halted.asBits).reduce(_ ## _).asUInt)
+    io.coreSleeping.foreach(_ := cores.reverse.map[Referable[Bits]](_.io.coreSleeping.get.asBits).reduce(_ ## _).asUInt)
+
+    if parameter.enablePowerCtrl then
+      val pwr = DitDahA3PowerCtrl.instantiate(coreParam)
+      val allSleep = cores.map[Referable[Bool]](_.io.coreSleeping.get).reduce(_ & _)
+      val anyIrq = (io.irqExternalM =/= 0.U(harts)) | (io.irqExternalS =/= 0.U(harts)) |
+        (clint.io.irqSoftware =/= 0.U(harts)) | (clint.io.irqTimer =/= 0.U(harts))
+      val anyRnmi = io.rnmi.map(_ =/= 0.U(harts)).getOrElse(false.B)
+      pwr.io.clock          := io.clock
+      pwr.io.alwaysOnClock  := io.alwaysOnClock.get
+      pwr.io.reset          := io.reset
+      pwr.io.allHartsSleep  := allSleep
+      pwr.io.fabricIdle     := clusterFabricIdle
+      pwr.io.wakePending    := debugWakeSig | anyIrq | anyRnmi
+      pwr.io.needL2Flush    := false.B
+      pwr.io.dftScanEnable  := io.dft.map(_.dftScanEnable).getOrElse(false.B)
+      pwr.io.dftClockBypass := io.dft.map(_.dftClockBypass).getOrElse(false.B)
+      pwr.io.dftResetBypass := io.dft.map(_.dftResetBypass).getOrElse(false.B)
+      pwr.io.dftMbistMode   := io.dft.map(_.dftMbistMode).getOrElse(false.B)
+      if parameter.enableChiSysco then
+        val sreq = pwr.io.syscoReq.get
+        clusterSyscoReq := sreq
+        val allAckHigh = rnfs.map[Referable[Bool]](_.io.syscoAckOut.get).reduce(_ & _)
+        val allAckLow  = rnfs.map[Referable[Bool]](r => !r.io.syscoAckOut.get).reduce(_ & _)
+        pwr.io.syscoAck.get := sreq.?(allAckHigh, !allAckLow)
+      io.qChannel.get :<>= pwr.io.qchannel

@@ -93,6 +93,9 @@ class DecodedUop(ftqPtrBits: Int = 5) extends Bundle:
   val isCsr        = Aligned(Bool())
   val isMret       = Aligned(Bool())
   val isSret       = Aligned(Bool())
+  val isMnret      = Aligned(Bool())
+  val isDret       = Aligned(Bool())
+  val isEbreak     = Aligned(Bool())
   val isWfi        = Aligned(Bool())
   val isSfence     = Aligned(Bool())
   val fpRm         = Aligned(UInt(3))
@@ -323,6 +326,8 @@ object DitDahA3Decode:
     val isEbreak = insn === 0x00100073.U(32)
     val isMret   = insn === 0x30200073.U(32)
     val isSret   = parameter.enableSupervisor.B & (insn === 0x10200073.U(32))
+    val isMnret  = parameter.enableSmrnmi.B & (insn === 0x70200073.U(32))
+    val isDret   = parameter.enableDebug.B & (insn === 0x7b200073.U(32))
     val isWfi    = (insn === 0x10500073.U(32)) | (insn === 0x00d00073.U(32))
     val isSfence = parameter.enableSupervisor.B & (opcode === 0x73.B(7)) & (funct3 === 0.B(3)) & (rd === 0.U(5)) & (
       (funct7 === 0x09.B(7)) |
@@ -344,7 +349,7 @@ object DitDahA3Decode:
 
     val knownValid = isLui | isAuipc | isJal | isJalr | isBranch | isLoad | isStore | isAtomic |
       isOpImm | isOpImm32 | isOp | isOp32 | isBitManip | isMdu | isFpCompute | isVector |
-      isFence | isFenceI | isZimop | isWrsSto | isEcall | isEbreak | isMret | isSret | isWfi | isSfence | isCsr
+      isFence | isFenceI | isZimop | isWrsSto | isEcall | isEbreak | isMret | isSret | isMnret | isDret | isWfi | isSfence | isCsr
 
     val isIllegal = !fetchFault & !knownValid
     val isTrap    = fetchFault | isEcall | isEbreak | isIllegal
@@ -387,7 +392,7 @@ object DitDahA3Decode:
     when(isMdu) { uop.execUnit := DitDahA3Op.UnitMdu.U(3) }
     when(isFpCompute) { uop.execUnit := DitDahA3Op.UnitFp.U(3) }
     when(isVector) { uop.execUnit := DitDahA3Op.UnitVec.U(3) }
-    when(isTrap | isFence | isFenceI | isAtomic | isCsr | isMret | isSret | isWfi | isSfence) {
+    when(isTrap | isFence | isFenceI | isAtomic | isCsr | isMret | isSret | isMnret | isDret | isWfi | isSfence) {
       uop.execUnit := DitDahA3Op.UnitSys.U(3)
     }
 
@@ -415,10 +420,13 @@ object DitDahA3Decode:
     uop.amoOp        := funct5.asUInt
     uop.memSize      := funct3.bits(1, 0).asUInt
     uop.memUnsigned  := isFpLd | funct3.bit(2)
-    uop.isSys        := isTrap | isFence | isFenceI | isCsr | isMret | isSret | isWfi | isSfence
+    uop.isSys        := isTrap | isFence | isFenceI | isCsr | isMret | isSret | isMnret | isDret | isWfi | isSfence
     uop.isCsr        := !isTrap & isCsr
     uop.isMret       := !isTrap & isMret
     uop.isSret       := !isTrap & isSret
+    uop.isMnret      := !isTrap & isMnret
+    uop.isDret       := !isTrap & isDret
+    uop.isEbreak     := !fetchFault & isEbreak
     uop.isWfi        := !isTrap & isWfi
     uop.isSfence     := !isTrap & isSfence
     uop.fpRm         := effRm

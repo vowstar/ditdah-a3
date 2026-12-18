@@ -55,6 +55,8 @@ class DitDahA3RenameIO(parameter: DitDahA3Parameter) extends HWBundle(parameter)
 
   // Next-cycle freed physical registers (used by PRF to clear stale busy bits on branch squash).
   val restoredFreeMask = Aligned(Vec(parameter.intPrfEntries, Bool()))
+  val debugArchReg     = Option.when(parameter.enableDebug)(Flipped(UInt(parameter.archRegBits)))
+  val debugPhysReg     = Option.when(parameter.enableDebug)(Aligned(UInt(parameter.physRegBits)))
 
 @generator
 object DitDahA3Rename extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3RenameIO, DitDahA3UnitProbe]:
@@ -102,6 +104,9 @@ object DitDahA3Rename extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       for a <- 1 until archN do
         when(idx === a.U(ab)) { out := tbl(a) }
       out
+
+    for (dArch, dPhys) <- io.debugArchReg.zip(io.debugPhysReg) do
+      dPhys := readTable(aRat, dArch)
 
     // Pick lowest free checkpoint slot for out-of-order multi-branch allocation.
     val ckptFound = Wire(Bool())

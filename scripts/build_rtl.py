@@ -51,6 +51,11 @@ TOP_GENERATORS = {
     "DitDahA3ChiSnfAxiBridge": "DitDahA3ChiSnfAxiBridge",
     "DitDahA3ChiRniDmaBridge": "DitDahA3ChiRniDmaBridge",
     "DitDahA3ChiExtSyntheke": "DitDahA3ChiExtSyntheke",
+    "DitDahA3JtagDtm": "DitDahA3JtagDtm",
+    "DitDahA3DmiBridge": "DitDahA3DmiBridge",
+    "DitDahA3DebugModule": "DitDahA3DebugModule",
+    "DitDahA3Triggers": "DitDahA3Triggers",
+    "DitDahA3PowerCtrl": "DitDahA3PowerCtrl",
 }
 
 CHI_UNIT_TOPS = {
@@ -349,6 +354,14 @@ def main() -> int:
         has_vec_fpu = (out_dir / "DitDahA3VectorFp.sv").is_file() or (out_dir / "DitDahA3VectorTop.sv").is_file()
         if has_scalar_fpu or has_vec_fpu:
             emit_fpu_library(out_dir, include_scalar=has_scalar_fpu, include_vector=has_vec_fpu)
+
+        needs_clock_mux = (
+            args.top == "DitDahA3PowerCtrl"
+            or bool(manifest["parameters"].get("enablePowerCtrl", False))
+            or any("DitDahA3ClockMux" in p.read_text(encoding="utf-8") for p in out_dir.glob("*.sv"))
+        )
+        if needs_clock_mux:
+            (out_dir / "DitDahA3ClockMux.sv").write_bytes((REPO_ROOT / "rtl" / "DitDahA3ClockMux.sv").read_bytes())
 
         rtl_files = sorted(p.name for p in out_dir.glob("*.sv"))
         if f"{args.top}.sv" not in rtl_files:

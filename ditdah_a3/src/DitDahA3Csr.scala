@@ -74,9 +74,32 @@ class DitDahA3CsrIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val guestSretTrap    = Aligned(Bool())
   val interruptPending = Aligned(Bool())
   val interruptCause   = Aligned(UInt(64))
+  val wfiWake          = Aligned(Bool())
   val pmp              = Option.when(parameter.pmpEntries > 0)(Aligned(new PmpState(parameter)))
   val vecView          = Option.when(parameter.enableVector)(Aligned(new VectorCsrView(parameter)))
   val vecUpdate        = Option.when(parameter.enableVector)(Flipped(new VectorCsrUpdate(parameter)))
+  val triggerCsr       = Option.when(parameter.debugTriggers > 0)(Aligned(new TriggerCsrPort))
+  val rnmi             = Option.when(parameter.enableSmrnmi)(Flipped(Bool()))
+  val rnmiTrap         = Option.when(parameter.enableSmrnmi)(Flipped(Bool()))
+  val mnret            = Option.when(parameter.enableSmrnmi)(Flipped(Bool()))
+  val mnretLegal       = Option.when(parameter.enableSmrnmi)(Aligned(Bool()))
+  val rnmiPending      = Option.when(parameter.enableSmrnmi)(Aligned(Bool()))
+  val rnmiTargetPc     = Option.when(parameter.enableSmrnmi)(Aligned(UInt(64)))
+  val mnretTargetPc    = Option.when(parameter.enableSmrnmi)(Aligned(UInt(64)))
+  val debugEnter       = Option.when(parameter.enableDebug)(Flipped(Bool()))
+  val debugEnterPc     = Option.when(parameter.enableDebug)(Flipped(UInt(64)))
+  val debugEnterCause  = Option.when(parameter.enableDebug)(Flipped(UInt(3)))
+  val dret             = Option.when(parameter.enableDebug)(Flipped(Bool()))
+  val debugMode        = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val dretLegal        = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val dpc              = Option.when(parameter.enableDebug)(Aligned(UInt(64)))
+  val dcsrStep         = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val dcsrEbreakM      = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val dcsrEbreakS      = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val dcsrEbreakU      = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val dcsrEbreakVS     = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val dcsrEbreakVU     = Option.when(parameter.enableDebug)(Aligned(Bool()))
+  val dcsrStepIe       = Option.when(parameter.enableDebug)(Aligned(Bool()))
 
 @generator
 object DitDahA3Csr
@@ -592,6 +615,7 @@ object DitDahA3Csr
     mideleg: Option[Referable[UInt]],
     hideleg: Option[Referable[UInt]],
     counters: CounterBundle,
+    irqGate: Referable[Bool],
     readData: Wire[UInt],
     implementedLegal: Wire[Bool]
   )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree]): Unit =
@@ -636,8 +660,9 @@ object DitDahA3Csr
         bits.bit(b).?((BigInt("8000000000000000", 16) | b).U(64), acc)
       }
 
-    io.interruptPending := mEnabled | sEnabled | vsEnabled
+    io.interruptPending := (mEnabled | sEnabled | vsEnabled) & irqGate
     io.interruptCause   := mEnabled.?(pickCause(mPending), sEnabled.?(pickCause(sPending), pickCause(vsPending)))
+    io.wfiWake          := active =/= 0.B(12)
 
     // CSR reads: mie(0x304), mip(0x344), sie(0x104), sip(0x144), hie(0x604), hip(0x644), hvip(0x645), vsie(0x204), vsip(0x244).
     when(readAddr === 0x304.U(12)) { readData := (0.B(52) ## mie.asBits).asUInt; implementedLegal := true.B }
@@ -705,7 +730,19 @@ object DitDahA3Csr
       DitDahA3Formal.assumeActive(!(io.trap & io.mret), "csr_assume_no_trap_mret")
       DitDahA3Formal.assumeActive(!(io.trap & io.sret), "csr_assume_no_trap_sret")
       DitDahA3Formal.assumeActive(!(io.mret & io.sret), "csr_assume_no_mret_sret")
-      DitDahA3Formal.assumeActive(!(io.write & (io.trap | io.mret | io.sret)), "csr_assume_no_write_ctrl")
+      val extraCtrl = io.rnmiTrap.getOrElse(false.B) | io.mnret.getOrElse(false.B) |
+        io.debugEnter.getOrElse(false.B) | io.dret.getOrElse(false.B)
+      DitDahA3Formal.assumeActive(!(io.write & (io.trap | io.mret | io.sret | extraCtrl)), "csr_assume_no_write_ctrl")
+      if parameter.enableSmrnmi then
+        val rnmiT = io.rnmiTrap.get
+        val mnr   = io.mnret.get
+        DitDahA3Formal.assumeActive(!(rnmiT & (io.trap | io.mret | io.sret | mnr)), "csr_assume_no_rnmi_overlap")
+        DitDahA3Formal.assumeActive(!(mnr & (io.trap | io.mret | io.sret)), "csr_assume_no_mnret_overlap")
+      if parameter.enableDebug then
+        val dEnt = io.debugEnter.get
+        val drt  = io.dret.get
+        DitDahA3Formal.assumeActive(!(dEnt & (io.trap | io.mret | io.sret | drt)), "csr_assume_no_debug_enter_overlap")
+        DitDahA3Formal.assumeActive(!(drt & (io.trap | io.mret | io.sret)), "csr_assume_no_dret_overlap")
       DitDahA3Formal.assumeActive(io.retireCount <= 4.U(3), "csr_assume_retire_le4")
 
     DitDahA3Formal.safety(parameter):
@@ -847,6 +884,14 @@ object DitDahA3Csr
     val status    = RegInit(0.U(64))
     val hstatus   = Option.when(parameter.enableHypervisor)(RegInit(0.U(64)))
     val vsstatus  = Option.when(parameter.enableHypervisor)(RegInit(0.U(64)))
+    val debugModeReg = Option.when(parameter.enableDebug)(RegInit(false.B))
+    val debugMode    = debugModeReg.getOrElse(false.B)
+    val nmieReg      = Option.when(parameter.enableSmrnmi)(RegInit(false.B))
+    val nmie         = nmieReg.getOrElse(true.B)
+    val rnmiTrapIn   = io.rnmiTrap.getOrElse(false.B)
+    val mnretIn      = io.mnret.getOrElse(false.B)
+    val debugEnterIn = io.debugEnter.getOrElse(false.B)
+    val dretIn       = io.dret.getOrElse(false.B)
 
     io.privilege     := privilege
     io.virtualMode   := virtualMode
@@ -875,26 +920,29 @@ object DitDahA3Csr
 
     // Access legality checks (read and write paths).
     val reqPrivR = io.readAddress.asBits.bits(9, 8).asUInt
-    val privAllowedR =
+    val privAllowedR = debugMode | (
       if parameter.enableHypervisor then
         ((reqPrivR === 2.U(2)) & !virtualMode & (privilege =/= 0.U(2))) | (reqPrivR <= privilege)
       else reqPrivR <= privilege
-    val hostTvmR = parameter.enableSupervisor.B & !virtualMode &
+    )
+    val hostTvmR = !debugMode & parameter.enableSupervisor.B & !virtualMode &
       ((io.readAddress === 0x180.U(12)) | (parameter.enableHypervisor.B & (io.readAddress === 0x680.U(12)))) &
       (privilege === 1.U(2)) & status.asBits.bit(20)
-    val guestTvmR = virtualMode & (io.readAddress === 0x180.U(12)) & hstatus.map(_.asBits.bit(20)).getOrElse(false.B)
+    val guestTvmR = !debugMode & virtualMode & (io.readAddress === 0x180.U(12)) & hstatus.map(_.asBits.bit(20)).getOrElse(false.B)
 
     val reqPrivW = io.writeAddress.asBits.bits(9, 8).asUInt
-    val privAllowedW =
+    val privAllowedW = debugMode | (
       if parameter.enableHypervisor then
         ((reqPrivW === 2.U(2)) & !virtualMode & (privilege =/= 0.U(2))) | (reqPrivW <= privilege)
       else reqPrivW <= privilege
-    val hostTvmW = parameter.enableSupervisor.B & !virtualMode &
+    )
+    val hostTvmW = !debugMode & parameter.enableSupervisor.B & !virtualMode &
       ((io.writeAddress === 0x180.U(12)) | (parameter.enableHypervisor.B & (io.writeAddress === 0x680.U(12)))) &
       (privilege === 1.U(2)) & status.asBits.bit(20)
-    val guestTvmW  = virtualMode & (io.writeAddress === 0x180.U(12)) & hstatus.map(_.asBits.bit(20)).getOrElse(false.B)
+    val guestTvmW  = !debugMode & virtualMode & (io.writeAddress === 0x180.U(12)) & hstatus.map(_.asBits.bit(20)).getOrElse(false.B)
     val writeNotRo = io.writeAddress.asBits.bits(11, 10) =/= 3.B(2)
-    val csrWriteEn = io.write & privAllowedW & writeNotRo & !hostTvmW & !guestTvmW & !io.trap & !io.mret & !io.sret
+    val csrWriteEn = io.write & privAllowedW & writeNotRo & !hostTvmW & !guestTvmW &
+      !io.trap & !io.mret & !io.sret & !rnmiTrapIn & !mnretIn & !debugEnterIn & !dretIn
 
     val readData         = Wire(UInt(64))
     val implementedLegal = Wire(Bool())
@@ -971,7 +1019,7 @@ object DitDahA3Csr
     // Interrupt subsystem.
     wireInterrupts(
       parameter, io, readAddr, writeAddr, csrWriteEn, privilege, virtualMode,
-      status, vsstatus, mideleg, hideleg, counters, readData, implementedLegal
+      status, vsstatus, mideleg, hideleg, counters, nmie & !debugMode, readData, implementedLegal
     )
 
     // Standard trap/scratch CSR read & write.
@@ -1158,7 +1206,7 @@ object DitDahA3Csr
       .map[Referable[Bool]](c => io.trapCause === c.U(64))
       .reduce(_ | _)
     val setGva = !isIrqTrap & isVaCause & (virtualMode | (isDataVaCause & dataVirt))
-    when(io.trap) {
+    when(io.trap & !rnmiTrapIn & !debugEnterIn) {
       val alignedPc = (io.trapPc.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt
       when(guestTrap) {
         if parameter.enableHypervisor then
@@ -1208,9 +1256,180 @@ object DitDahA3Csr
       }
     }
 
+    // Sdtrig trigger CSR bridge (0x7a0..0x7a8, 0x5a8, 0x6a8).
+    io.triggerCsr.foreach { tc =>
+      val isTrigAddr = (readAddr === 0x7a0.U(12)) | (readAddr === 0x7a1.U(12)) |
+        (readAddr === 0x7a2.U(12)) | (readAddr === 0x7a3.U(12)) | (readAddr === 0x7a4.U(12)) |
+        (readAddr === 0x7a5.U(12)) | (readAddr === 0x7a8.U(12)) |
+        (parameter.enableSupervisor.B & (readAddr === 0x5a8.U(12))) |
+        (parameter.enableHypervisor.B & (readAddr === 0x6a8.U(12)))
+      tc.readAddress  := readAddr
+      tc.writeAddress := writeAddr
+      tc.writeData    := io.writeData
+      tc.write        := csrWriteEn
+      tc.debugMode    := debugMode
+      tc.mTrap        := io.trap & !supervisorTrap & !rnmiTrapIn & !debugEnterIn
+      tc.mret         := io.mret & mretLegal & !io.trap & !rnmiTrapIn & !debugEnterIn
+      tc.trapDestPriv := supervisorTrap.?(1.U(2), 3.U(2))
+      tc.trapDestVirt := guestTrap
+      when(tc.csrHit & isTrigAddr) {
+        readData         := tc.csrReadData
+        implementedLegal := true.B
+      }
+    }
+
+    // Smrnmi non-maskable interrupt CSRs (0x740 mnscratch, 0x741 mnepc, 0x742 mncause, 0x744 mnstatus) and mnret.
+    var smrnmiFormalOpt: Option[(Referable[Bool], Referable[UInt], Referable[Bool], Referable[Bool], Referable[Bool])] = None
+    if parameter.enableSmrnmi then
+      val mnscratch = RegInit(0.U(64))
+      val mnepc     = RegInit(0.U(64))
+      val mncause   = RegInit(0.U(64))
+      val mnpp      = RegInit(3.U(2))
+      val mnpv      = RegInit(false.B)
+      val nmieR     = nmieReg.get
+      val mnretOk   = privilege === 3.U(2)
+
+      io.mnretLegal.get    := mnretOk
+      io.rnmiPending.get   := nmieR & io.rnmi.get & !debugMode
+      io.rnmiTargetPc.get  := parameter.rnmiVector.U(64)
+      io.mnretTargetPc.get := mnepc
+
+      val mnstatusVal = (0.B(51) ## mnpp.asBits ## 0.B(3) ##
+        (if parameter.enableHypervisor then mnpv.asBits else 0.B(1)) ##
+        0.B(3) ## nmieR.asBits ## 0.B(3)).asUInt
+      when(readAddr === 0x740.U(12)) { readData := mnscratch; implementedLegal := true.B }
+      when(readAddr === 0x741.U(12)) { readData := mnepc; implementedLegal := true.B }
+      when(readAddr === 0x742.U(12)) { readData := mncause; implementedLegal := true.B }
+      when(readAddr === 0x744.U(12)) { readData := mnstatusVal; implementedLegal := true.B }
+
+      when(csrWriteEn & (writeAddr === 0x740.U(12))) { mnscratch := io.writeData }
+      when(csrWriteEn & (writeAddr === 0x741.U(12))) {
+        mnepc := (io.writeData.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt
+      }
+      when(csrWriteEn & (writeAddr === 0x742.U(12))) { mncause := io.writeData }
+      when(csrWriteEn & (writeAddr === 0x744.U(12))) {
+        when(io.writeData.asBits.bit(3)) { nmieR := true.B }
+        if parameter.enableSupervisor then
+          val rawMnpp = io.writeData.asBits.bits(12, 11)
+          mnpp := (rawMnpp === 3.B(2)).?(3.U(2), (rawMnpp === 1.B(2)).?(1.U(2), 0.U(2)))
+        if parameter.enableHypervisor then mnpv := io.writeData.asBits.bit(7)
+      }
+
+      val doMnret = mnretIn & mnretOk & !rnmiTrapIn & !io.trap & !debugEnterIn
+      when(doMnret) {
+        nmieR := true.B
+        privReg.foreach(_ := mnpp)
+        virtReg.foreach(_ := (mnpp =/= 3.U(2)) & mnpv)
+        mnpp := (if parameter.enableSupervisor then 0.U(2) else 3.U(2))
+        mnpv := false.B
+        when(mnpp =/= 3.U(2)) {
+          status := (status.asBits & BigInt("fffffffffffdffff", 16).B(64)).asUInt
+        }
+      }
+
+      when(rnmiTrapIn & !debugEnterIn) {
+        val alignedPc = (io.trapPc.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt
+        mnepc   := alignedPc
+        mncause := (BigInt(1) << 63).U(64)
+        mnpp    := privilege
+        mnpv    := virtualMode
+        nmieR   := false.B
+        privReg.foreach(_ := 3.U(2))
+        virtReg.foreach(_ := false.B)
+      }
+      smrnmiFormalOpt = Some((nmieR, mnpp, mnpv, rnmiTrapIn & !debugEnterIn, doMnret))
+
+    // External Debug Mode CSRs (0x7b0 dcsr, 0x7b1 dpc, 0x7b2 dscratch0, 0x7b3 dscratch1) and dret.
+    if parameter.enableDebug then
+      val dMode      = debugModeReg.get
+      val dEbreakM   = RegInit(false.B)
+      val dEbreakS   = RegInit(false.B)
+      val dEbreakU   = RegInit(false.B)
+      val dEbreakVS  = RegInit(false.B)
+      val dEbreakVU  = RegInit(false.B)
+      val dStepie    = RegInit(false.B)
+      val dStopcount = RegInit(false.B)
+      val dStoptime  = RegInit(false.B)
+      val dCause     = RegInit(0.U(3))
+      val dV         = RegInit(false.B)
+      val dStep      = RegInit(false.B)
+      val dPrv       = RegInit(3.U(2))
+      val dpcReg     = RegInit(0.U(64))
+      val dscratch0  = RegInit(0.U(64))
+      val dscratch1  = RegInit(0.U(64))
+
+      io.debugMode.get    := dMode
+      io.dretLegal.get    := dMode
+      io.dpc.get          := dpcReg
+      io.dcsrStep.get     := dStep
+      io.dcsrEbreakM.get  := dEbreakM
+      io.dcsrEbreakS.get  := dEbreakS
+      io.dcsrEbreakU.get  := dEbreakU
+      io.dcsrEbreakVS.get := dEbreakVS
+      io.dcsrEbreakVU.get := dEbreakVU
+      io.dcsrStepIe.get   := dStepie
+
+      val dcsrVal = (0.B(32) ## 4.B(4) ## 0.B(10) ## dEbreakVS.asBits ## dEbreakVU.asBits ##
+        dEbreakM.asBits ## 0.B(1) ## dEbreakS.asBits ## dEbreakU.asBits ##
+        dStepie.asBits ## dStopcount.asBits ## dStoptime.asBits ## dCause.asBits ##
+        dV.asBits ## 1.B(1) ## 0.B(1) ## dStep.asBits ## dPrv.asBits).asUInt
+
+      when(readAddr === 0x7b0.U(12)) { readData := dcsrVal; implementedLegal := dMode }
+      when(readAddr === 0x7b1.U(12)) { readData := dpcReg; implementedLegal := dMode }
+      when(readAddr === 0x7b2.U(12)) { readData := dscratch0; implementedLegal := dMode }
+      when(readAddr === 0x7b3.U(12)) { readData := dscratch1; implementedLegal := dMode }
+
+      val dbgCsrWr = csrWriteEn & dMode
+      when(dbgCsrWr & (writeAddr === 0x7b0.U(12))) {
+        val wb = io.writeData.asBits
+        dEbreakM   := wb.bit(15)
+        if parameter.enableSupervisor then
+          dEbreakS := wb.bit(13)
+          dEbreakU := wb.bit(12)
+          val rawPrv = wb.bits(1, 0)
+          dPrv := (rawPrv === 3.B(2)).?(3.U(2), (rawPrv === 1.B(2)).?(1.U(2), 0.U(2)))
+        dStepie    := wb.bit(11)
+        dStopcount := wb.bit(10)
+        dStoptime  := wb.bit(9)
+        if parameter.enableHypervisor then
+          dEbreakVS := wb.bit(17)
+          dEbreakVU := wb.bit(16)
+          dV        := wb.bit(5)
+        dStep      := wb.bit(2)
+      }
+      when(dbgCsrWr & (writeAddr === 0x7b1.U(12))) {
+        dpcReg := (io.writeData.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt
+      }
+      when(dbgCsrWr & (writeAddr === 0x7b2.U(12))) { dscratch0 := io.writeData }
+      when(dbgCsrWr & (writeAddr === 0x7b3.U(12))) { dscratch1 := io.writeData }
+
+      when(dretIn & dMode & !debugEnterIn) {
+        dMode := false.B
+        privReg.foreach(_ := dPrv)
+        virtReg.foreach(_ := (dPrv =/= 3.U(2)) & dV)
+        when(dPrv =/= 3.U(2)) {
+          status := (status.asBits & BigInt("fffffffffffdffff", 16).B(64)).asUInt
+        }
+      }
+      when(debugEnterIn) {
+        val alignedDpc = (io.debugEnterPc.get.asBits.bits(63, alignment) ## 0.B(alignment)).asUInt
+        dMode  := true.B
+        dpcReg := alignedDpc
+        dCause := io.debugEnterCause.get
+        dPrv   := privilege
+        dV     := virtualMode
+        privReg.foreach(_ := 3.U(2))
+        virtReg.foreach(_ := false.B)
+      }
+      DitDahA3Formal.safety(parameter):
+        DitDahA3Formal.assertActive(dPrv =/= 2.U(2), "csr_dcsr_prv_valid")
+
     io.readData   := readData
     io.legal      := implementedLegal & privAllowedR & !hostTvmR & !guestTvmR
     io.writeLegal := io.legal & (io.readAddress.asBits.bits(11, 10) =/= 3.B(2))
 
     if parameter.enableFormalLayers then
       wireFormal(parameter, io, privilege, virtualMode, status, fp, vec, pmpOpt, supervisorTrap)
+      smrnmiFormalOpt.foreach { case (nm, mp, mv, rt, mr) =>
+        DitDahA3DebugFormal.smrnmiCsr(parameter, io, csrWriteEn, nm, mp, mv, rt, mr)
+      }

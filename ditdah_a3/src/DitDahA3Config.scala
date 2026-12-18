@@ -54,7 +54,9 @@ object DitDahA3Config:
            (if p.enableSvpbmt then Seq("Svpbmt") else Seq.empty) ++
            (if p.enableSvnapot then Seq("Svnapot") else Seq.empty) ++
            (if p.enableSsnpm then Seq("Ssnpm") else Seq.empty)
-       else Seq.empty)
+       else Seq.empty) ++
+      (if p.debugTriggers > 0 then Seq("Sdtrig") else Seq.empty) ++
+      (if p.enableSmrnmi then Seq("Smrnmi") else Seq.empty)
     val privStr =
       if p.enableHypervisor then "M/S/U/H"
       else if p.enableSupervisor then "M/S/U"
@@ -99,6 +101,13 @@ object DitDahA3Config:
         "sqEntries" -> p.sqEntries,
         "l1DBytes" -> p.l1DBytes,
         "l1DMshrEntries" -> p.l1DMshrEntries,
+        "enableDebug" -> p.enableDebug,
+        "debugTriggers" -> p.debugTriggers,
+        "enablePowerCtrl" -> p.enablePowerCtrl,
+        "enableDftPins" -> p.enableDftPins,
+        "enableExternalResetVector" -> p.enableExternalResetVector,
+        "enablePerHartReset" -> p.enablePerHartReset,
+        "enableSmrnmi" -> p.enableSmrnmi,
         "enableTrace" -> p.enableTrace,
         "enableFormalLayers" -> p.enableFormalLayers,
         "isaComplete" -> false
@@ -228,6 +237,23 @@ object DitDahA3Config:
     rejects { DitDahA3Parameter(enableVector = false, enableZvbb = true, enableZvfhmin = false, enableZvfh = false, enableZvfbfmin = false); () }
     rejects { DitDahA3Parameter(enableVector = false, enableZvkt = true, enableZvfhmin = false, enableZvfh = false, enableZvfbfmin = false, enableZvbb = false); () }
     rejects { parameter(ujson.Obj("unknownField" -> 1)); () }
+    val tapeoutCfg = DitDahA3Parameter(
+      enableDebug = true,
+      debugTriggers = 4,
+      enablePowerCtrl = true,
+      enableDftPins = true,
+      enableExternalResetVector = true,
+      enablePerHartReset = true,
+      enableSmrnmi = true,
+      rnmiVector = BigInt("00000100", 16)
+    )
+    tapeoutCfg.validateRtl()
+    assert(parameter(document(tapeoutCfg)) == tapeoutCfg)
+    val tapeoutExts = document(tapeoutCfg)("implementation")("extensions").arr.map(_.str).toSet
+    assert(tapeoutExts.contains("Sdtrig") && tapeoutExts.contains("Smrnmi"))
+    rejects { DitDahA3Parameter(debugTriggers = 3); () }
+    rejects { DitDahA3Parameter(jtagIdcode = BigInt(0)); () }
+    rejects { DitDahA3Parameter(rnmiVector = BigInt(1)); () }
     println("DitDah-A3 configuration contracts passed")
 
   def main(args: Array[String]): Unit =

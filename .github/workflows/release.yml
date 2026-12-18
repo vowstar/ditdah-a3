@@ -1,0 +1,243 @@
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag for dry-run packaging'
+        required: false
+        default: 'v0.0.0'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-source:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release version and presets
+        id: source
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="${INPUT_VERSION:-v0.0.0}"
+          fi
+          [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]
+          python3 scripts/package_release.py --list
+          python3 scripts/package_release.py --dry-run --preset all --version "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = 1
+            cores = 2
+
+      - name: Cache Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: release-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          restore-prefixes-first-match: release-nix-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch }}
+          gc-max-store-size-linux: 14G
+
+      - name: Check REUSE compliance and configuration contracts
+        run: |
+          nix develop -L .#release --no-write-lock-file --profile "$RUNNER_TEMP/release-tools" \
+            --command bash -euo pipefail -c '
+              reuse lint
+              configure-ditdah-a3 --check
+            '
+
+  build:
+    needs: verify-source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - rva23-1c-axi4-v128
+          - rva23-4c-chi-v128
+          - rva23-8c-chi-v256
+          - minimal-1c-rv64gc
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = 1
+            cores = 2
+
+      - name: Restore Nix store cache
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: release-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          restore-prefixes-first-match: release-nix-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+
+      - name: Package and verify ${{ matrix.preset }}
+        env:
+          VERSION: ${{ needs.verify-source.outputs.version }}
+          PRESET: ${{ matrix.preset }}
+        run: |
+          nix develop -L .#release --no-write-lock-file --profile "$RUNNER_TEMP/release-tools" \
+            --command python3 scripts/package_release.py \
+              --preset "$PRESET" \
+              --version "$VERSION" \
+              --output "$RUNNER_TEMP/release"
+
+      - name: Upload preset archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rtl-preset-${{ matrix.preset }}
+          path: ${{ runner.temp }}/release/ditdah-a3-*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  finalize-and-sign:
+    needs:
+      - verify-source
+      - build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download preset archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: rtl-preset-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+
+      - name: Audit archives and generate SHA256SUMS
+        env:
+          VERSION: ${{ needs.verify-source.outputs.version }}
+        run: |
+          python3 scripts/package_release.py \
+            --verify-archives \
+            --preset all \
+            --version "$VERSION" \
+            --output "$RUNNER_TEMP/release"
+
+      - name: Sign release artifacts with GPG
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GPG_PRIVATE_KEY:-}" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+              echo "::error::GPG_PRIVATE_KEY secret is required for tagged releases"
+              exit 1
+            fi
+            echo "::warning::GPG_PRIVATE_KEY not configured; skipping signing for workflow_dispatch"
+            exit 0
+          fi
+
+          GNUPGHOME=$(mktemp -d)
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          cd "$RUNNER_TEMP/release"
+          for asset in SHA256SUMS ditdah-a3-*.tar.gz; do
+            if [[ -n "${GPG_PASSPHRASE:-}" ]]; then
+              printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+                --passphrase-fd 0 --armor --detach-sign --output "${asset}.asc" "$asset"
+            else
+              gpg --batch --yes --armor --detach-sign --output "${asset}.asc" "$asset"
+            fi
+            gpg --batch --verify "${asset}.asc" "$asset"
+          done
+
+      - name: Upload unified release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rtl-release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs:
+      - verify-source
+      - finalize-and-sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download unified release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rtl-release
+          path: ${{ runner.temp }}/release
+
+      - name: Verify checksums and signature files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          sha256sum -c SHA256SUMS
+          test -s SHA256SUMS.asc
+          for archive in ditdah-a3-*.tar.gz; do
+            test -s "${archive}.asc"
+          done
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/release/* --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi

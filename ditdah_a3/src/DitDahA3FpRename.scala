@@ -56,6 +56,8 @@ class DitDahA3FpRenameIO(parameter: DitDahA3Parameter) extends HWBundle(paramete
   val trapFlush     = Flipped(Bool())
 
   val restoredFreeMask = Aligned(Vec(parameter.fpPrfEntries, Bool()))
+  val debugArchReg     = Option.when(parameter.enableDebug)(Flipped(UInt(parameter.archRegBits)))
+  val debugPhysReg     = Option.when(parameter.enableDebug)(Aligned(UInt(parameter.fpPhysRegBits)))
 
 @generator
 object DitDahA3FpRename extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3FpRenameIO, DitDahA3UnitProbe]:
@@ -99,6 +101,9 @@ object DitDahA3FpRename extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       for a <- 1 until archN do
         when(addr === a.U(ab)) { value := table(a) }
       value
+
+    for (dArch, dPhys) <- io.debugArchReg.zip(io.debugPhysReg) do
+      dPhys := readTable(aRat, dArch)
 
     // Both rename units choose the lowest slot that was free before this cycle.
     val (ckptFound, ckptSlot) = firstFree(ckptValid.map(c => !c), cb)

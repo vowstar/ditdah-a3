@@ -1,0 +1,110 @@
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint-and-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = 1
+            cores = 2
+
+      - name: Cache Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: ci-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          restore-prefixes-first-match: ci-nix-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size-linux: 14G
+
+      - name: Check REUSE license compliance
+        run: |
+          nix develop -L .#release --no-write-lock-file --profile "$RUNNER_TEMP/ci-release-tools" \
+            --command reuse lint
+
+      - name: Check Nix flake
+        run: nix flake check --no-write-lock-file
+
+      - name: Check configuration contracts and release presets
+        run: |
+          nix develop -L .#release --no-write-lock-file --profile "$RUNNER_TEMP/ci-release-tools" \
+            --command bash -euo pipefail -c '
+              configure-ditdah-a3 --check
+              python3 scripts/package_release.py --list
+              python3 scripts/package_release.py --dry-run --preset all --version v0.0.0
+              for cfg in configs/release/*.json; do
+                configure-ditdah-a3 --rtl --config "$cfg" --output "$RUNNER_TEMP/$(basename "$cfg")"
+              done
+            '
+
+  verify:
+    needs: lint-and-config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - verify-production
+          - verify-sim
+          - verify-spike
+          - verify-vector
+          - verify-debug
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = 1
+            cores = 2
+
+      - name: Restore Nix store cache
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: ci-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          restore-prefixes-first-match: ci-nix-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+
+      - name: Run ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          nix develop -L --no-write-lock-file --profile "$RUNNER_TEMP/ci-dev-tools" \
+            --command make "$TARGET"

@@ -39,7 +39,9 @@ class DitDahA3FrontendIO(parameter: DitDahA3Parameter) extends HWBundle(paramete
   val virtualMode = Flipped(Bool())
   val fpEnabled   = Flipped(Bool())
   val csrFrm      = Flipped(UInt(3))
-  val pmpState    = Option.when(parameter.pmpEntries > 0)(Flipped(new PmpState(parameter)))
+  val pmpState         = Option.when(parameter.pmpEntries > 0)(Flipped(new PmpState(parameter)))
+  val resetVectorStrap = Option.when(parameter.enableExternalResetVector)(Flipped(UInt(64)))
+  val debugHalt        = Option.when(parameter.enableDebug || parameter.enablePowerCtrl)(Flipped(Bool()))
 
   val ifuArReady = Flipped(Bool())
   val ifuArValid = Aligned(Bool())
@@ -54,6 +56,7 @@ class DitDahA3FrontendIO(parameter: DitDahA3Parameter) extends HWBundle(paramete
   val fbValid = Aligned(Bool())
   val fbCount = Aligned(UInt(3))
   val fbUops  = Aligned(Vec(4, new DecodedUop(parameter.ftqPtrBits)))
+  val axiIdle = Aligned(Bool())
   val busy    = Aligned(Bool())
 
 @generator
@@ -108,6 +111,9 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     val redirect  = coreFlush | io.branchSquash
 
     val bpuPc         = RegInit(parameter.resetVector.U(64))
+    val strapBooted   = Option.when(parameter.enableExternalResetVector)(RegInit(false.B))
+    val strapPending  = strapBooted.map(!_).getOrElse(false.B)
+    val debugHalted   = io.debugHalt.getOrElse(false.B)
     val ftqFetchPtr   = RegInit(0.U(ftqPtrB))
     val ifuArPending  = RegInit(false.B)
     val ifuArAddrReg  = RegInit(0.U(paB))
@@ -139,7 +145,7 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     val feSquashFtqP = Wire(UInt(ftqPtrB))
 
     // BPU prediction and FTQ enqueue.
-    val bpuReqValid = !redirect & !feRedirect & ftq.io.canEnq
+    val bpuReqValid = !redirect & !feRedirect & !strapPending & !debugHalted & ftq.io.canEnq
     bpu.io.reqValid := bpuReqValid
     bpu.io.reqPc    := bpuPc
     bpu.io.specFire := ftq.io.enqFire
@@ -331,7 +337,7 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
 
     val ftqHasWork   = ftqFetchPtr =/= ftq.io.enqPtr
     val ftqStartPc   = ftq.io.fetchEntry.startPc
-    val wantNewFetch = !redirect & !feRedirect & !ifuArPending & !fetchInFlight & !carryValid & !itlbStraddle &
+    val wantNewFetch = !redirect & !feRedirect & !strapPending & !debugHalted & !ifuArPending & !fetchInFlight & !carryValid & !itlbStraddle &
       (!fbValid | io.dispFire) & ftqHasWork
 
     // Drive ITLB translation port (straddle second-half translation has priority while carryValid).
@@ -405,8 +411,10 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       }
     }
 
+    val alignBits = if parameter.enableC then 1 else 2
     when(coreFlush) {
       bpuPc        := io.trapFlush.?(io.trapTargetPc, io.sysFlush.?(io.sysNextPc, io.replayPc))
+      strapBooted.foreach(_ := true.B)
       ftqFetchPtr  := 0.U(ftqPtrB)
       carryValid   := false.B
       itlbWait     := false.B
@@ -425,10 +433,17 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
         fbValid      := false.B
         when(ifuArPending | (fetchInFlight & !io.ifuRFire)) { fetchDiscard := true.B }
       }.otherwise {
-        when(feRedirect) {
-          bpuPc := feRedirectPc
+        when(strapPending) {
+          strapBooted.foreach(_ := true.B)
+          io.resetVectorStrap.foreach { rv =>
+            bpuPc := (rv.asBits.bits(63, alignBits) ## 0.B(alignBits)).asUInt
+          }
         }.otherwise {
-          when(ftq.io.enqFire) { bpuPc := bpuNextPc }
+          when(feRedirect) {
+            bpuPc := feRedirectPc
+          }.otherwise {
+            when(ftq.io.enqFire) { bpuPc := bpuNextPc }
+          }
         }
         when(itlbStraddle) {
           when(respReady) {
@@ -492,4 +507,5 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     io.fbValid    := fbValid
     io.fbCount    := fbCount
     for s <- 0 until 4 do io.fbUops(s) :<= fbUops(s)
+    io.axiIdle := !fetchInFlight & !ifuArPending & !itlbWait & !itlbStraddle
     io.busy := fbValid | fetchInFlight | ifuArPending | carryValid | itlbWait | itlbStraddle

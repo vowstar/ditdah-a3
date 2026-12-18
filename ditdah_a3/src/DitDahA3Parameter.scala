@@ -124,6 +124,15 @@ case class DitDahA3Parameter(
   externalChiMode: String = "None",
   externalAxi5: Boolean = false,
   enableCoherentDma: Boolean = false,
+  enableDebug: Boolean = false,
+  jtagIdcode: BigInt = BigInt("10a30001", 16),
+  debugTriggers: Int = 0,
+  enablePowerCtrl: Boolean = false,
+  enableDftPins: Boolean = false,
+  enableExternalResetVector: Boolean = false,
+  enablePerHartReset: Boolean = false,
+  enableSmrnmi: Boolean = false,
+  rnmiVector: BigInt = BigInt(0),
   enableTrace: Boolean = false,
   enableFormalLayers: Boolean = false,
   memoryRegions: Seq[MemoryRegion] = Seq(
@@ -203,6 +212,13 @@ case class DitDahA3Parameter(
   require(!enableChiSysco || chiInterconnect, "enableChiSysco requires chiInterconnect")
   require(!externalAxi5 || chiInterconnect, "externalAxi5 requires chiInterconnect")
   require(!enableCoherentDma || chiInterconnect, "enableCoherentDma requires chiInterconnect")
+  require(Set(0, 2, 4, 8).contains(debugTriggers), "debugTriggers must be 0, 2, 4, or 8")
+  require(jtagIdcode >= 0 && jtagIdcode < (BigInt(1) << 32) && (jtagIdcode & 1) == 1,
+    "jtagIdcode must be a 32-bit value with bit 0 set")
+  require(rnmiVector >= 0 && rnmiVector < (BigInt(1) << physicalAddressBits),
+    "rnmiVector must fit physicalAddressBits")
+  require((rnmiVector & (if enableC then 1 else 3)) == 0,
+    "rnmiVector must match instruction alignment")
   require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits),
     "resetVector must fit physicalAddressBits")
   require((resetVector & (if enableC then 1 else 3)) == 0,
@@ -221,6 +237,7 @@ case class DitDahA3Parameter(
   def enableTranslation: Boolean = enableSupervisor
   def enableHypervisorMode: Boolean = enableHypervisor
   def enableDebugMemory: Boolean = false
+  def triggerCount: Int = debugTriggers
   def enableMisaligned: Boolean = true
   def archRegBits: Int = 32 - Integer.numberOfLeadingZeros(archRegs - 1)
   def physRegBits: Int = 32 - Integer.numberOfLeadingZeros(intPrfEntries - 1)
@@ -418,6 +435,15 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "externalChiMode" -> writeJs(p.externalChiMode),
       "externalAxi5" -> writeJs(p.externalAxi5),
       "enableCoherentDma" -> writeJs(p.enableCoherentDma),
+      "enableDebug" -> writeJs(p.enableDebug),
+      "jtagIdcode" -> ujson.Str(p.jtagIdcode.toString),
+      "debugTriggers" -> writeJs(p.debugTriggers),
+      "enablePowerCtrl" -> writeJs(p.enablePowerCtrl),
+      "enableDftPins" -> writeJs(p.enableDftPins),
+      "enableExternalResetVector" -> writeJs(p.enableExternalResetVector),
+      "enablePerHartReset" -> writeJs(p.enablePerHartReset),
+      "enableSmrnmi" -> writeJs(p.enableSmrnmi),
+      "rnmiVector" -> ujson.Str(p.rnmiVector.toString),
       "enableTrace" -> writeJs(p.enableTrace),
       "enableFormalLayers" -> writeJs(p.enableFormalLayers),
       "memoryRegions" -> writeJs(p.memoryRegions)
@@ -501,6 +527,15 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         externalChiMode = get("externalChiMode", d.externalChiMode),
         externalAxi5 = get("externalAxi5", d.externalAxi5),
         enableCoherentDma = get("enableCoherentDma", d.enableCoherentDma),
+        enableDebug = get("enableDebug", d.enableDebug),
+        jtagIdcode = o.get("jtagIdcode").map(readBigInt).getOrElse(d.jtagIdcode),
+        debugTriggers = get("debugTriggers", d.debugTriggers),
+        enablePowerCtrl = get("enablePowerCtrl", d.enablePowerCtrl),
+        enableDftPins = get("enableDftPins", d.enableDftPins),
+        enableExternalResetVector = get("enableExternalResetVector", d.enableExternalResetVector),
+        enablePerHartReset = get("enablePerHartReset", d.enablePerHartReset),
+        enableSmrnmi = get("enableSmrnmi", d.enableSmrnmi),
+        rnmiVector = o.get("rnmiVector").map(readBigInt).getOrElse(d.rnmiVector),
         enableTrace = get("enableTrace", d.enableTrace),
         enableFormalLayers = get("enableFormalLayers", d.enableFormalLayers),
         memoryRegions = get("memoryRegions", d.memoryRegions)

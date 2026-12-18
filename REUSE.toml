@@ -4,6 +4,7 @@ version = 1
 path = [
   ".gitattributes",
   ".gitignore",
+  "configs/release/*.json",
   "flake.lock",
   "README.md",
   "doc/**",
