@@ -12,6 +12,7 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 class BruResult extends Bundle:
   val value        = Aligned(UInt(64))
   val nextPc       = Aligned(UInt(64))
+  val targetPc     = Aligned(UInt(64))
   val taken        = Aligned(Bool())
   val mispredicted = Aligned(Bool())
   val trap         = Aligned(Bool())
@@ -77,16 +78,20 @@ object DitDahA3IntPipes:
   def evalBru(
     brOp: Referable[UInt],
     pc: Referable[UInt],
+    insnLen2: Referable[Bool],
+    enableC: Boolean,
+    predTaken: Referable[Bool],
+    predTarget: Referable[UInt],
     rs1: Referable[UInt],
     rs2: Referable[UInt],
     imm: Referable[UInt]
   )(using Arena, Context, Block, InstanceContext): Referable[BruResult] =
-    val linkPc  = (pc + 4.U(64)).asBits.bits(63, 0).asUInt
-    val pcRel   = (pc + imm).asBits.bits(63, 0).asUInt
-    val jalrSum = (rs1 + imm).asBits.bits(63, 0)
-    val jalrTgt = (jalrSum.bits(63, 1) ## 0.B(1)).asUInt
+    val stepBytes = insnLen2.?(2.U(64), 4.U(64))
+    val linkPc    = (pc + stepBytes).asBits.bits(63, 0).asUInt
+    val pcRel     = (pc + imm).asBits.bits(63, 0).asUInt
+    val jalrSum   = (rs1 + imm).asBits.bits(63, 0)
+    val jalrTgt   = (jalrSum.bits(63, 1) ## 0.B(1)).asUInt
 
-    val isJal  = brOp === DitDahA3Op.BrJal.U(3)
     val isJalr = brOp === DitDahA3Op.BrJalr.U(3)
 
     val condTaken = Wire(Bool())
@@ -99,14 +104,16 @@ object DitDahA3IntPipes:
     when(brOp === DitDahA3Op.BrBeq.U(3))  { condTaken := rs1 === rs2 }
 
     val targetPc   = isJalr.?(jalrTgt, pcRel)
-    val misaligned = condTaken & (targetPc.asBits.bits(1, 0) =/= 0.B(2))
+    val misaligned = condTaken & (if enableC then targetPc.asBits.bit(0) else targetPc.asBits.bits(1, 0) =/= 0.B(2))
     val nextPc     = condTaken.?(targetPc, linkPc)
+    val predWrong  = (condTaken =/= predTaken) | (condTaken & (targetPc =/= predTarget))
 
     val res = Wire(new BruResult)
     res.value        := linkPc
     res.nextPc       := nextPc
+    res.targetPc     := targetPc
     res.taken        := condTaken
-    res.mispredicted := !misaligned & condTaken & (targetPc =/= linkPc)
+    res.mispredicted := !misaligned & predWrong
     res.trap         := misaligned
     res.trapCause    := DitDahA3Op.CauseInsnAddrMisaligned.U(4)
     res.trapTval     := targetPc

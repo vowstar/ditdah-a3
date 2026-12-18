@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "test"))
 
 import rv64i_model as rv
+import rvc_helpers as rvc
 
 TB_SV = """\
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
@@ -385,8 +387,15 @@ int main(int argc, char **argv) {
 """
 
 
-def build_programs() -> dict[str, tuple[list[int], int]]:
-    progs: dict[str, tuple[list[int], int]] = {}
+def words_to_bytes(words: list[int]) -> bytes:
+    buf = bytearray(len(words) * 4)
+    for i, w in enumerate(words):
+        buf[i * 4:(i + 1) * 4] = int(w & rv.MASK32).to_bytes(4, "little")
+    return bytes(buf)
+
+
+def build_programs() -> dict[str, tuple[bytes, int]]:
+    progs: dict[str, tuple[bytes, int]] = {}
 
     # 1. ILP wide-retire benchmark: independent ALU ops + OoO completion behind head Load -> 4-wide retire & IPC > 1.0.
     p1: list[int] = []
@@ -405,7 +414,7 @@ def build_programs() -> dict[str, tuple[list[int], int]]:
     for r in range(1, 24, 2):
         p1.append(rv.ADD(r, r, r + 1))
     p1.append(rv.ECALL())
-    progs["ilp_wide_retire"] = (p1, 0)
+    progs["ilp_wide_retire"] = (words_to_bytes(p1), 0)
 
     # 2. Intra-group 6-pair RAW / WAW hazards + x0 suppression.
     p2 = [
@@ -423,7 +432,7 @@ def build_programs() -> dict[str, tuple[list[int], int]]:
         rv.ADD(6, 5, 4),
         rv.ECALL(),
     ]
-    progs["raw_waw_intra_group"] = (p2, 0)
+    progs["raw_waw_intra_group"] = (words_to_bytes(p2), 0)
 
     # 3. Exhaustive RV64I 64-bit and 32-bit *W ALU ops (sign extensions & shift boundaries).
     p3 = [
@@ -461,7 +470,7 @@ def build_programs() -> dict[str, tuple[list[int], int]]:
         rv.SRAW(31, 14, 11),
         rv.ECALL(),
     ]
-    progs["alu_64_and_32w"] = (p3, 0)
+    progs["alu_64_and_32w"] = (words_to_bytes(p3), 0)
 
     # 4. Branch mispredict rollback, non-16B targets, JAL/JALR LSB clear, back-to-back branches in same 16B line.
     p4 = [
@@ -504,7 +513,7 @@ def build_programs() -> dict[str, tuple[list[int], int]]:
         rv.ADD(10, 10, 9),            # 0x74
         rv.ECALL(),                   # 0x78
     ]
-    progs["branch_mispredict_rollback"] = (p4, 0)
+    progs["branch_mispredict_rollback"] = (words_to_bytes(p4), 0)
 
     # 5. Load/Store across all byte/half/word/dword widths and offsets + AXI jitter.
     p5 = [
@@ -556,7 +565,7 @@ def build_programs() -> dict[str, tuple[list[int], int]]:
         rv.BNE(21, 0, -16),
         rv.ECALL(),
     ]
-    progs["load_store_memory_loop"] = (p5, 1)  # latency_mode=1 exercises AXI jitter!
+    progs["load_store_memory_loop"] = (words_to_bytes(p5), 1)  # latency_mode=1 exercises AXI jitter!
 
     # 6. Precise ROB-head traps (EBREAK and Illegal instruction with speculative younger ops).
     p6_ebreak = [
@@ -566,7 +575,7 @@ def build_programs() -> dict[str, tuple[list[int], int]]:
         rv.ADDI(1, 0, 999),           # younger op MUST NOT retire!
         rv.ADDI(3, 0, 777),
     ]
-    progs["trap_ebreak_precise"] = (p6_ebreak, 0)
+    progs["trap_ebreak_precise"] = (words_to_bytes(p6_ebreak), 0)
 
     p6_illegal = [
         rv.ADDI(1, 0, 7),
@@ -575,7 +584,7 @@ def build_programs() -> dict[str, tuple[list[int], int]]:
         rv.ADDI(1, 0, 123),           # younger op MUST NOT retire!
         rv.ECALL(),
     ]
-    progs["trap_illegal_precise"] = (p6_illegal, 0)
+    progs["trap_illegal_precise"] = (words_to_bytes(p6_illegal), 0)
 
     # 7. LSU misaligned load/store and out-of-range access fault traps.
     p7_misld = [
@@ -583,42 +592,187 @@ def build_programs() -> dict[str, tuple[list[int], int]]:
         rv.LD(2, 1, 4),               # misaligned LD (cause 4, tval=0x10004)
         rv.ADDI(3, 0, 99),
     ]
-    progs["trap_load_misaligned"] = (p7_misld, 0)
+    progs["trap_load_misaligned"] = (words_to_bytes(p7_misld), 0)
 
     p7_misst = [
         rv.LUI(1, 0x10000),
         rv.SW(1, 1, 2),               # misaligned SW (cause 6, tval=0x10002)
         rv.ADDI(3, 0, 99),
     ]
-    progs["trap_store_misaligned"] = (p7_misst, 0)
+    progs["trap_store_misaligned"] = (words_to_bytes(p7_misst), 0)
 
     p7_acc = [
         rv.LUI(1, 0x200000),          # 2 MiB (beyond 1 MiB region)
         rv.LW(2, 1, 0),               # load access fault (cause 5, tval=0x200000)
         rv.ADDI(3, 0, 99),
     ]
-    progs["trap_load_access_fault"] = (p7_acc, 0)
+    progs["trap_load_access_fault"] = (words_to_bytes(p7_acc), 0)
 
     p7_st_acc = [
         rv.LUI(1, 0x200000),          # 2 MiB (beyond 1 MiB region)
         rv.SW(1, 1, 0),               # store access fault (cause 7, tval=0x200000)
         rv.ADDI(3, 0, 99),
     ]
-    progs["trap_store_access_fault"] = (p7_st_acc, 0)
+    progs["trap_store_access_fault"] = (words_to_bytes(p7_st_acc), 0)
 
-    p7_misbr = [
-        rv.ADDI(1, 0, 0x12),          # misaligned 2-byte target (cause 0, tval=0x12)
-        rv.JALR(2, 1, 0),
-        rv.ADDI(3, 0, 99),
-    ]
-    progs["trap_jalr_misaligned"] = (p7_misbr, 0)
+    # Under RV64C, 2-byte aligned JALR target (0x12) is legal and executes a compressed op cleanly.
+    p7_c_jalr = rvc.pack_mixed_stream([
+        (32, rv.ADDI(1, 0, 0x12)),      # 0x00
+        (32, rv.JALR(2, 1, 0)),         # 0x04 -> jumps to 0x12 (2-byte aligned)
+        (32, rv.ADDI(3, 0, 99)),        # 0x08 wrong-path
+        (32, rv.ADDI(3, 0, 88)),        # 0x0c wrong-path
+        (16, rvc.c_li(4, 15)),          # 0x10 skipped
+        (16, rvc.c_li(8, 21)),          # 0x12 target!
+        (16, rvc.c_add(8, 2)),          # 0x14 x8 = 21 + 8 = 29
+        (16, rvc.c_ebreak()),           # 0x16 trap
+    ])
+    progs["rvc_2byte_jalr_target"] = (p7_c_jalr, 0)
 
     p7_ifault = [
         rv.LUI(1, 0x200000),          # 2 MiB (outside executable memory region)
         rv.JALR(0, 1, 0),             # jump into non-executable address -> fetch access fault (cause 1)
         rv.ADDI(3, 0, 99),
     ]
-    progs["trap_insn_access_fault"] = (p7_ifault, 0)
+    progs["trap_insn_access_fault"] = (words_to_bytes(p7_ifault), 0)
+
+    # 8. Mixed RV64C (16-bit) + RV64I (32-bit) + explicit 16B-line straddling 32-bit instructions (at offset 0x0e, 0x1e).
+    p8_items: list[tuple[int, int]] = [
+        # Bytes 0x00..0x0d (4 + 5*2 = 14 bytes) -> places next 32-bit op at 0x0e (STRADDLES 0x10!)
+        (32, rv.LUI(2, 0x10000)),       # 0x00: x2 (sp) = 0x10000
+        (16, rvc.c_addi16sp(16)),       # 0x04: sp = 0x10010
+        (16, rvc.c_addi4spn(8, 16)),    # 0x06: x8 = sp + 16 = 0x10020
+        (16, rvc.c_li(9, 13)),          # 0x08: x9 = 13
+        (16, rvc.c_li(10, -5)),         # 0x0a: x10 = -5
+        (16, rvc.c_add(9, 10)),         # 0x0c: x9 = 8
+        (32, rv.ADDI(11, 9, 100)),      # 0x0e..0x11: STRADDLES 16B boundary! x11 = 108
+        # Bytes 0x12..0x1d (12 bytes = 6 x 16-bit ops) -> places next 32-bit BNE at 0x1e (STRADDLES 0x20!)
+        (16, rvc.c_slli(11, 2)),        # 0x12: x11 = 432
+        (16, rvc.c_srli(11, 1)),        # 0x14: x11 = 216
+        (16, rvc.c_srai(10, 1)),        # 0x16: x10 = -3
+        (16, rvc.c_andi(11, 0x1f)),     # 0x18: x11 = 24
+        (16, rvc.c_sd(11, 8, 8)),       # 0x1a: mem[x8+8] = 24 (c_sd(rs2, rs1, uimm))
+        (16, rvc.c_ld(12, 8, 8)),       # 0x1c: x12 = 24
+        (32, rv.BNE(12, 0, 8)),         # 0x1e..0x21: STRADDLES 16B boundary! taken -> 0x26
+        (16, rvc.c_li(12, 31)),         # 0x22: wrong-path
+        (16, rvc.c_li(11, 31)),         # 0x24: wrong-path
+        (16, rvc.c_sdsp(12, 8)),        # 0x26: mem[sp+8] = 2
+        (16, rvc.c_ldsp(13, 8)),        # 0x28: x13 = 2
+        (16, rvc.c_addiw(13, -5)),      # 0x2a: x13 = -3
+        (16, rvc.c_addw(13, 9)),        # 0x2c: x13 = 10
+        (16, rvc.c_subw(13, 12)),       # 0x2e: x13 = 8
+        (16, rvc.c_xor(13, 9)),         # 0x30
+        (16, rvc.c_or(13, 11)),         # 0x32
+        (16, rvc.c_and(13, 9)),         # 0x34
+        (16, rvc.c_mv(14, 13)),         # 0x36
+        (16, rvc.c_bnez(14, 4)),        # 0x38: taken -> 0x3c (or not-taken -> 0x3a)
+        (16, rvc.c_nop()),              # 0x3a
+        (16, rvc.c_beqz(14, 4)),        # 0x3c
+        (16, rvc.c_j(4)),               # 0x3e -> 0x42
+        (16, rvc.c_li(14, -1)),         # 0x40 wrong-path
+        (16, rvc.c_ebreak()),           # 0x42 trap
+    ]
+    progs["rvc_mixed_and_16b_straddle"] = (rvc.pack_mixed_stream(p8_items), 1)
+
+    # 9. Illegal 16-bit compressed encoding (0x0000) -> precise trap cause=2, tval=0.
+    p9 = rvc.pack_mixed_stream([
+        (16, rvc.c_li(8, 7)),
+        (16, rvc.c_addi(8, 3)),
+        (16, 0x0000),                   # illegal compressed encoding
+        (16, rvc.c_li(8, 31)),          # younger op MUST NOT retire
+    ])
+    progs["rvc_illegal_precise"] = (p9, 0)
+
+    # 10. BPU TAGE loop + nested RAS call/return chain.
+    p10 = [
+        # 0x00: main loop calling helper 16 times
+        rv.ADDI(5, 0, 16),              # 0x00: loop counter
+        rv.ADDI(6, 0, 0),               # 0x04: accumulator
+        # 0x08: loop body
+        rv.JAL(1, 20),                  # 0x08: call fn_a at 0x1c (RAS push 0x0c)
+        rv.ADDI(5, 5, -1),              # 0x0c
+        rv.BNE(5, 0, -8),               # 0x10: back to 0x08 (trained taken!)
+        rv.ECALL(),                     # 0x14: done
+        rv.NOP(),                       # 0x18
+        # 0x1c: fn_a (calls fn_b)
+        rv.ADDI(10, 1, 0),              # 0x1c: save ra
+        rv.JAL(1, 16),                  # 0x20: call fn_b at 0x30 (RAS push 0x24)
+        rv.ADDI(6, 6, 3),               # 0x24
+        rv.JALR(0, 10, 0),              # 0x28: ret to caller (not x1)
+        rv.NOP(),                       # 0x2c
+        # 0x30: fn_b (returns via x1 -> RAS pop!)
+        rv.ADDI(6, 6, 5),               # 0x30
+        rv.JALR(0, 1, 0),               # 0x34: ret via x1 (RAS pop -> 0x24!)
+    ]
+    progs["bpu_loop_and_ras_calls"] = (words_to_bytes(p10), 0)
+
+    # 11. Out-of-order multi-branch recovery: older branch depends on slow AXI Load while younger branches mispredict first!
+    p11 = [
+        # 0x00
+        rv.LUI(1, 0x10000),             # 0x00
+        rv.ADDI(2, 0, 1),               # 0x04
+        rv.SD(1, 2, 0),                 # 0x08: store 1 to mem[0x10000]
+        rv.ADDI(3, 0, 5),               # 0x0c
+        # 0x10: slow load feeding OLDER branch A, immediately followed by ready YOUNGER branches B & C!
+        rv.LD(4, 1, 0),                 # 0x10: slow AXI load -> x4 = 1
+        rv.BEQ(4, 2, 24),               # 0x14: OLDER branch A (waits on Load x4; will resolve TAKEN -> 0x2c!)
+        rv.ADDI(7, 0, 10),              # 0x18: speculative behind A
+        rv.BNE(3, 0, 12),               # 0x1c: YOUNGER branch B (operands READY immediately -> resolves & mispredicts BEFORE A!)
+        # 0x20
+        rv.ADDI(7, 0, 999),             # 0x20: wrong-path behind B
+        rv.ADDI(3, 0, 888),             # 0x24: wrong-path behind B
+        rv.ADDI(7, 7, 1),               # 0x28: B's target (ALSO wrong-path behind A! Must be squashed when A resolves!)
+        # 0x2c: A's true target!
+        rv.ADD(8, 4, 3),                # 0x2c: x8 = 1 + 5 = 6 (x7 MUST remain 0!)
+        rv.ADD(9, 8, 7),                # 0x30: x9 = 6 + 0 = 6
+        rv.ECALL(),                     # 0x34
+    ]
+    progs["ooo_nested_branch_recovery"] = (words_to_bytes(p11), 1)
+
+    # 12. Deterministic constrained-random RV64IC torture stream (ALU, RVC, forward branches, loads/stores, AXI jitter).
+    rng = random.Random(20261217)
+    p12_items: list[tuple[int, int]] = [
+        (32, rv.LUI(2, 0x10000)),       # sp = 0x10000 (safe data RAM base)
+        (32, rv.ADDI(8, 2, 64)),        # x8 = 0x10040 (compressed base reg)
+    ]
+    for r in range(9, 16):
+        p12_items.append((16, rvc.c_li(r, rng.randint(-16, 15))))
+    for r in range(16, 24):
+        p12_items.append((32, rv.ADDI(r, 0, rng.randint(-200, 200))))
+    for _ in range(160):
+        kind = rng.randrange(10)
+        d = rng.randint(9, 15)
+        s = rng.randint(9, 15)
+        r1 = rng.randint(9, 23)
+        r2 = rng.randint(9, 23)
+        rd = rng.randint(9, 23)
+        if kind == 0:
+            p12_items.append((16, rvc.c_add(d, s)))
+        elif kind == 1:
+            p12_items.append((16, rvc.c_sub(d, s)))
+        elif kind == 2:
+            p12_items.append((16, rvc.c_xor(d, s)))
+        elif kind == 3:
+            p12_items.append((16, rvc.c_addiw(d, rng.randint(-16, 15))))
+        elif kind == 4:
+            p12_items.append((16, rvc.c_slli(d, rng.randint(1, 7))))
+        elif kind == 5:
+            off = rng.choice([0, 8, 16, 24])
+            p12_items.append((16, rvc.c_sd(s, 8, off)))
+        elif kind == 6:
+            off = rng.choice([0, 8, 16, 24])
+            p12_items.append((16, rvc.c_ld(d, 8, off)))
+        elif kind == 7:
+            # Forward branch skipping 1 compressed op (offset = 4 bytes)
+            br = rvc.c_beqz(d, 4) if rng.randrange(2) == 0 else rvc.c_bnez(d, 4)
+            p12_items.append((16, br))
+            p12_items.append((16, rvc.c_addi(s, rng.randint(-8, 7))))
+        elif kind == 8:
+            op = rng.choice([rv.ADD, rv.SUB, rv.XOR, rv.OR, rv.AND, rv.ADDW, rv.SUBW])
+            p12_items.append((32, op(rd, r1, r2)))
+        else:
+            p12_items.append((32, rv.ADDI(rd, r1, rng.randint(-100, 100))))
+    p12_items.append((32, rv.ECALL()))
+    progs["random_ooo_rv64ic_stress"] = (rvc.pack_mixed_stream(p12_items), 1)
 
     return progs
 
@@ -707,13 +861,10 @@ def main() -> int:
         sample_dut_trace: list[dict] | None = None
         sample_ref_trace: list[rv.CommitEvent] | None = None
 
-        for name, (words, lat_mode) in progs.items():
+        for name, (prog_bytes, lat_mode) in progs.items():
             bin_path = work / f"{name}.bin"
             trace_path = work / f"{name}.jsonl"
-            buf = bytearray(len(words) * 4)
-            for i, w in enumerate(words):
-                buf[i * 4:(i + 1) * 4] = int(w & rv.MASK32).to_bytes(4, "little")
-            bin_path.write_bytes(buf)
+            bin_path.write_bytes(prog_bytes)
 
             ts = time.monotonic()
             proc = subprocess.run(
@@ -726,8 +877,8 @@ def main() -> int:
             stats = json.loads(proc.stdout.strip().splitlines()[-1])
 
             tc = time.monotonic()
-            model = rv.Rv64iModel()
-            model.load_words(0, words)
+            model = rv.Rv64iModel(enable_c=True)
+            model.load_bytes(0, prog_bytes)
             ref_events = model.run_until_trap()
             dut_events = [json.loads(line) for line in trace_path.read_text().splitlines() if line.strip()]
             compare_traces(name, dut_events, ref_events)
@@ -738,6 +889,10 @@ def main() -> int:
                 assert stats["ipc"] > 1.0, f"Expected IPC > 1.0 on ILP benchmark, got {stats['ipc']}"
                 sample_dut_trace = dut_events
                 sample_ref_trace = ref_events
+            elif name == "rvc_mixed_and_16b_straddle":
+                assert ref_events[-1].cause == 3 and len(ref_events) >= 25, "rvc_mixed_and_16b_straddle trapped early"
+            elif name == "random_ooo_rv64ic_stress":
+                assert ref_events[-1].cause == 11 and len(ref_events) >= 150, "random_ooo_rv64ic_stress trapped early"
 
             case_rec = {
                 "name": name,

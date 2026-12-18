@@ -47,31 +47,39 @@ object DitDahA3Op:
   val CauseStoreAccessFault    = 7
   val CauseEcallM              = 11
 
-class DecodedUop extends Bundle:
-  val valid       = Aligned(Bool())
-  val pc          = Aligned(UInt(64))
-  val insn        = Aligned(UInt(32))
-  val execUnit    = Aligned(UInt(2))
-  val aluOp       = Aligned(UInt(4))
-  val isWord      = Aligned(Bool())
-  val useImm      = Aligned(Bool())
-  val brOp        = Aligned(UInt(3))
-  val isBranch    = Aligned(Bool())
-  val isLoad      = Aligned(Bool())
-  val isStore     = Aligned(Bool())
-  val memSize     = Aligned(UInt(2))
-  val memUnsigned = Aligned(Bool())
-  val isSys       = Aligned(Bool())
-  val rs1         = Aligned(UInt(5))
-  val rs2         = Aligned(UInt(5))
-  val rd          = Aligned(UInt(5))
-  val usesRs1     = Aligned(Bool())
-  val usesRs2     = Aligned(Bool())
-  val writesRd    = Aligned(Bool())
-  val imm         = Aligned(UInt(64))
-  val trap        = Aligned(Bool())
-  val trapCause   = Aligned(UInt(4))
-  val trapTval    = Aligned(UInt(64))
+class DecodedUop(ftqPtrBits: Int = 5) extends Bundle:
+  val valid        = Aligned(Bool())
+  val pc           = Aligned(UInt(64))
+  val insn         = Aligned(UInt(32))
+  val insnLen2     = Aligned(Bool())
+  val execUnit     = Aligned(UInt(2))
+  val aluOp        = Aligned(UInt(4))
+  val isWord       = Aligned(Bool())
+  val useImm       = Aligned(Bool())
+  val brOp         = Aligned(UInt(3))
+  val isBranch     = Aligned(Bool())
+  val isCondBranch = Aligned(Bool())
+  val isCall       = Aligned(Bool())
+  val isRet        = Aligned(Bool())
+  val predTaken    = Aligned(Bool())
+  val predTarget   = Aligned(UInt(64))
+  val ftqPtr       = Aligned(UInt(ftqPtrBits))
+  val ftqEnd       = Aligned(Bool())
+  val isLoad       = Aligned(Bool())
+  val isStore      = Aligned(Bool())
+  val memSize      = Aligned(UInt(2))
+  val memUnsigned  = Aligned(Bool())
+  val isSys        = Aligned(Bool())
+  val rs1          = Aligned(UInt(5))
+  val rs2          = Aligned(UInt(5))
+  val rd           = Aligned(UInt(5))
+  val usesRs1      = Aligned(Bool())
+  val usesRs2      = Aligned(Bool())
+  val writesRd     = Aligned(Bool())
+  val imm          = Aligned(UInt(64))
+  val trap         = Aligned(Bool())
+  val trapCause    = Aligned(UInt(4))
+  val trapTval     = Aligned(UInt(64))
 
 object DitDahA3Decode:
   private def signExtend(raw: Referable[Bits], signBit: Referable[Bool], padBits: Int)(using
@@ -81,7 +89,15 @@ object DitDahA3Decode:
     val pad  = signBit.?(ones, 0.B(padBits))
     (pad ## raw).asUInt
 
-  def decode(valid: Referable[Bool], pc: Referable[UInt], insn: Referable[UInt], fetchFault: Referable[Bool])(using
+  def decode(
+    valid: Referable[Bool],
+    pc: Referable[UInt],
+    insn: Referable[UInt],
+    fetchFault: Referable[Bool],
+    rawInsn: Option[Referable[UInt]] = None,
+    insnLen2: Option[Referable[Bool]] = None,
+    ftqPtrBits: Int = 5
+  )(using
     Arena, Context, Block, InstanceContext
   ): Referable[DecodedUop] =
     val b      = insn.asBits
@@ -167,10 +183,11 @@ object DitDahA3Decode:
     when(isJalr) { brFromF3 := DitDahA3Op.BrJalr.U(3) }
     when(isJal)  { brFromF3 := DitDahA3Op.BrJal.U(3) }
 
-    val uop = Wire(new DecodedUop)
-    uop.valid := valid
-    uop.pc    := pc
-    uop.insn  := insn
+    val uop = Wire(new DecodedUop(ftqPtrBits))
+    uop.valid    := valid
+    uop.pc       := pc
+    uop.insn     := fetchFault.?(0.U(32), rawInsn.getOrElse(insn))
+    uop.insnLen2 := fetchFault.?(false.B, insnLen2.getOrElse(false.B))
 
     uop.execUnit := DitDahA3Op.UnitAlu.U(2)
     when(isLoad | isStore) { uop.execUnit := DitDahA3Op.UnitLsu.U(2) }
@@ -180,9 +197,18 @@ object DitDahA3Decode:
     uop.aluOp := isLui.?(DitDahA3Op.AluCopyB.U(4), isAuipc.?(DitDahA3Op.AluAddPc.U(4), aluFromF3))
     uop.isWord := isOpImm32 | isOp32
     uop.useImm := isLui | isAuipc | isOpImm | isOpImm32
-    uop.brOp := brFromF3
-    uop.isBranch := !isTrap & (isJal | isJalr | isBranch)
-    uop.isLoad   := !isTrap & isLoad
+    val rdIsLink  = (rd === 1.U(5)) | (rd === 5.U(5))
+    val rs1IsLink = (rs1 === 1.U(5)) | (rs1 === 5.U(5))
+    uop.brOp         := brFromF3
+    uop.isBranch     := !isTrap & (isJal | isJalr | isBranch)
+    uop.isCondBranch := !isTrap & isBranch
+    uop.isCall       := !isTrap & (isJal | isJalr) & rdIsLink
+    uop.isRet        := !isTrap & isJalr & rs1IsLink & (!rdIsLink | (rd =/= rs1))
+    uop.predTaken    := false.B
+    uop.predTarget   := 0.U(64)
+    uop.ftqPtr       := 0.U(ftqPtrBits)
+    uop.ftqEnd       := false.B
+    uop.isLoad       := !isTrap & isLoad
     uop.isStore  := !isTrap & isStore
     uop.memSize  := funct3.bits(1, 0).asUInt
     uop.memUnsigned := funct3.bit(2)
@@ -213,5 +239,6 @@ object DitDahA3Decode:
         isEbreak.?(DitDahA3Op.CauseBreakpoint.U(4), DitDahA3Op.CauseIllegalInsn.U(4))
       )
     )
-    uop.trapTval := fetchFault.?(pc, isIllegal.?((0.B(32) ## insn.asBits).asUInt, 0.U(64)))
+    val reportedInsn = rawInsn.getOrElse(insn)
+    uop.trapTval := fetchFault.?(pc, isIllegal.?((0.B(32) ## reportedInsn.asBits).asUInt, 0.U(64)))
     uop

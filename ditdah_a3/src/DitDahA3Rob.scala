@@ -12,6 +12,8 @@ class RobAllocEntry(physBits: Int) extends Bundle:
   val done        = Aligned(Bool())
   val pc          = Aligned(UInt(64))
   val insn        = Aligned(UInt(32))
+  val insnLen2    = Aligned(Bool())
+  val ftqEnd      = Aligned(Bool())
   val rd          = Aligned(UInt(5))
   val writesRd    = Aligned(Bool())
   val pdst        = Aligned(UInt(physBits))
@@ -50,6 +52,7 @@ class RobRetireEntry(physBits: Int) extends Bundle:
   val pc        = Aligned(UInt(64))
   val insn      = Aligned(UInt(32))
   val nextPc    = Aligned(UInt(64))
+  val ftqEnd    = Aligned(Bool())
   val rd        = Aligned(UInt(5))
   val writesRd  = Aligned(Bool())
   val pdst      = Aligned(UInt(physBits))
@@ -124,6 +127,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val pcArr       = Seq.fill(depth)(RegInit(0.U(64)))
     val insnArr     = Seq.fill(depth)(RegInit(0.U(32)))
     val nextPcArr   = Seq.fill(depth)(RegInit(0.U(64)))
+    val ftqEndArr   = Seq.fill(depth)(RegInit(false.B))
     val rdArr       = Seq.fill(depth)(RegInit(0.U(5)))
     val writesRdArr = Seq.fill(depth)(RegInit(false.B))
     val pdstArr     = Seq.fill(depth)(RegInit(0.U(physB)))
@@ -197,15 +201,16 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     // 4-wide in-order retirement (traps always retire solely on lane 0).
     val lanePtrs = Seq.tabulate(4)(i => (head + i.U(pb)).asBits.bits(pb - 1, 0).asUInt)
     val laneIdxs = lanePtrs.map(_.asBits.bits(ib - 1, 0).asUInt)
-    val laneDone = laneIdxs.map(readBool(doneArr, _))
-    val laneTrap = laneIdxs.map(readBool(trapArr, _))
-    val laneMemV = laneIdxs.map(readBool(memValArr, _))
+    val laneDone   = laneIdxs.map(readBool(doneArr, _))
+    val laneTrap   = laneIdxs.map(readBool(trapArr, _))
+    val laneMemV   = laneIdxs.map(readBool(memValArr, _))
+    val laneFtqEnd = laneIdxs.map(readBool(ftqEndArr, _))
 
     val laneCanRet = new Array[Referable[Bool]](4)
     laneCanRet(0) = (usedCount > 0.U(pb)) & laneDone(0)
     for i <- 1 until 4 do
-      // Keep traps strictly on lane 0 and avoid double mem trace in one cycle.
-      laneCanRet(i) = laneCanRet(i - 1) & !laneTrap(0) & (usedCount > i.U(pb)) &
+      // Keep traps strictly on lane 0, avoid double mem trace, and retire at most one FTQ block per cycle.
+      laneCanRet(i) = laneCanRet(i - 1) & !laneTrap(0) & !laneFtqEnd(i - 1) & (usedCount > i.U(pb)) &
         laneDone(i) & !laneTrap(i) & !laneMemV(i)
 
     for i <- 0 until 4 do
@@ -214,6 +219,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       io.retire(i).pc        := readUInt(pcArr, idx, 64)
       io.retire(i).insn      := readUInt(insnArr, idx, 32)
       io.retire(i).nextPc    := readUInt(nextPcArr, idx, 64)
+      io.retire(i).ftqEnd    := readBool(ftqEndArr, idx)
       io.retire(i).rd        := readUInt(rdArr, idx, 5)
       io.retire(i).writesRd  := readBool(writesRdArr, idx) & !laneTrap(i)
       io.retire(i).pdst      := readUInt(pdstArr, idx, physB)
@@ -250,7 +256,8 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           doneArr(e)     := io.alloc(i).done
           pcArr(e)       := io.alloc(i).pc
           insnArr(e)     := io.alloc(i).insn
-          nextPcArr(e)   := (io.alloc(i).pc + 4.U(64)).asBits.bits(63, 0).asUInt
+          nextPcArr(e)   := (io.alloc(i).pc + io.alloc(i).insnLen2.?(2.U(64), 4.U(64))).asBits.bits(63, 0).asUInt
+          ftqEndArr(e)   := io.alloc(i).ftqEnd
           rdArr(e)       := io.alloc(i).rd
           writesRdArr(e) := io.alloc(i).writesRd
           pdstArr(e)     := io.alloc(i).pdst
@@ -274,6 +281,10 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           memMaskArr(e)  := 0.U(8)
           memDataArr(e)  := 0.U(64)
         }
+      val squashHit = !retireTrap & io.branchSquash & (io.squashRobPtr.asBits.bits(ib - 1, 0).asUInt === eU)
+      when(squashHit) {
+        ftqEndArr(e) := true.B
+      }
       for w <- 0 until 4 do
         val wbHit = !retireTrap & io.wb(w).valid & (io.wb(w).robPtr.asBits.bits(ib - 1, 0).asUInt === eU)
         when(wbHit) {

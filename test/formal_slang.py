@@ -24,6 +24,11 @@ FORMAL_UNIT_CONFIG = {
     "robEntries": 8,
     "intIqEntries": 4,
     "branchCheckpoints": 2,
+    "enableC": True,
+    "btbEntries": 8,
+    "tageEntries": 8,
+    "rasEntries": 4,
+    "ftqEntries": 4,
     "physicalAddressBits": 48,
     "virtualAddressBits": 0,
     "axiDataBits": 128,
@@ -37,6 +42,8 @@ FORMAL_UNIT_CONFIG = {
 }
 
 UNITS = [
+    ("DitDahA3Bpu", 16, "ras_count_in_range"),
+    ("DitDahA3Ftq", 16, "used_count_in_range"),
     ("DitDahA3Prf", 12, "prf_p0_zero"),
     ("DitDahA3Rob", 20, "rob_count_bounded"),
     ("DitDahA3IssueQueue", 20, "iq_count_bounded"),

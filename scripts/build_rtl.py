@@ -18,6 +18,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 TOP_GENERATORS = {
     "DitDahA3": "DitDahA3Module",
+    "DitDahA3Bpu": "DitDahA3Bpu",
+    "DitDahA3Ftq": "DitDahA3Ftq",
     "DitDahA3Rename": "DitDahA3Rename",
     "DitDahA3Rob": "DitDahA3Rob",
     "DitDahA3IssueQueue": "DitDahA3IssueQueue",

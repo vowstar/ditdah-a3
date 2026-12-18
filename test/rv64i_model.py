@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import rvc_helpers as rvc
+
 MASK64 = (1 << 64) - 1
 MASK32 = (1 << 32) - 1
 
@@ -149,13 +151,14 @@ class CommitEvent:
 
 
 class Rv64iModel:
-    """Cycle-independent RV64I reference model matching DitDah-A3 bare-memory contract."""
+    """Cycle-independent RV64IC reference model matching DitDah-A3 bare-memory contract."""
 
-    def __init__(self, mem_size: int = 1048576, reset_vector: int = 0) -> None:
+    def __init__(self, mem_size: int = 1048576, reset_vector: int = 0, enable_c: bool = True) -> None:
         self.mem_size = mem_size
         self.mem = bytearray(mem_size)
         self.regs = [0] * 32
         self.pc = reset_vector
+        self.enable_c = enable_c
         self.order = 0
         self.trapped = False
 
@@ -163,6 +166,9 @@ class Rv64iModel:
         for i, w in enumerate(words):
             addr = base + i * 4
             self.mem[addr:addr + 4] = int(w & MASK32).to_bytes(4, "little")
+
+    def load_bytes(self, base: int, data: bytes) -> None:
+        self.mem[base:base + len(data)] = data
 
     def _in_range(self, addr: int, nbytes: int) -> bool:
         return addr >= 0 and addr + nbytes <= self.mem_size
@@ -176,13 +182,36 @@ class Rv64iModel:
     def step(self) -> CommitEvent:
         assert not self.trapped, "Model stepped after trap"
         pc = self.pc
-        if not self._in_range(pc, 4):
+        if not self._in_range(pc, 2):
             self.trapped = True
             ev = CommitEvent(self.order, pc, 0, u64(pc + 4), 0, 0, 0, 1, 1, pc, 0, 0, 0, 0, 0)
             self.order += 1
             return ev
 
-        insn = self._read_bytes(pc, 4)
+        lo16 = self._read_bytes(pc, 2)
+        is_c = self.enable_c and ((lo16 & 0x3) != 0x3)
+        if is_c:
+            raw_insn = lo16
+            step_bytes = 2
+            c_ok, insn = rvc.expand_rvc(lo16)
+            # RISC-V C.LUI with rd=0 and nzimm!=0 is a legal HINT (LUI x0, imm).
+            if not c_ok and (lo16 & 0x3) == 1 and ((lo16 >> 13) & 0x7) == 3 and ((lo16 >> 7) & 0x1F) == 0:
+                nzimm = (((lo16 >> 12) & 1) << 5) | ((lo16 >> 2) & 0x1F)
+                if nzimm != 0:
+                    c_ok = True
+                    insn = LUI(0, sext(nzimm, 6) << 12)
+            if not c_ok:
+                insn = 0
+        else:
+            step_bytes = 4
+            if not self._in_range(pc, 4):
+                self.trapped = True
+                ev = CommitEvent(self.order, pc, 0, u64(pc + 4), 0, 0, 0, 1, 1, pc, 0, 0, 0, 0, 0)
+                self.order += 1
+                return ev
+            raw_insn = self._read_bytes(pc, 4)
+            insn = raw_insn
+
         opcode = insn & 0x7F
         rd = (insn >> 7) & 0x1F
         f3 = (insn >> 12) & 0x7
@@ -199,7 +228,8 @@ class Rv64iModel:
 
         v1 = self.regs[rs1]
         v2 = self.regs[rs2]
-        next_pc = u64(pc + 4)
+        next_pc = u64(pc + step_bytes)
+        align_mask = 1 if self.enable_c else 3
         rd_write = 0
         val = 0
         trap = 0
@@ -217,16 +247,16 @@ class Rv64iModel:
             rd_write, val = (1 if rd else 0), u64(pc + imm_u)
         elif opcode == 0x6F:  # JAL
             tgt = u64(pc + imm_j)
-            if tgt & 3:
+            if tgt & align_mask:
                 trap, cause, tval, next_pc = 1, 0, tgt, tgt
             else:
-                rd_write, val, next_pc = (1 if rd else 0), u64(pc + 4), tgt
+                rd_write, val, next_pc = (1 if rd else 0), u64(pc + step_bytes), tgt
         elif opcode == 0x67 and f3 == 0:  # JALR
             tgt = u64((v1 + imm_i) & ~1)
-            if tgt & 3:
+            if tgt & align_mask:
                 trap, cause, tval, next_pc = 1, 0, tgt, tgt
             else:
-                rd_write, val, next_pc = (1 if rd else 0), u64(pc + 4), tgt
+                rd_write, val, next_pc = (1 if rd else 0), u64(pc + step_bytes), tgt
         elif opcode == 0x63 and f3 in (0, 1, 4, 5, 6, 7):  # BRANCH
             taken = {
                 0: v1 == v2,
@@ -238,7 +268,7 @@ class Rv64iModel:
             }[f3]
             if taken:
                 tgt = u64(pc + imm_b)
-                if tgt & 3:
+                if tgt & align_mask:
                     trap, cause, tval, next_pc = 1, 0, tgt, tgt
                 else:
                     next_pc = tgt
@@ -310,7 +340,7 @@ class Rv64iModel:
         elif insn == 0x00100073:  # EBREAK
             trap, cause, tval = 1, 3, 0
         else:
-            trap, cause, tval = 1, 2, insn
+            trap, cause, tval = 1, 2, raw_insn
 
         if rd_write:
             self.regs[rd] = val
@@ -326,7 +356,7 @@ class Rv64iModel:
         ev = CommitEvent(
             order=self.order,
             pc=pc,
-            insn=insn,
+            insn=raw_insn,
             next_pc=next_pc,
             rd=rd if (rd_write and not trap) else 0,
             rd_write=rd_write,

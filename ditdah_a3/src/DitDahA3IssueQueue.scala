@@ -7,20 +7,28 @@ import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 
-class IqEntryPayload(physBits: Int, robPtrBits: Int) extends Bundle:
-  val robPtr   = Aligned(UInt(robPtrBits))
-  val pc       = Aligned(UInt(64))
-  val aluOp    = Aligned(UInt(4))
-  val isWord   = Aligned(Bool())
-  val useImm   = Aligned(Bool())
-  val brOp     = Aligned(UInt(3))
-  val prs1     = Aligned(UInt(physBits))
-  val prs2     = Aligned(UInt(physBits))
-  val rdy1     = Aligned(Bool())
-  val rdy2     = Aligned(Bool())
-  val pdst     = Aligned(UInt(physBits))
-  val writesRd = Aligned(Bool())
-  val imm      = Aligned(UInt(64))
+class IqEntryPayload(physBits: Int, robPtrBits: Int, ckptIdxBits: Int, ftqPtrBits: Int) extends Bundle:
+  val robPtr       = Aligned(UInt(robPtrBits))
+  val pc           = Aligned(UInt(64))
+  val insnLen2     = Aligned(Bool())
+  val aluOp        = Aligned(UInt(4))
+  val isWord       = Aligned(Bool())
+  val useImm       = Aligned(Bool())
+  val brOp         = Aligned(UInt(3))
+  val isCondBranch = Aligned(Bool())
+  val isCall       = Aligned(Bool())
+  val isRet        = Aligned(Bool())
+  val predTaken    = Aligned(Bool())
+  val predTarget   = Aligned(UInt(64))
+  val ckptId       = Aligned(UInt(ckptIdxBits))
+  val ftqPtr       = Aligned(UInt(ftqPtrBits))
+  val prs1         = Aligned(UInt(physBits))
+  val prs2         = Aligned(UInt(physBits))
+  val rdy1         = Aligned(Bool())
+  val rdy2         = Aligned(Bool())
+  val pdst         = Aligned(UInt(physBits))
+  val writesRd     = Aligned(Bool())
+  val imm          = Aligned(UInt(64))
 
 class CdbWakeupPort(physBits: Int) extends Bundle:
   val valid = Aligned(Bool())
@@ -33,7 +41,7 @@ class DitDahA3IssueQueueIO(parameter: DitDahA3Parameter) extends HWBundle(parame
   val inOrderOnly = Flipped(Bool())
 
   val enqValid = Flipped(Vec(2, Bool()))
-  val enqBits  = Flipped(Vec(2, new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits)))
+  val enqBits  = Flipped(Vec(2, new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits)))
   val enqFire  = Flipped(Bool())
   val canEnq   = Aligned(Bool())
 
@@ -44,7 +52,7 @@ class DitDahA3IssueQueueIO(parameter: DitDahA3Parameter) extends HWBundle(parame
   val robHead      = Flipped(UInt(parameter.robPtrBits))
   val squashRobPtr = Flipped(UInt(parameter.robPtrBits))
 
-  val issue = Aligned(new Decoupled(new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits)))
+  val issue = Aligned(new Decoupled(new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits)))
 
 @generator
 object DitDahA3IssueQueue
@@ -59,11 +67,13 @@ object DitDahA3IssueQueue
     val depth = parameter.intIqEntries
     val pb    = parameter.physRegBits
     val rpb   = parameter.robPtrBits
+    val cb    = parameter.ckptIdxBits
+    val fb    = parameter.ftqPtrBits
     val cntB  = 32 - Integer.numberOfLeadingZeros(depth)
     val idxB  = math.max(1, 32 - Integer.numberOfLeadingZeros(depth - 1))
 
     val validArr = Seq.fill(depth)(RegInit(false.B))
-    val payload  = Seq.fill(depth)(Reg(new IqEntryPayload(pb, rpb)))
+    val payload  = Seq.fill(depth)(Reg(new IqEntryPayload(pb, rpb, cb, fb)))
     val count    = RegInit(0.U(cntB))
 
     def cdbHit(preg: Referable[UInt])(using org.llvm.mlir.scalalib.capi.ir.Block): Referable[Bool] =
@@ -94,7 +104,7 @@ object DitDahA3IssueQueue
       }
 
     io.issue.valid := selValid & !io.flush & !io.branchSquash
-    val selBits = Wire(new IqEntryPayload(pb, rpb))
+    val selBits = Wire(new IqEntryPayload(pb, rpb, cb, fb))
     selBits :<= payload(0)
     for i <- 0 until depth do
       when(selIdx === i.U(idxB)) { selBits :<= payload(i) }
@@ -105,7 +115,7 @@ object DitDahA3IssueQueue
 
     // Compact up to 2 incoming enqueues with same-cycle CDB wakeup snooping.
     def snoopEntry(in: Referable[IqEntryPayload]): Referable[IqEntryPayload] =
-      val out = Wire(new IqEntryPayload(pb, rpb))
+      val out = Wire(new IqEntryPayload(pb, rpb, cb, fb))
       out :<= in
       out.rdy1 := in.rdy1 | (in.prs1 === 0.U(pb)) | cdbHit(in.prs1)
       out.rdy2 := in.rdy2 | (in.prs2 === 0.U(pb)) | cdbHit(in.prs2)
@@ -113,7 +123,7 @@ object DitDahA3IssueQueue
 
     val enq0Snooped = snoopEntry(io.enqBits(0))
     val enq1Snooped = snoopEntry(io.enqBits(1))
-    val pack0 = Wire(new IqEntryPayload(pb, rpb))
+    val pack0 = Wire(new IqEntryPayload(pb, rpb, cb, fb))
     pack0 :<= io.enqValid(0).?(enq0Snooped, enq1Snooped)
     val pack1 = enq1Snooped
 

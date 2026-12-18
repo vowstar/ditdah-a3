@@ -61,6 +61,11 @@ case class DitDahA3Parameter(
   robEntries: Int = 32,
   intIqEntries: Int = 8,
   branchCheckpoints: Int = 4,
+  enableC: Boolean = true,
+  btbEntries: Int = 64,
+  tageEntries: Int = 64,
+  rasEntries: Int = 8,
+  ftqEntries: Int = 16,
   physicalAddressBits: Int = 48,
   virtualAddressBits: Int = 0,
   axiDataBits: Int = 128,
@@ -87,6 +92,10 @@ case class DitDahA3Parameter(
   require(Set(8, 32, 64, 128).contains(robEntries), "robEntries must be 8 (formal), 32, 64, or 128")
   require(Set(4, 8, 12, 16, 24).contains(intIqEntries), "intIqEntries must be 4, 8, 12, 16, or 24")
   require(Set(1, 2, 4, 8).contains(branchCheckpoints), "branchCheckpoints must be 1, 2, 4, or 8")
+  require(Set(8, 16, 32, 64, 128, 256).contains(btbEntries), "btbEntries must be a power of two between 8 and 256")
+  require(Set(8, 16, 32, 64, 128, 256).contains(tageEntries), "tageEntries must be a power of two between 8 and 256")
+  require(Set(4, 8, 16).contains(rasEntries), "rasEntries must be 4, 8, or 16")
+  require(Set(4, 8, 16, 32).contains(ftqEntries), "ftqEntries must be 4, 8, 16, or 32")
   require(physicalAddressBits >= 32 && physicalAddressBits <= 56, "physicalAddressBits must be between 32 and 56")
   require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must be 0, 39, or 48")
   require(Set(64, 128, 256).contains(axiDataBits), "axiDataBits must be 64, 128, or 256")
@@ -102,7 +111,8 @@ case class DitDahA3Parameter(
   require(externalChiMode == "None" || chiInterconnect, "externalChiMode requires chiInterconnect")
   require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits),
     "resetVector must fit physicalAddressBits")
-  require((resetVector & 3) == 0, "resetVector must be 4-byte aligned")
+  require((resetVector & (if enableC then 1 else 3)) == 0,
+    "resetVector must match instruction alignment")
   require(memoryRegions.nonEmpty, "memoryRegions must not be empty")
   memoryRegions.foreach(r =>
     require(r.base + r.size <= (BigInt(1) << physicalAddressBits), "Memory region exceeds physicalAddressBits")
@@ -118,7 +128,13 @@ case class DitDahA3Parameter(
   def robIdxBits: Int = 32 - Integer.numberOfLeadingZeros(robEntries - 1)
   def robPtrBits: Int = robIdxBits + 1
   def ckptIdxBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(branchCheckpoints - 1))
-  def axiIdBits: Int = 2
+  def btbIdxBits: Int  = 32 - Integer.numberOfLeadingZeros(btbEntries - 1)
+  def tageIdxBits: Int = 32 - Integer.numberOfLeadingZeros(tageEntries - 1)
+  def rasIdxBits: Int  = 32 - Integer.numberOfLeadingZeros(rasEntries - 1)
+  def ftqIdxBits: Int  = 32 - Integer.numberOfLeadingZeros(ftqEntries - 1)
+  def ftqPtrBits: Int  = ftqIdxBits + 1
+  val ghrBits: Int     = 12
+  def axiIdBits: Int   = 2
 
   def validateRtl(): Unit =
     require(hartCount == 1, "Current RTL baseline supports hartCount == 1")
@@ -143,6 +159,11 @@ object DitDahA3Parameter:
     robEntries = 8,
     intIqEntries = 4,
     branchCheckpoints = 2,
+    enableC = true,
+    btbEntries = 8,
+    tageEntries = 8,
+    rasEntries = 4,
+    ftqEntries = 4,
     enableFormalLayers = true
   )
 
@@ -162,6 +183,11 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "robEntries" -> writeJs(p.robEntries),
       "intIqEntries" -> writeJs(p.intIqEntries),
       "branchCheckpoints" -> writeJs(p.branchCheckpoints),
+      "enableC" -> writeJs(p.enableC),
+      "btbEntries" -> writeJs(p.btbEntries),
+      "tageEntries" -> writeJs(p.tageEntries),
+      "rasEntries" -> writeJs(p.rasEntries),
+      "ftqEntries" -> writeJs(p.ftqEntries),
       "physicalAddressBits" -> writeJs(p.physicalAddressBits),
       "virtualAddressBits" -> writeJs(p.virtualAddressBits),
       "axiDataBits" -> writeJs(p.axiDataBits),
@@ -192,6 +218,11 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         robEntries = get("robEntries", d.robEntries),
         intIqEntries = get("intIqEntries", d.intIqEntries),
         branchCheckpoints = get("branchCheckpoints", d.branchCheckpoints),
+        enableC = get("enableC", d.enableC),
+        btbEntries = get("btbEntries", d.btbEntries),
+        tageEntries = get("tageEntries", d.tageEntries),
+        rasEntries = get("rasEntries", d.rasEntries),
+        ftqEntries = get("ftqEntries", d.ftqEntries),
         physicalAddressBits = get("physicalAddressBits", d.physicalAddressBits),
         virtualAddressBits = get("virtualAddressBits", d.virtualAddressBits),
         axiDataBits = get("axiDataBits", d.axiDataBits),
