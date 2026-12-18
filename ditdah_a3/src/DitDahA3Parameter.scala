@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+package com.vowstar.ditdah.a3
+
+import me.jiuyang.zaozi.Parameter
+
+case class MemoryRegion(
+  base: BigInt = BigInt(0),
+  size: BigInt = BigInt(65536),
+  readable: Boolean = true,
+  writable: Boolean = true,
+  executable: Boolean = true,
+  device: Boolean = false,
+  atomic: Boolean = false,
+  dataCacheable: Boolean = false
+):
+  require(base >= 0 && (base & 7) == 0, "Memory region base must be non-negative and 8-byte aligned")
+  require(size > 0 && (size & 7) == 0, "Memory region size must be positive and 8-byte aligned")
+  require(!device || (!executable && !atomic && !dataCacheable), "Device memory must not be executable, atomic, or data-cacheable")
+  require(!atomic || (readable && writable), "Atomic memory must be readable and writable")
+
+given upickle.default.ReadWriter[MemoryRegion] =
+  import DitDahA3Config.readBigInt
+  import upickle.default.{read, writeJs}
+  upickle.default.readwriter[ujson.Value].bimap[MemoryRegion](
+    r => ujson.Obj(
+      "base" -> ujson.Str(r.base.toString),
+      "size" -> ujson.Str(r.size.toString),
+      "readable" -> writeJs(r.readable),
+      "writable" -> writeJs(r.writable),
+      "executable" -> writeJs(r.executable),
+      "device" -> writeJs(r.device),
+      "atomic" -> writeJs(r.atomic),
+      "dataCacheable" -> writeJs(r.dataCacheable)
+    ),
+    v =>
+      val o = v.obj
+      val d = MemoryRegion()
+      def get[T: upickle.default.Reader](k: String, default: T): T = o.get(k).map(read[T](_)).getOrElse(default)
+      MemoryRegion(
+        base = o.get("base").map(readBigInt).getOrElse(d.base),
+        size = o.get("size").map(readBigInt).getOrElse(d.size),
+        readable = get("readable", d.readable),
+        writable = get("writable", d.writable),
+        executable = get("executable", d.executable),
+        device = get("device", d.device),
+        atomic = get("atomic", d.atomic),
+        dataCacheable = get("dataCacheable", d.dataCacheable)
+      )
+  )
+
+case class DitDahA3Parameter(
+  resetVector: BigInt = BigInt(0),
+  hartCount: Int = 1,
+  fetchWidth: Int = 4,
+  decodeWidth: Int = 4,
+  renameWidth: Int = 4,
+  retireWidth: Int = 4,
+  archRegs: Int = 32,
+  intPrfEntries: Int = 64,
+  robEntries: Int = 32,
+  intIqEntries: Int = 8,
+  branchCheckpoints: Int = 4,
+  physicalAddressBits: Int = 48,
+  virtualAddressBits: Int = 0,
+  axiDataBits: Int = 128,
+  l1IBytes: Int = 0,
+  l1DBytes: Int = 0,
+  l2CacheBytes: Int = 0,
+  l3CacheBytes: Int = 0,
+  chiInterconnect: Boolean = false,
+  chiTopology: String = "Crossbar",
+  externalChiMode: String = "None",
+  enableTrace: Boolean = false,
+  enableFormalLayers: Boolean = false,
+  memoryRegions: Seq[MemoryRegion] = Seq(MemoryRegion(base = BigInt(0), size = BigInt(1048576)))
+) extends Parameter:
+  private def isPow2(v: Int): Boolean = v > 0 && (v & (v - 1)) == 0
+
+  require(hartCount >= 1 && hartCount <= 16, "hartCount must be between 1 and 16")
+  require(fetchWidth == 4 && decodeWidth == 4 && renameWidth == 4 && retireWidth == 4,
+    "DitDah-A3 requires 4-wide fetch, decode, rename, and retire")
+  require(Set(8, 32).contains(archRegs), "archRegs must be 8 (formal) or 32 (RV64)")
+  require(Set(16, 64, 96, 128, 160).contains(intPrfEntries),
+    "intPrfEntries must be 16 (formal), 64, 96, 128, or 160")
+  require(intPrfEntries >= archRegs + 8, "intPrfEntries must exceed archRegs by at least 8")
+  require(Set(8, 32, 64, 128).contains(robEntries), "robEntries must be 8 (formal), 32, 64, or 128")
+  require(Set(4, 8, 12, 16, 24).contains(intIqEntries), "intIqEntries must be 4, 8, 12, 16, or 24")
+  require(Set(1, 2, 4, 8).contains(branchCheckpoints), "branchCheckpoints must be 1, 2, 4, or 8")
+  require(physicalAddressBits >= 32 && physicalAddressBits <= 56, "physicalAddressBits must be between 32 and 56")
+  require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must be 0, 39, or 48")
+  require(Set(64, 128, 256).contains(axiDataBits), "axiDataBits must be 64, 128, or 256")
+  require(l1IBytes == 0 || Set(32768, 65536).contains(l1IBytes), "l1IBytes must be 0, 32768, or 65536")
+  require(l1DBytes == 0 || Set(32768, 65536).contains(l1DBytes), "l1DBytes must be 0, 32768, or 65536")
+  require(l2CacheBytes == 0 || Set(131072, 262144, 524288).contains(l2CacheBytes),
+    "l2CacheBytes must be 0, 131072, 262144, or 524288")
+  require(l3CacheBytes == 0 || (isPow2(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 8388608),
+    "l3CacheBytes must be 0 or a power of two between 524288 and 8388608")
+  require(chiTopology == "Crossbar" || chiTopology == "Ring", "chiTopology must be Crossbar or Ring")
+  require(Set("None", "ExposeRnf", "ExposeCoherentPeer", "ExposeSnf").contains(externalChiMode),
+    "externalChiMode must be None, ExposeRnf, ExposeCoherentPeer, or ExposeSnf")
+  require(externalChiMode == "None" || chiInterconnect, "externalChiMode requires chiInterconnect")
+  require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits),
+    "resetVector must fit physicalAddressBits")
+  require((resetVector & 3) == 0, "resetVector must be 4-byte aligned")
+  require(memoryRegions.nonEmpty, "memoryRegions must not be empty")
+  memoryRegions.foreach(r =>
+    require(r.base + r.size <= (BigInt(1) << physicalAddressBits), "Memory region exceeds physicalAddressBits")
+  )
+  memoryRegions.sortBy(_.base).sliding(2).filter(_.size == 2).foreach { pair =>
+    require(pair.head.base + pair.head.size <= pair.last.base, "Memory regions must not overlap")
+  }
+
+  val xlen: Int = 64
+  val productName: String = "DitDah-A3"
+  def archRegBits: Int = 32 - Integer.numberOfLeadingZeros(archRegs - 1)
+  def physRegBits: Int = 32 - Integer.numberOfLeadingZeros(intPrfEntries - 1)
+  def robIdxBits: Int = 32 - Integer.numberOfLeadingZeros(robEntries - 1)
+  def robPtrBits: Int = robIdxBits + 1
+  def ckptIdxBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(branchCheckpoints - 1))
+  def axiIdBits: Int = 2
+
+  def validateRtl(): Unit =
+    require(hartCount == 1, "Current RTL baseline supports hartCount == 1")
+    require(virtualAddressBits == 0, "Current RTL baseline supports Bare translation only")
+    require(l1IBytes == 0 && l1DBytes == 0 && l2CacheBytes == 0 && l3CacheBytes == 0,
+      "Current RTL baseline supports uncached AXI4 memory only")
+    require(!chiInterconnect, "CHI interconnect is scheduled for multi-core integration")
+    require(axiDataBits == 128, "Current RTL baseline requires axiDataBits == 128 for 4-wide fetch")
+    memoryRegions.filter(_.executable).foreach { r =>
+      require((r.base & 15) == 0 && (r.size & 15) == 0,
+        "Executable memory regions must be 16-byte aligned for 4-wide fetch")
+    }
+    val inExec = memoryRegions.exists(r =>
+      r.executable && !r.device && resetVector >= r.base && resetVector + 4 <= r.base + r.size
+    )
+    require(inExec, "resetVector must lie in executable non-device memory")
+
+object DitDahA3Parameter:
+  def formalUnit: DitDahA3Parameter = DitDahA3Parameter(
+    archRegs = 8,
+    intPrfEntries = 16,
+    robEntries = 8,
+    intIqEntries = 4,
+    branchCheckpoints = 2,
+    enableFormalLayers = true
+  )
+
+given upickle.default.ReadWriter[DitDahA3Parameter] =
+  import DitDahA3Config.readBigInt
+  import upickle.default.{read, writeJs}
+  upickle.default.readwriter[ujson.Value].bimap[DitDahA3Parameter](
+    p => ujson.Obj(
+      "resetVector" -> ujson.Str(p.resetVector.toString),
+      "hartCount" -> writeJs(p.hartCount),
+      "fetchWidth" -> writeJs(p.fetchWidth),
+      "decodeWidth" -> writeJs(p.decodeWidth),
+      "renameWidth" -> writeJs(p.renameWidth),
+      "retireWidth" -> writeJs(p.retireWidth),
+      "archRegs" -> writeJs(p.archRegs),
+      "intPrfEntries" -> writeJs(p.intPrfEntries),
+      "robEntries" -> writeJs(p.robEntries),
+      "intIqEntries" -> writeJs(p.intIqEntries),
+      "branchCheckpoints" -> writeJs(p.branchCheckpoints),
+      "physicalAddressBits" -> writeJs(p.physicalAddressBits),
+      "virtualAddressBits" -> writeJs(p.virtualAddressBits),
+      "axiDataBits" -> writeJs(p.axiDataBits),
+      "l1IBytes" -> writeJs(p.l1IBytes),
+      "l1DBytes" -> writeJs(p.l1DBytes),
+      "l2CacheBytes" -> writeJs(p.l2CacheBytes),
+      "l3CacheBytes" -> writeJs(p.l3CacheBytes),
+      "chiInterconnect" -> writeJs(p.chiInterconnect),
+      "chiTopology" -> writeJs(p.chiTopology),
+      "externalChiMode" -> writeJs(p.externalChiMode),
+      "enableTrace" -> writeJs(p.enableTrace),
+      "enableFormalLayers" -> writeJs(p.enableFormalLayers),
+      "memoryRegions" -> writeJs(p.memoryRegions)
+    ),
+    v =>
+      val o = v.obj
+      val d = DitDahA3Parameter()
+      def get[T: upickle.default.Reader](k: String, default: T): T = o.get(k).map(read[T](_)).getOrElse(default)
+      DitDahA3Parameter(
+        resetVector = o.get("resetVector").map(readBigInt).getOrElse(d.resetVector),
+        hartCount = get("hartCount", d.hartCount),
+        fetchWidth = get("fetchWidth", d.fetchWidth),
+        decodeWidth = get("decodeWidth", d.decodeWidth),
+        renameWidth = get("renameWidth", d.renameWidth),
+        retireWidth = get("retireWidth", d.retireWidth),
+        archRegs = get("archRegs", d.archRegs),
+        intPrfEntries = get("intPrfEntries", d.intPrfEntries),
+        robEntries = get("robEntries", d.robEntries),
+        intIqEntries = get("intIqEntries", d.intIqEntries),
+        branchCheckpoints = get("branchCheckpoints", d.branchCheckpoints),
+        physicalAddressBits = get("physicalAddressBits", d.physicalAddressBits),
+        virtualAddressBits = get("virtualAddressBits", d.virtualAddressBits),
+        axiDataBits = get("axiDataBits", d.axiDataBits),
+        l1IBytes = get("l1IBytes", d.l1IBytes),
+        l1DBytes = get("l1DBytes", d.l1DBytes),
+        l2CacheBytes = get("l2CacheBytes", d.l2CacheBytes),
+        l3CacheBytes = get("l3CacheBytes", d.l3CacheBytes),
+        chiInterconnect = get("chiInterconnect", d.chiInterconnect),
+        chiTopology = get("chiTopology", d.chiTopology),
+        externalChiMode = get("externalChiMode", d.externalChiMode),
+        enableTrace = get("enableTrace", d.enableTrace),
+        enableFormalLayers = get("enableFormalLayers", d.enableFormalLayers),
+        memoryRegions = get("memoryRegions", d.memoryRegions)
+      )
+  )

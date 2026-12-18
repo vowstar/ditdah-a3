@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+*.scala text eol=lf
+*.py text eol=lf
+*.sh text eol=lf

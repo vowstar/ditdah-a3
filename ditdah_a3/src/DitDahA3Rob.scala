@@ -1,0 +1,353 @@
+// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+// SPDX-License-Identifier: MIT
+package com.vowstar.ditdah.a3
+
+import me.jiuyang.zaozi.*
+import me.jiuyang.zaozi.default.{*, given}
+import me.jiuyang.zaozi.reftpe.*
+import me.jiuyang.zaozi.valuetpe.*
+
+class RobAllocEntry(physBits: Int) extends Bundle:
+  val valid       = Aligned(Bool())
+  val done        = Aligned(Bool())
+  val pc          = Aligned(UInt(64))
+  val insn        = Aligned(UInt(32))
+  val rd          = Aligned(UInt(5))
+  val writesRd    = Aligned(Bool())
+  val pdst        = Aligned(UInt(physBits))
+  val oldPdst     = Aligned(UInt(physBits))
+  val isBranch    = Aligned(Bool())
+  val isLoad      = Aligned(Bool())
+  val isStore     = Aligned(Bool())
+  val memSize     = Aligned(UInt(2))
+  val memUnsigned = Aligned(Bool())
+  val prs1        = Aligned(UInt(physBits))
+  val prs2        = Aligned(UInt(physBits))
+  val usesRs1     = Aligned(Bool())
+  val usesRs2     = Aligned(Bool())
+  val imm         = Aligned(UInt(64))
+  val trap        = Aligned(Bool())
+  val trapCause   = Aligned(UInt(4))
+  val trapTval    = Aligned(UInt(64))
+
+class RobWbPort(robPtrBits: Int) extends Bundle:
+  val valid      = Aligned(Bool())
+  val robPtr     = Aligned(UInt(robPtrBits))
+  val value      = Aligned(UInt(64))
+  val hasNextPc  = Aligned(Bool())
+  val nextPc     = Aligned(UInt(64))
+  val trap       = Aligned(Bool())
+  val trapCause  = Aligned(UInt(4))
+  val trapTval   = Aligned(UInt(64))
+  val memValid   = Aligned(Bool())
+  val memWrite   = Aligned(Bool())
+  val memAddr    = Aligned(UInt(64))
+  val memMask    = Aligned(UInt(8))
+  val memData    = Aligned(UInt(64))
+
+class RobRetireEntry(physBits: Int) extends Bundle:
+  val valid     = Aligned(Bool())
+  val pc        = Aligned(UInt(64))
+  val insn      = Aligned(UInt(32))
+  val nextPc    = Aligned(UInt(64))
+  val rd        = Aligned(UInt(5))
+  val writesRd  = Aligned(Bool())
+  val pdst      = Aligned(UInt(physBits))
+  val oldPdst   = Aligned(UInt(physBits))
+  val value     = Aligned(UInt(64))
+  val trap      = Aligned(Bool())
+  val trapCause = Aligned(UInt(4))
+  val trapTval  = Aligned(UInt(64))
+  val memValid  = Aligned(Bool())
+  val memWrite  = Aligned(Bool())
+  val memAddr   = Aligned(UInt(64))
+  val memMask   = Aligned(UInt(8))
+  val memData   = Aligned(UInt(64))
+
+class RobHeadLsuInfo(physBits: Int, robPtrBits: Int) extends Bundle:
+  val valid       = Aligned(Bool())
+  val robPtr      = Aligned(UInt(robPtrBits))
+  val isLoad      = Aligned(Bool())
+  val isStore     = Aligned(Bool())
+  val memSize     = Aligned(UInt(2))
+  val memUnsigned = Aligned(Bool())
+  val prs1        = Aligned(UInt(physBits))
+  val prs2        = Aligned(UInt(physBits))
+  val usesRs1     = Aligned(Bool())
+  val usesRs2     = Aligned(Bool())
+  val pdst        = Aligned(UInt(physBits))
+  val writesRd    = Aligned(Bool())
+  val imm         = Aligned(UInt(64))
+
+class DitDahA3RobIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
+  val clock = Flipped(Clock())
+  val reset = Flipped(Reset())
+
+  val alloc      = Flipped(Vec(4, new RobAllocEntry(parameter.physRegBits)))
+  val allocCount = Flipped(UInt(3))
+  val allocFire  = Flipped(Bool())
+  val canAlloc   = Aligned(Bool())
+  val allocPtrs  = Aligned(Vec(4, UInt(parameter.robPtrBits)))
+
+  val wb = Flipped(Vec(4, new RobWbPort(parameter.robPtrBits)))
+
+  val branchSquash = Flipped(Bool())
+  val squashRobPtr = Flipped(UInt(parameter.robPtrBits))
+
+  val headPtr     = Aligned(UInt(parameter.robPtrBits))
+  val tailPtr     = Aligned(UInt(parameter.robPtrBits))
+  val empty       = Aligned(Bool())
+  val headLsu     = Aligned(new RobHeadLsuInfo(parameter.physRegBits, parameter.robPtrBits))
+  val retire      = Aligned(Vec(4, new RobRetireEntry(parameter.physRegBits)))
+  val retireCount = Aligned(UInt(3))
+  val retireTrap  = Aligned(Bool())
+  val trapFlush   = Aligned(Bool())
+
+@generator
+object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3RobIO, DitDahA3UnitProbe]:
+  override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3Rob"
+
+  def architecture(parameter: DitDahA3Parameter) =
+    val io = summon[Interface[DitDahA3RobIO]]
+    given ClockScope = ClockScope.posedge(io.clock)
+    given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    val depth = parameter.robEntries
+    val ib    = parameter.robIdxBits
+    val pb    = parameter.robPtrBits
+    val physB = parameter.physRegBits
+
+    val head = RegInit(0.U(pb))
+    val tail = RegInit(0.U(pb))
+
+    val doneArr     = Seq.fill(depth)(RegInit(false.B))
+    val pcArr       = Seq.fill(depth)(RegInit(0.U(64)))
+    val insnArr     = Seq.fill(depth)(RegInit(0.U(32)))
+    val nextPcArr   = Seq.fill(depth)(RegInit(0.U(64)))
+    val rdArr       = Seq.fill(depth)(RegInit(0.U(5)))
+    val writesRdArr = Seq.fill(depth)(RegInit(false.B))
+    val pdstArr     = Seq.fill(depth)(RegInit(0.U(physB)))
+    val oldPdstArr  = Seq.fill(depth)(RegInit(0.U(physB)))
+    val valueArr    = Seq.fill(depth)(RegInit(0.U(64)))
+    val isLoadArr   = Seq.fill(depth)(RegInit(false.B))
+    val isStoreArr  = Seq.fill(depth)(RegInit(false.B))
+    val memSizeArr  = Seq.fill(depth)(RegInit(0.U(2)))
+    val memUnsArr   = Seq.fill(depth)(RegInit(false.B))
+    val prs1Arr     = Seq.fill(depth)(RegInit(0.U(physB)))
+    val prs2Arr     = Seq.fill(depth)(RegInit(0.U(physB)))
+    val usesRs1Arr  = Seq.fill(depth)(RegInit(false.B))
+    val usesRs2Arr  = Seq.fill(depth)(RegInit(false.B))
+    val immArr      = Seq.fill(depth)(RegInit(0.U(64)))
+    val trapArr     = Seq.fill(depth)(RegInit(false.B))
+    val causeArr    = Seq.fill(depth)(RegInit(0.U(4)))
+    val tvalArr     = Seq.fill(depth)(RegInit(0.U(64)))
+    val memValArr   = Seq.fill(depth)(RegInit(false.B))
+    val memWrArr    = Seq.fill(depth)(RegInit(false.B))
+    val memAddrArr  = Seq.fill(depth)(RegInit(0.U(64)))
+    val memMaskArr  = Seq.fill(depth)(RegInit(0.U(8)))
+    val memDataArr  = Seq.fill(depth)(RegInit(0.U(64)))
+
+    val usedCount = (tail - head).asBits.bits(pb - 1, 0).asUInt
+    val freeSlots = (depth.U(pb) - usedCount).asBits.bits(pb - 1, 0).asUInt
+    val allocCntExt = (0.B(pb - 3) ## io.allocCount.asBits).asUInt
+
+    io.headPtr  := head
+    io.tailPtr  := tail
+    io.empty    := usedCount === 0.U(pb)
+    io.canAlloc := freeSlots >= allocCntExt
+
+    for i <- 0 until 4 do
+      io.allocPtrs(i) := (tail + i.U(pb)).asBits.bits(pb - 1, 0).asUInt
+
+    def readBool(arr: Seq[Reg[Bool]], idx: Referable[UInt]): Referable[Bool] =
+      val w = Wire(Bool())
+      w := false.B
+      for e <- 0 until depth do
+        when(idx === e.U(ib)) { w := arr(e) }
+      w
+
+    def readUInt(arr: Seq[Reg[UInt]], idx: Referable[UInt], bits: Int): Referable[UInt] =
+      val w = Wire(UInt(bits))
+      w := 0.U(bits)
+      for e <- 0 until depth do
+        when(idx === e.U(ib)) { w := arr(e) }
+      w
+
+    // Expose head entry for non-speculative Head-of-ROB LSU execution.
+    val headIdx   = head.asBits.bits(ib - 1, 0).asUInt
+    val headDone  = readBool(doneArr, headIdx)
+    val headTrap  = readBool(trapArr, headIdx)
+    val headLoad  = readBool(isLoadArr, headIdx)
+    val headStore = readBool(isStoreArr, headIdx)
+
+    io.headLsu.valid       := (usedCount > 0.U(pb)) & !headDone & !headTrap & (headLoad | headStore)
+    io.headLsu.robPtr      := head
+    io.headLsu.isLoad      := headLoad
+    io.headLsu.isStore     := headStore
+    io.headLsu.memSize     := readUInt(memSizeArr, headIdx, 2)
+    io.headLsu.memUnsigned := readBool(memUnsArr, headIdx)
+    io.headLsu.prs1        := readUInt(prs1Arr, headIdx, physB)
+    io.headLsu.prs2        := readUInt(prs2Arr, headIdx, physB)
+    io.headLsu.usesRs1     := readBool(usesRs1Arr, headIdx)
+    io.headLsu.usesRs2     := readBool(usesRs2Arr, headIdx)
+    io.headLsu.pdst        := readUInt(pdstArr, headIdx, physB)
+    io.headLsu.writesRd    := readBool(writesRdArr, headIdx)
+    io.headLsu.imm         := readUInt(immArr, headIdx, 64)
+
+    // 4-wide in-order retirement (traps always retire solely on lane 0).
+    val lanePtrs = Seq.tabulate(4)(i => (head + i.U(pb)).asBits.bits(pb - 1, 0).asUInt)
+    val laneIdxs = lanePtrs.map(_.asBits.bits(ib - 1, 0).asUInt)
+    val laneDone = laneIdxs.map(readBool(doneArr, _))
+    val laneTrap = laneIdxs.map(readBool(trapArr, _))
+    val laneMemV = laneIdxs.map(readBool(memValArr, _))
+
+    val laneCanRet = new Array[Referable[Bool]](4)
+    laneCanRet(0) = (usedCount > 0.U(pb)) & laneDone(0)
+    for i <- 1 until 4 do
+      // Keep traps strictly on lane 0 and avoid double mem trace in one cycle.
+      laneCanRet(i) = laneCanRet(i - 1) & !laneTrap(0) & (usedCount > i.U(pb)) &
+        laneDone(i) & !laneTrap(i) & !laneMemV(i)
+
+    for i <- 0 until 4 do
+      val idx = laneIdxs(i)
+      io.retire(i).valid     := laneCanRet(i)
+      io.retire(i).pc        := readUInt(pcArr, idx, 64)
+      io.retire(i).insn      := readUInt(insnArr, idx, 32)
+      io.retire(i).nextPc    := readUInt(nextPcArr, idx, 64)
+      io.retire(i).rd        := readUInt(rdArr, idx, 5)
+      io.retire(i).writesRd  := readBool(writesRdArr, idx) & !laneTrap(i)
+      io.retire(i).pdst      := readUInt(pdstArr, idx, physB)
+      io.retire(i).oldPdst   := readUInt(oldPdstArr, idx, physB)
+      io.retire(i).value     := readUInt(valueArr, idx, 64)
+      io.retire(i).trap      := laneTrap(i)
+      io.retire(i).trapCause := readUInt(causeArr, idx, 4)
+      io.retire(i).trapTval  := readUInt(tvalArr, idx, 64)
+      io.retire(i).memValid  := laneMemV(i)
+      io.retire(i).memWrite  := readBool(memWrArr, idx)
+      io.retire(i).memAddr   := readUInt(memAddrArr, idx, 64)
+      io.retire(i).memMask   := readUInt(memMaskArr, idx, 8)
+      io.retire(i).memData   := readUInt(memDataArr, idx, 64)
+
+    val retCnt = Wire(UInt(3))
+    retCnt := 0.U(3)
+    when(laneCanRet(0)) { retCnt := 1.U(3) }
+    when(laneCanRet(1)) { retCnt := 2.U(3) }
+    when(laneCanRet(2)) { retCnt := 3.U(3) }
+    when(laneCanRet(3)) { retCnt := 4.U(3) }
+
+    val retireTrap = laneCanRet(0) & laneTrap(0)
+    io.retireCount := retCnt
+    io.retireTrap  := retireTrap
+    io.trapFlush   := retireTrap
+
+    // Entry updates: allocate and 4-port writeback.
+    val doAlloc = io.allocFire & !retireTrap & !io.branchSquash
+    for e <- 0 until depth do
+      val eU = e.U(ib)
+      for i <- 0 until 4 do
+        val hit = doAlloc & io.alloc(i).valid & (i.U(3) < io.allocCount) & (io.allocPtrs(i).asBits.bits(ib - 1, 0).asUInt === eU)
+        when(hit) {
+          doneArr(e)     := io.alloc(i).done
+          pcArr(e)       := io.alloc(i).pc
+          insnArr(e)     := io.alloc(i).insn
+          nextPcArr(e)   := (io.alloc(i).pc + 4.U(64)).asBits.bits(63, 0).asUInt
+          rdArr(e)       := io.alloc(i).rd
+          writesRdArr(e) := io.alloc(i).writesRd
+          pdstArr(e)     := io.alloc(i).pdst
+          oldPdstArr(e)  := io.alloc(i).oldPdst
+          valueArr(e)    := 0.U(64)
+          isLoadArr(e)   := io.alloc(i).isLoad
+          isStoreArr(e)  := io.alloc(i).isStore
+          memSizeArr(e)  := io.alloc(i).memSize
+          memUnsArr(e)   := io.alloc(i).memUnsigned
+          prs1Arr(e)     := io.alloc(i).prs1
+          prs2Arr(e)     := io.alloc(i).prs2
+          usesRs1Arr(e)  := io.alloc(i).usesRs1
+          usesRs2Arr(e)  := io.alloc(i).usesRs2
+          immArr(e)      := io.alloc(i).imm
+          trapArr(e)     := io.alloc(i).trap
+          causeArr(e)    := io.alloc(i).trapCause
+          tvalArr(e)     := io.alloc(i).trapTval
+          memValArr(e)   := false.B
+          memWrArr(e)    := false.B
+          memAddrArr(e)  := 0.U(64)
+          memMaskArr(e)  := 0.U(8)
+          memDataArr(e)  := 0.U(64)
+        }
+      for w <- 0 until 4 do
+        val wbHit = !retireTrap & io.wb(w).valid & (io.wb(w).robPtr.asBits.bits(ib - 1, 0).asUInt === eU)
+        when(wbHit) {
+          doneArr(e)  := true.B
+          valueArr(e) := io.wb(w).value
+          when(io.wb(w).hasNextPc) { nextPcArr(e) := io.wb(w).nextPc }
+          when(io.wb(w).trap) {
+            trapArr(e)  := true.B
+            causeArr(e) := io.wb(w).trapCause
+            tvalArr(e)  := io.wb(w).trapTval
+          }
+          when(io.wb(w).memValid) {
+            memValArr(e)  := true.B
+            memWrArr(e)   := io.wb(w).memWrite
+            memAddrArr(e) := io.wb(w).memAddr
+            memMaskArr(e) := io.wb(w).memMask
+            memDataArr(e) := io.wb(w).memData
+          }
+        }
+
+    // Pointer transitions.
+    val retCntExt = (0.B(pb - 3) ## retCnt.asBits).asUInt
+    val nextHead  = (head + retCntExt).asBits.bits(pb - 1, 0).asUInt
+    val squashTail = (io.squashRobPtr + 1.U(pb)).asBits.bits(pb - 1, 0).asUInt
+    when(retireTrap) {
+      head := 0.U(pb)
+      tail := 0.U(pb)
+    }.otherwise {
+      when(io.branchSquash) {
+        head := nextHead
+        tail := squashTail
+      }.otherwise {
+        head := nextHead
+        when(doAlloc) {
+          tail := (tail + allocCntExt).asBits.bits(pb - 1, 0).asUInt
+        }
+      }
+    }
+
+    // Embedded Formal SVA Layers (Assume / Safety / Cover).
+    val squashAge = (io.squashRobPtr - head).asBits.bits(pb - 1, 0).asUInt
+    val prevFlush = RegInit(false.B)
+    prevFlush := retireTrap
+
+    DitDahA3Formal.assume(parameter) {
+      DitDahA3Formal.assumeActive(io.allocCount <= 4.U(3), "assume_alloc_count_le4")
+      DitDahA3Formal.assumeActive(!io.allocFire | (io.canAlloc & (io.allocCount > 0.U(3))), "assume_alloc_legal")
+      // Branch squash targets a live entry not yet retired this cycle.
+      DitDahA3Formal.assumeActive(
+        !io.branchSquash | ((squashAge < usedCount) & (squashAge >= retCntExt)),
+        "assume_squash_in_range"
+      )
+      for w <- 0 until 4 do
+        val wbAge = (io.wb(w).robPtr - head).asBits.bits(pb - 1, 0).asUInt
+        DitDahA3Formal.assumeActive(!io.wb(w).valid | (wbAge < usedCount), s"assume_wb_in_range_$w")
+    }
+
+    DitDahA3Formal.safety(parameter) {
+      DitDahA3Formal.assertActive(usedCount <= depth.U(pb), "rob_count_bounded")
+      DitDahA3Formal.assertActive(retCntExt <= usedCount, "rob_retire_le_used")
+      DitDahA3Formal.assertActive(retCnt <= 4.U(3), "rob_retire_le_4")
+      DitDahA3Formal.assertActive(!retireTrap | (retCnt === 1.U(3)), "rob_trap_only_lane0")
+      DitDahA3Formal.assertActive((usedCount =/= 0.U(pb)) | (retCnt === 0.U(3)), "rob_empty_no_retire")
+      DitDahA3Formal.assertActive(!prevFlush | (usedCount === 0.U(pb)), "rob_flush_empties")
+      DitDahA3Formal.assertActive(
+        !(io.branchSquash & !retireTrap) | (((squashTail - nextHead).asBits.bits(pb - 1, 0).asUInt) <= usedCount),
+        "rob_squash_shrinks"
+      )
+    }
+
+    DitDahA3Formal.cover(parameter) {
+      DitDahA3Formal.coverActive(usedCount === depth.U(pb), "cover_rob_full")
+      DitDahA3Formal.coverActive(doAlloc & (io.allocCount === 4.U(3)), "cover_rob_4alloc")
+      DitDahA3Formal.coverActive(retCnt === 4.U(3), "cover_rob_4retire")
+      DitDahA3Formal.coverActive(io.branchSquash & !retireTrap, "cover_rob_branch_squash")
+      DitDahA3Formal.coverActive(retireTrap, "cover_rob_trap_flush")
+    }

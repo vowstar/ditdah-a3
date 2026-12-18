@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
+# SPDX-License-Identifier: MIT
+"""yosys-slang + SBY unbounded prove, cover, and fault-injection negative controls."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+FORMAL_UNIT_CONFIG = {
+    "resetVector": 0,
+    "hartCount": 1,
+    "archRegs": 8,
+    "intPrfEntries": 16,
+    "robEntries": 8,
+    "intIqEntries": 4,
+    "branchCheckpoints": 2,
+    "physicalAddressBits": 48,
+    "virtualAddressBits": 0,
+    "axiDataBits": 128,
+    "l1IBytes": 0,
+    "l1DBytes": 0,
+    "l2CacheBytes": 0,
+    "l3CacheBytes": 0,
+    "chiInterconnect": False,
+    "enableTrace": False,
+    "enableFormalLayers": True,
+}
+
+UNITS = [
+    ("DitDahA3Prf", 12, "prf_p0_zero"),
+    ("DitDahA3Rob", 20, "rob_count_bounded"),
+    ("DitDahA3IssueQueue", 20, "iq_count_bounded"),
+    ("DitDahA3Rename", 6, "p0_never_free"),
+]
+
+SYNC_RESET_SV = """\
+module ditdah_formal_sync_reset(
+  input logic clock,
+  input logic reset
+);
+  reg f_init = 1'b1;
+  always @(posedge clock) begin
+    f_init <= 1'b0;
+    if (f_init) assume (reset);
+    else assume (!reset);
+  end
+endmodule
+"""
+
+
+def run_sby(
+    work: Path,
+    top: str,
+    mode: str,
+    depth: int,
+    sv_paths: list[Path],
+    slang_plugin: str,
+) -> tuple[bool, str, float]:
+    reset_sv = work / f"{top}_{mode}_reset.sv"
+    reset_sv.write_text(
+        SYNC_RESET_SV
+        + f"bind {top} ditdah_formal_sync_reset u_ditdah_formal_sync_reset (.clock(clock), .reset(reset));\n",
+        encoding="utf-8",
+    )
+    all_sv = [*sv_paths, reset_sv]
+    sby_file = work / f"{top}_{mode}.sby"
+    files_block = "\n".join(str(p) for p in all_sv)
+    read_names = " ".join(p.name for p in all_sv)
+    options = f"mode {mode}\ndepth {depth}\n"
+    if mode == "prove":
+        options += "expect pass\n"
+    sby_content = f"""\
+[options]
+{options}
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i {slang_plugin}
+read_slang --top {top} {read_names}
+prep -top {top}
+
+[files]
+{files_block}
+"""
+    sby_file.write_text(sby_content, encoding="utf-8")
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        ["sby", "-f", str(sby_file)],
+        cwd=work,
+        capture_output=True,
+        text=True,
+    )
+    dt = time.monotonic() - t0
+    return proc.returncode == 0, proc.stdout + "\n" + proc.stderr, dt
+
+
+def collect_unit_sv(rtl_dir: Path, include_cover: bool) -> list[Path]:
+    files: list[Path] = []
+    for name in (rtl_dir / "filelist.f").read_text().splitlines():
+        if name.strip():
+            files.append(rtl_dir / name.strip())
+    formal_dir = rtl_dir / "formal"
+    lists = ["base.f", "assume.f", "cover.f"] if include_cover else ["base.f", "assume.f", "safety.f"]
+    for lf in lists:
+        lp = formal_dir / lf
+        if lp.exists():
+            for name in lp.read_text().splitlines():
+                if name.strip():
+                    files.append(formal_dir / name.strip())
+    return files
+
+
+def mutate_assert(safety_sv: Path, label: str, dst: Path) -> None:
+    text = safety_sv.read_text(encoding="utf-8")
+    pattern = re.compile(
+        rf"({re.escape(label)}:\s*assert\s+property\s*\(@\(posedge\s+[^)]+\)\s*[^|]+\|\s*)(.*?)(\);)",
+        re.DOTALL,
+    )
+    if not pattern.search(text):
+        raise RuntimeError(f"Could not locate labeled assert {label!r} in {safety_sv}")
+    mutated = pattern.sub(r"\g<1>1'b0\g<3>", text, count=1)
+    dst.write_text(mutated, encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=REPO_ROOT / "result" / "verify-formal")
+    args = parser.parse_args()
+
+    slang_plugin = os.environ.get("YOSYS_SLANG_PLUGIN", "")
+    if not slang_plugin or not Path(slang_plugin).is_file():
+        raise RuntimeError("YOSYS_SLANG_PLUGIN not set; source scripts/a3_env.sh first")
+
+    results: list[dict] = []
+    with tempfile.TemporaryDirectory(prefix="ditdah-a3-formal-") as tmp:
+        work = Path(tmp)
+        cfg_path = work / "formal_unit.json"
+        cfg_path.write_text(json.dumps(FORMAL_UNIT_CONFIG, indent=2) + "\n", encoding="utf-8")
+
+        for top, depth, mut_label in UNITS:
+            unit_dir = work / top
+            rtl_dir = unit_dir / "rtl"
+            t0 = time.monotonic()
+            subprocess.run(
+                [
+                    "build-ditdah-a3",
+                    "--top", top,
+                    "--config", str(cfg_path),
+                    "--no-trace",
+                    "--formal-layers",
+                    "--output", str(rtl_dir),
+                ],
+                cwd=REPO_ROOT,
+                check=True,
+            )
+            t_gen = time.monotonic() - t0
+
+            prove_sv = collect_unit_sv(rtl_dir, include_cover=False)
+            ok_prove, log_prove, t_prove = run_sby(unit_dir, top, "prove", depth, prove_sv, slang_plugin)
+            if not ok_prove:
+                print(log_prove[-4000:])
+                raise RuntimeError(f"SBY prove FAILED for {top}")
+
+            cover_sv = collect_unit_sv(rtl_dir, include_cover=True)
+            ok_cover, log_cover, t_cover = run_sby(unit_dir, top, "cover", depth, cover_sv, slang_plugin)
+            if not ok_cover:
+                print(log_cover[-4000:])
+                raise RuntimeError(f"SBY cover FAILED for {top}")
+
+            # 1-bit fault-injection negative control: mutated assertion MUST fail BMC!
+            neg_dir = unit_dir / "neg"
+            neg_dir.mkdir(exist_ok=True)
+            neg_sv: list[Path] = []
+            mutated_any = False
+            for p in prove_sv:
+                if p.name.endswith("_Formal_Safety.sv"):
+                    mp = neg_dir / p.name
+                    mutate_assert(p, mut_label, mp)
+                    neg_sv.append(mp)
+                    mutated_any = True
+                else:
+                    neg_sv.append(p)
+            assert mutated_any, f"No *_Formal_Safety.sv found for {top}"
+            ok_neg, _, t_neg = run_sby(neg_dir, top, "bmc", 4, neg_sv, slang_plugin)
+            if ok_neg:
+                raise RuntimeError(f"Negative fault injection for {top} unexpectedly PASSED!")
+
+            rec = {
+                "unit": top,
+                "depth": depth,
+                "rtl_gen_s": round(t_gen, 3),
+                "prove_s": round(t_prove, 3),
+                "cover_s": round(t_cover, 3),
+                "neg_bmc_s": round(t_neg, 3),
+                "prove": "PASS (unbounded)",
+                "cover": "PASS",
+                "negative_control": "CAUGHT",
+            }
+            results.append(rec)
+            print(
+                f"PASS formal {top:20s} prove={t_prove:.2f}s (unbounded) "
+                f"cover={t_cover:.2f}s neg_ctrl=CAUGHT ({t_neg:.2f}s)"
+            )
+
+    out_dir = args.output
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "formal_slang.json"
+    out_path.write_text(json.dumps({"units": results}, indent=2) + "\n", encoding="utf-8")
+    print(f"All formal prove/cover/negative-control checks passed -> {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

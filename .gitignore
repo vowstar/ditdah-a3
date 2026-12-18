@@ -1,0 +1,32 @@
+# Generated hardware
+/result
+/*.mlirbc
+/*.fir
+/*.sv
+/*.v
+
+# Simulation output
+/test/**/sim_build/
+/test/**/*.xml
+/test/**/*.log
+/test/**/*.fst
+/test/**/*.vcd
+/test/**/__pycache__/
+/test/**/.pytest_cache/
+witness.vcd
+
+# Python
+__pycache__/
+.pytest_cache/
+
+# Nix
+/result-*
+.direnv/
+
+# Scala CLI / BSP metadata
+.bsp/
+.scala-build/
+
+# Local environment
+.env
+.env.*
