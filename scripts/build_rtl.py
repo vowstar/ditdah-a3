@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,13 +22,41 @@ TOP_GENERATORS = {
     "DitDahA3Bpu": "DitDahA3Bpu",
     "DitDahA3Ftq": "DitDahA3Ftq",
     "DitDahA3Rename": "DitDahA3Rename",
+    "DitDahA3FpRename": "DitDahA3FpRename",
     "DitDahA3Rob": "DitDahA3Rob",
     "DitDahA3IssueQueue": "DitDahA3IssueQueue",
+    "DitDahA3FpIssueQueue": "DitDahA3FpIssueQueue",
     "DitDahA3Prf": "DitDahA3Prf",
+    "DitDahA3FpPrf": "DitDahA3FpPrf",
     "DitDahA3Lsq": "DitDahA3Lsq",
     "DitDahA3DCache": "DitDahA3DCache",
     "DitDahA3Atomic": "DitDahA3Atomic",
+    "DitDahA3BitManip": "DitDahA3BitManip",
+    "DitDahA3MulDiv": "DitDahA3MulDiv",
+    "DitDahA3Pmp": "DitDahA3Pmp",
+    "DitDahA3Csr": "DitDahA3Csr",
+    "DitDahA3FpuPipe": "DitDahA3Fpu",
 }
+
+
+def emit_fpu_library(out_dir: Path) -> None:
+    library = REPO_ROOT / "rtl" / "ieee754"
+
+    def inline_headers(path: Path) -> str:
+        def replace_inc(match: re.Match[str]) -> str:
+            inc = next(
+                (folder / match[1] for folder in (library / "RISCV", library) if (folder / match[1]).is_file()),
+                None,
+            )
+            if inc is None:
+                raise FileNotFoundError(f"Missing IEEE-754 include header: {match[1]}")
+            return inline_headers(inc)
+
+        return re.sub(r'`include\s+"([^"]+)"', replace_inc, path.read_text(encoding="utf-8"))
+
+    (out_dir / "DitDahA3Fpu.sv").write_bytes((REPO_ROOT / "rtl" / "DitDahA3Fpu.sv").read_bytes())
+    float_lib = "\n".join(inline_headers(p) for p in sorted(library.rglob("*.v")))
+    (out_dir / "DitDahA3FloatLibrary.sv").write_text(float_lib + "\n", encoding="utf-8")
 
 
 def sha256_file(path: Path) -> str:
@@ -158,6 +187,9 @@ def main() -> int:
             ):
                 if entries:
                     (formal_dir / list_name).write_text("\n".join(entries) + "\n", encoding="utf-8")
+
+        if (out_dir / "DitDahA3FpuPipe.sv").is_file():
+            emit_fpu_library(out_dir)
 
         rtl_files = sorted(p.name for p in out_dir.glob("*.sv"))
         if f"{args.top}.sv" not in rtl_files:

@@ -31,6 +31,7 @@ class LsqAllocSlot(robPtrBits: Int, physBits: Int) extends Bundle:
   val robPtr      = Aligned(UInt(robPtrBits))
   val pdst        = Aligned(UInt(physBits))
   val writesRd    = Aligned(Bool())
+  val writesFrd   = Aligned(Bool())
   val memSize     = Aligned(UInt(2))
   val memUnsigned = Aligned(Bool())
 
@@ -50,9 +51,10 @@ class LsqWbOut(robPtrBits: Int, physBits: Int) extends Bundle:
   val robPtr    = Aligned(UInt(robPtrBits))
   val pdst      = Aligned(UInt(physBits))
   val writesRd  = Aligned(Bool())
+  val writesFrd = Aligned(Bool())
   val value     = Aligned(UInt(64))
   val trap      = Aligned(Bool())
-  val trapCause = Aligned(UInt(4))
+  val trapCause = Aligned(UInt(6))
   val trapTval  = Aligned(UInt(64))
   val memValid  = Aligned(Bool())
   val memWrite  = Aligned(Bool())
@@ -62,11 +64,12 @@ class LsqWbOut(robPtrBits: Int, physBits: Int) extends Bundle:
 
 class DitDahA3LsqIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   private val idxBits = math.max(parameter.lqIdxBits, parameter.sqIdxBits)
+  private val pdstB   = math.max(parameter.physRegBits, parameter.fpPhysRegBits)
 
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
 
-  val alloc      = Flipped(Vec(4, new LsqAllocSlot(parameter.robPtrBits, parameter.physRegBits)))
+  val alloc      = Flipped(Vec(4, new LsqAllocSlot(parameter.robPtrBits, pdstB)))
   val allocFire  = Flipped(Bool())
   val canAlloc   = Aligned(Bool())
   val allocLqIdx = Aligned(Vec(4, UInt(parameter.lqIdxBits)))
@@ -88,16 +91,17 @@ class DitDahA3LsqIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val memViolation = Aligned(Bool())
   val violRobPtr   = Aligned(UInt(parameter.robPtrBits))
 
-  val wb = Aligned(new LsqWbOut(parameter.robPtrBits, parameter.physRegBits))
+  val wb = Aligned(new LsqWbOut(parameter.robPtrBits, pdstB))
 
   val memReq  = Aligned(new Decoupled(new LsqMemReq(parameter.physicalAddressBits, idxBits)))
   val memResp = Flipped(new Decoupled(new LsqMemResp(idxBits)))
 
   val sqEmpty          = Aligned(Bool())
   val sqCommittedEmpty = Aligned(Bool())
-  val memIdle          = Aligned(Bool())
-  val lqEmpty          = Aligned(Bool())
-  val busy             = Aligned(Bool())
+  val memIdle            = Aligned(Bool())
+  val lqEmpty            = Aligned(Bool())
+  val headUncachedActive = Aligned(Bool())
+  val busy               = Aligned(Bool())
 
 /** Out-of-order speculative load queue, store-to-load forwarder, and committed store buffer. */
 @generator
@@ -144,7 +148,8 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     dword64: Referable[UInt],
     byteOff: Referable[UInt],
     sz: Referable[UInt],
-    uns: Referable[Bool]
+    uns: Referable[Bool],
+    isFp: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext): Referable[UInt] =
     val sh      = (byteOff.asBits ## 0.B(3)).asUInt
     val shifted = (dword64 >> sh).asBits.bits(63, 0)
@@ -154,10 +159,12 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val bExt    = uns.?((0.B(56) ## b8).asUInt, (b8.bit(7).?(((BigInt(1) << 56) - 1).U(56).asBits, 0.B(56)) ## b8).asUInt)
     val hExt    = uns.?((0.B(48) ## h16).asUInt, (h16.bit(15).?(((BigInt(1) << 48) - 1).U(48).asBits, 0.B(48)) ## h16).asUInt)
     val wExt    = uns.?((0.B(32) ## w32).asUInt, (w32.bit(31).?(((BigInt(1) << 32) - 1).U(32).asBits, 0.B(32)) ## w32).asUInt)
+    val hFp     = (BigInt("ffffffffffff", 16).B(48) ## h16).asUInt
+    val wFp     = (BigInt("ffffffff", 16).B(32) ## w32).asUInt
     val res     = Wire(UInt(64))
     res := shifted.asUInt
-    when(sz === 2.U(2)) { res := wExt }
-    when(sz === 1.U(2)) { res := hExt }
+    when(sz === 2.U(2)) { res := isFp.?(wFp, wExt) }
+    when(sz === 1.U(2)) { res := isFp.?(hFp, hExt) }
     when(sz === 0.U(2)) { res := bExt }
     res
 
@@ -174,7 +181,7 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val sqPtrB = parameter.sqPtrBits
     val reqIdB = math.max(lqIdxB, sqIdxB)
     val rpb    = parameter.robPtrBits
-    val pb     = parameter.physRegBits
+    val pb     = math.max(parameter.physRegBits, parameter.fpPhysRegBits)
     val paB    = parameter.physicalAddressBits
 
     // Load Queue state (circular wrap-bit pointers).
@@ -184,6 +191,7 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val lqRobPtr    = Seq.fill(lqN)(RegInit(0.U(rpb)))
     val lqPdst      = Seq.fill(lqN)(RegInit(0.U(pb)))
     val lqWritesRd  = Seq.fill(lqN)(RegInit(false.B))
+    val lqWritesFrd = Seq.fill(lqN)(RegInit(false.B))
     val lqSize      = Seq.fill(lqN)(RegInit(0.U(2)))
     val lqUnsigned  = Seq.fill(lqN)(RegInit(false.B))
     val lqAddrReady = Seq.fill(lqN)(RegInit(false.B))
@@ -272,11 +280,13 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val sqCommittedEmpty = (sqHead === sqCommit) & (sqDrainState === 0.U(2))
     val anyLqInFlight    = lqInFlight.map[Referable[Bool]](x => x).reduce(_ | _)
 
-    io.lqEmpty          := lqEmpty
-    io.sqEmpty          := sqEmpty
-    io.sqCommittedEmpty := sqCommittedEmpty
-    io.memIdle          := sqCommittedEmpty & !reqValidReg & !anyLqInFlight
-    io.busy             := !lqEmpty | !sqEmpty | reqValidReg | (sqDrainState =/= 0.U(2)) | anyLqInFlight
+    io.lqEmpty            := lqEmpty
+    io.sqEmpty            := sqEmpty
+    io.sqCommittedEmpty   := sqCommittedEmpty
+    io.memIdle            := sqCommittedEmpty & !reqValidReg & !anyLqInFlight
+    io.headUncachedActive := !lqEmpty & readBoolSeq(lqUncached, lqHeadIdx, lqIdxB) &
+      (readBoolSeq(lqIssued, lqHeadIdx, lqIdxB) | readBoolSeq(lqDone, lqHeadIdx, lqIdxB))
+    io.busy               := !lqEmpty | !sqEmpty | reqValidReg | (sqDrainState =/= 0.U(2)) | anyLqInFlight
 
     // -------------------------------------------------------------------------
     // 4-wide Dispatch allocation counting and index assignment.
@@ -502,7 +512,8 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val stlfLdOff    = readUIntSeq(lqAddrOff, selStlfIdx, lqIdxB, 3)
     val stlfLdSz     = readUIntSeq(lqSize, selStlfIdx, lqIdxB, 2)
     val stlfLdUns    = readBoolSeq(lqUnsigned, selStlfIdx, lqIdxB)
-    val stlfValue    = extractLoad(stlfDword, stlfLdOff, stlfLdSz, stlfLdUns)
+    val stlfLdFp     = readBoolSeq(lqWritesFrd, selStlfIdx, lqIdxB)
+    val stlfValue    = extractLoad(stlfDword, stlfLdOff, stlfLdSz, stlfLdUns, stlfLdFp)
 
     // -------------------------------------------------------------------------
     // Memory Request Arbitration (Committed Store Drain > Speculative Load Issue).
@@ -536,7 +547,8 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val memRespLdOff    = readUIntSeq(lqAddrOff, memRespLqIdx, lqIdxB, 3)
     val memRespLdSz     = readUIntSeq(lqSize, memRespLqIdx, lqIdxB, 2)
     val memRespLdUns    = readBoolSeq(lqUnsigned, memRespLqIdx, lqIdxB)
-    val memRespLdVal    = extractLoad(io.memResp.bits.rdata, memRespLdOff, memRespLdSz, memRespLdUns)
+    val memRespLdFp     = readBoolSeq(lqWritesFrd, memRespLqIdx, lqIdxB)
+    val memRespLdVal    = extractLoad(io.memResp.bits.rdata, memRespLdOff, memRespLdSz, memRespLdUns, memRespLdFp)
 
     // Update registered request buffer and store drain FSM.
     when(reqBufAvail) {
@@ -626,9 +638,11 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.wb.robPtr    := wbPickLoad.?(wbLdRob, wbStRob)
     io.wb.pdst      := wbPickLoad.?(readUIntSeq(lqPdst, wbLdIdx, lqIdxB, pb), 0.U(pb))
     io.wb.writesRd  := wbPickLoad.?(readBoolSeq(lqWritesRd, wbLdIdx, lqIdxB) & !wbLdTrap, false.B)
+    io.wb.writesFrd := wbPickLoad.?(readBoolSeq(lqWritesFrd, wbLdIdx, lqIdxB) & !wbLdTrap, false.B)
     io.wb.value     := wbPickLoad.?(wbLdVal, 0.U(64))
     io.wb.trap      := wbPickLoad.?(wbLdTrap, wbStTrap)
-    io.wb.trapCause := wbPickLoad.?(readUIntSeq(lqTrapCause, wbLdIdx, lqIdxB, 4), readUIntSeq(sqTrapCause, wbStIdx, sqIdxB, 4))
+    val wbCause4    = wbPickLoad.?(readUIntSeq(lqTrapCause, wbLdIdx, lqIdxB, 4), readUIntSeq(sqTrapCause, wbStIdx, sqIdxB, 4))
+    io.wb.trapCause := (0.B(2) ## wbCause4.asBits).asUInt
     io.wb.trapTval  := wbPickLoad.?(wbLdAddr, wbStAddr)
     io.wb.memValid  := wbPickLoad.?(!wbLdTrap, !wbStTrap)
     io.wb.memWrite  := !wbPickLoad
@@ -666,6 +680,7 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           lqRobPtr(e)    := io.alloc(i).robPtr
           lqPdst(e)      := io.alloc(i).pdst
           lqWritesRd(e)  := io.alloc(i).writesRd
+          lqWritesFrd(e) := io.alloc(i).writesFrd
           lqSize(e)      := io.alloc(i).memSize
           lqUnsigned(e)  := io.alloc(i).memUnsigned
           lqAddrReady(e) := false.B

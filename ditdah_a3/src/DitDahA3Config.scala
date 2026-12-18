@@ -29,15 +29,28 @@ object DitDahA3Config:
 
   def document(p: DitDahA3Parameter): ujson.Value =
     val exts = Seq("I") ++
+      (if p.enableM then Seq("M") else Seq.empty) ++
       (if p.enableA then Seq("A") else Seq.empty) ++
-      (if p.enableC then Seq("C") else Seq.empty)
+      (if p.enableF then Seq("F") else Seq.empty) ++
+      (if p.enableD then Seq("D") else Seq.empty) ++
+      (if p.enableC then Seq("C") else Seq.empty) ++
+      (if p.enableBitManip then Seq("Zba", "Zbb", "Zbs") else Seq.empty) ++
+      (if p.enableZicond then Seq("Zicond") else Seq.empty) ++
+      (if p.enableZcb then Seq("Zcb") else Seq.empty) ++
+      (if p.enableZfa then Seq("Zfa") else Seq.empty) ++
+      (if p.enableZfhmin then Seq("Zfhmin") else Seq.empty) ++
+      (if p.enableHypervisor then Seq("H") else Seq.empty)
+    val privStr =
+      if p.enableHypervisor then "M/S/U/H"
+      else if p.enableSupervisor then "M/S/U"
+      else "M"
     ujson.Obj(
       "product" -> p.productName,
       "schemaVersion" -> 1,
       "status" -> "development",
       "implementation" -> ujson.Obj(
         "extensions" -> ujson.Arr.from(exts.map(ujson.Str(_))),
-        "privilege" -> "M",
+        "privilege" -> privStr,
         "translation" -> "Bare",
         "executionModel" -> "out-of-order",
         "fetchWidth" -> p.fetchWidth,
@@ -46,7 +59,10 @@ object DitDahA3Config:
         "retireWidth" -> p.retireWidth,
         "robEntries" -> p.robEntries,
         "intPrfEntries" -> p.intPrfEntries,
+        "fpPrfEntries" -> p.fpPrfEntries,
         "intIqEntries" -> p.intIqEntries,
+        "fpIqEntries" -> p.fpIqEntries,
+        "pmpEntries" -> p.pmpEntries,
         "branchCheckpoints" -> p.branchCheckpoints,
         "enableC" -> p.enableC,
         "btbEntries" -> p.btbEntries,
@@ -115,6 +131,10 @@ object DitDahA3Config:
     rejects { DitDahA3Parameter(sqEntries = 5); () }
     rejects { DitDahA3Parameter(l1DMshrEntries = 3); () }
     rejects { DitDahA3Parameter(l1DBytes = 8192); () }
+    rejects { DitDahA3Parameter(fpPrfEntries = 32); () }
+    rejects { DitDahA3Parameter(enableF = false, enableD = true); () }
+    rejects { DitDahA3Parameter(enableC = false, enableZcb = true); () }
+    rejects { DitDahA3Parameter(pmpEntries = 8); () }
     rejects { parameter(ujson.Obj("unknownField" -> 1)); () }
     println("DitDah-A3 configuration contracts passed")
 

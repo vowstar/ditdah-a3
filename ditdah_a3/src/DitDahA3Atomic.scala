@@ -11,6 +11,7 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 class DitDahA3AtomicIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   private val lsuIdxB = math.max(parameter.lqIdxBits, parameter.sqIdxBits)
+  private val pdstB   = math.max(parameter.physRegBits, parameter.fpPhysRegBits)
 
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
@@ -18,6 +19,7 @@ class DitDahA3AtomicIO(parameter: DitDahA3Parameter) extends HWBundle(parameter)
   val headLsu      = Flipped(new RobHeadLsuInfo(parameter.physRegBits, parameter.robPtrBits))
   val op1          = Flipped(UInt(64))
   val op2          = Flipped(UInt(64))
+  val pmpAllowed   = Flipped(Bool())
   val start        = Flipped(Bool())
   val coreFlush    = Flipped(Bool())
   val trapFlush    = Flipped(Bool())
@@ -133,7 +135,7 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
 
     val startLen  = (io.headLsu.memSize === 2.U(2)).?(4.U(64), 8.U(64))
     val startMis  = (io.headLsu.memSize === 2.U(2)).?(io.op1.asBits.bits(1, 0) =/= 0.B(2), io.op1.asBits.bits(2, 0) =/= 0.B(3))
-    val startPerm = regionAtomic(parameter, io.op1, startLen)
+    val startPerm = regionAtomic(parameter, io.op1, startLen) & io.pmpAllowed
     val startUnc  = !regionCacheable(parameter, io.op1, startLen)
     val startLr   = io.headLsu.amoOp === 0x02.U(5)
     val startSc   = io.headLsu.amoOp === 0x03.U(5)
@@ -175,9 +177,10 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
     io.wb.robPtr    := robPtrReg
     io.wb.pdst      := pdstReg
     io.wb.writesRd  := wrRdReg & !trapReg
+    io.wb.writesFrd := false.B
     io.wb.value     := retValReg
     io.wb.trap      := trapReg
-    io.wb.trapCause := causeReg
+    io.wb.trapCause := (0.B(2) ## causeReg.asBits).asUInt
     io.wb.trapTval  := addrReg
     io.wb.memValid  := memValReg
     io.wb.memWrite  := memWrReg

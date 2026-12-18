@@ -58,10 +58,24 @@ case class DitDahA3Parameter(
   retireWidth: Int = 4,
   archRegs: Int = 32,
   intPrfEntries: Int = 64,
+  fpPrfEntries: Int = 64,
   robEntries: Int = 32,
   intIqEntries: Int = 8,
+  fpIqEntries: Int = 8,
   branchCheckpoints: Int = 4,
+  enableM: Boolean = true,
+  enableA: Boolean = true,
+  enableF: Boolean = true,
+  enableD: Boolean = true,
   enableC: Boolean = true,
+  enableBitManip: Boolean = true,
+  enableZicond: Boolean = true,
+  enableZcb: Boolean = true,
+  enableZfa: Boolean = true,
+  enableZfhmin: Boolean = true,
+  enableSupervisor: Boolean = true,
+  enableHypervisor: Boolean = true,
+  pmpEntries: Int = 16,
   btbEntries: Int = 64,
   tageEntries: Int = 64,
   rasEntries: Int = 8,
@@ -69,7 +83,6 @@ case class DitDahA3Parameter(
   lqEntries: Int = 16,
   sqEntries: Int = 16,
   l1DMshrEntries: Int = 4,
-  enableA: Boolean = true,
   physicalAddressBits: Int = 48,
   virtualAddressBits: Int = 0,
   axiDataBits: Int = 128,
@@ -95,8 +108,18 @@ case class DitDahA3Parameter(
   require(Set(16, 64, 96, 128, 160).contains(intPrfEntries),
     "intPrfEntries must be 16 (formal), 64, 96, 128, or 160")
   require(intPrfEntries >= archRegs + 8, "intPrfEntries must exceed archRegs by at least 8")
+  require(Set(16, 64, 96, 128).contains(fpPrfEntries),
+    "fpPrfEntries must be 16 (formal), 64, 96, or 128")
+  require(fpPrfEntries >= archRegs + 8, "fpPrfEntries must exceed archRegs by at least 8")
   require(Set(8, 32, 64, 128).contains(robEntries), "robEntries must be 8 (formal), 32, 64, or 128")
   require(Set(4, 8, 12, 16, 24).contains(intIqEntries), "intIqEntries must be 4, 8, 12, 16, or 24")
+  require(Set(4, 8, 12, 16, 24).contains(fpIqEntries), "fpIqEntries must be 4, 8, 12, 16, or 24")
+  require(!enableD || enableF, "enableD requires enableF")
+  require(!enableZcb || enableC, "enableZcb requires enableC")
+  require(!enableZfa || enableF, "enableZfa requires enableF")
+  require(!enableZfhmin || enableF, "enableZfhmin requires enableF")
+  require(!enableHypervisor || enableSupervisor, "enableHypervisor requires enableSupervisor")
+  require(Set(0, 4, 16, 32).contains(pmpEntries), "pmpEntries must be 0, 4 (formal), 16, or 32")
   require(Set(1, 2, 4, 8).contains(branchCheckpoints), "branchCheckpoints must be 1, 2, 4, or 8")
   require(Set(8, 16, 32, 64, 128, 256).contains(btbEntries), "btbEntries must be a power of two between 8 and 256")
   require(Set(8, 16, 32, 64, 128, 256).contains(tageEntries), "tageEntries must be a power of two between 8 and 256")
@@ -134,6 +157,7 @@ case class DitDahA3Parameter(
   val productName: String = "DitDah-A3"
   def archRegBits: Int = 32 - Integer.numberOfLeadingZeros(archRegs - 1)
   def physRegBits: Int = 32 - Integer.numberOfLeadingZeros(intPrfEntries - 1)
+  def fpPhysRegBits: Int = 32 - Integer.numberOfLeadingZeros(fpPrfEntries - 1)
   def robIdxBits: Int = 32 - Integer.numberOfLeadingZeros(robEntries - 1)
   def robPtrBits: Int = robIdxBits + 1
   def ckptIdxBits: Int = math.max(1, 32 - Integer.numberOfLeadingZeros(branchCheckpoints - 1))
@@ -175,9 +199,12 @@ object DitDahA3Parameter:
   def formalUnit: DitDahA3Parameter = DitDahA3Parameter(
     archRegs = 8,
     intPrfEntries = 16,
+    fpPrfEntries = 16,
     robEntries = 8,
     intIqEntries = 4,
+    fpIqEntries = 4,
     branchCheckpoints = 2,
+    pmpEntries = 4,
     enableC = true,
     btbEntries = 8,
     tageEntries = 8,
@@ -203,10 +230,24 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "retireWidth" -> writeJs(p.retireWidth),
       "archRegs" -> writeJs(p.archRegs),
       "intPrfEntries" -> writeJs(p.intPrfEntries),
+      "fpPrfEntries" -> writeJs(p.fpPrfEntries),
       "robEntries" -> writeJs(p.robEntries),
       "intIqEntries" -> writeJs(p.intIqEntries),
+      "fpIqEntries" -> writeJs(p.fpIqEntries),
       "branchCheckpoints" -> writeJs(p.branchCheckpoints),
+      "enableM" -> writeJs(p.enableM),
+      "enableA" -> writeJs(p.enableA),
+      "enableF" -> writeJs(p.enableF),
+      "enableD" -> writeJs(p.enableD),
       "enableC" -> writeJs(p.enableC),
+      "enableBitManip" -> writeJs(p.enableBitManip),
+      "enableZicond" -> writeJs(p.enableZicond),
+      "enableZcb" -> writeJs(p.enableZcb),
+      "enableZfa" -> writeJs(p.enableZfa),
+      "enableZfhmin" -> writeJs(p.enableZfhmin),
+      "enableSupervisor" -> writeJs(p.enableSupervisor),
+      "enableHypervisor" -> writeJs(p.enableHypervisor),
+      "pmpEntries" -> writeJs(p.pmpEntries),
       "btbEntries" -> writeJs(p.btbEntries),
       "tageEntries" -> writeJs(p.tageEntries),
       "rasEntries" -> writeJs(p.rasEntries),
@@ -214,7 +255,6 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "lqEntries" -> writeJs(p.lqEntries),
       "sqEntries" -> writeJs(p.sqEntries),
       "l1DMshrEntries" -> writeJs(p.l1DMshrEntries),
-      "enableA" -> writeJs(p.enableA),
       "physicalAddressBits" -> writeJs(p.physicalAddressBits),
       "virtualAddressBits" -> writeJs(p.virtualAddressBits),
       "axiDataBits" -> writeJs(p.axiDataBits),
@@ -242,10 +282,24 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         retireWidth = get("retireWidth", d.retireWidth),
         archRegs = get("archRegs", d.archRegs),
         intPrfEntries = get("intPrfEntries", d.intPrfEntries),
+        fpPrfEntries = get("fpPrfEntries", d.fpPrfEntries),
         robEntries = get("robEntries", d.robEntries),
         intIqEntries = get("intIqEntries", d.intIqEntries),
+        fpIqEntries = get("fpIqEntries", d.fpIqEntries),
         branchCheckpoints = get("branchCheckpoints", d.branchCheckpoints),
+        enableM = get("enableM", d.enableM),
+        enableA = get("enableA", d.enableA),
+        enableF = get("enableF", d.enableF),
+        enableD = get("enableD", d.enableD),
         enableC = get("enableC", d.enableC),
+        enableBitManip = get("enableBitManip", d.enableBitManip),
+        enableZicond = get("enableZicond", d.enableZicond),
+        enableZcb = get("enableZcb", d.enableZcb),
+        enableZfa = get("enableZfa", d.enableZfa),
+        enableZfhmin = get("enableZfhmin", d.enableZfhmin),
+        enableSupervisor = get("enableSupervisor", d.enableSupervisor),
+        enableHypervisor = get("enableHypervisor", d.enableHypervisor),
+        pmpEntries = get("pmpEntries", d.pmpEntries),
         btbEntries = get("btbEntries", d.btbEntries),
         tageEntries = get("tageEntries", d.tageEntries),
         rasEntries = get("rasEntries", d.rasEntries),
@@ -253,7 +307,6 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         lqEntries = get("lqEntries", d.lqEntries),
         sqEntries = get("sqEntries", d.sqEntries),
         l1DMshrEntries = get("l1DMshrEntries", d.l1DMshrEntries),
-        enableA = get("enableA", d.enableA),
         physicalAddressBits = get("physicalAddressBits", d.physicalAddressBits),
         virtualAddressBits = get("virtualAddressBits", d.virtualAddressBits),
         axiDataBits = get("axiDataBits", d.axiDataBits),

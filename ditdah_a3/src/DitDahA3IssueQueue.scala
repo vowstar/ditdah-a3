@@ -12,12 +12,16 @@ class IqEntryPayload(
   robPtrBits: Int,
   ckptIdxBits: Int,
   ftqPtrBits: Int,
-  lsuIdxBits: Int = 4
+  lsuIdxBits: Int = 4,
+  fpPhysBits: Int = 6
 ) extends Bundle:
+  private val src2Bits = math.max(physBits, fpPhysBits)
   val robPtr       = Aligned(UInt(robPtrBits))
   val pc           = Aligned(UInt(64))
+  val insn         = Aligned(UInt(32))
   val insnLen2     = Aligned(Bool())
   val aluOp        = Aligned(UInt(4))
+  val isBitManip   = Aligned(Bool())
   val isWord       = Aligned(Bool())
   val useImm       = Aligned(Bool())
   val brOp         = Aligned(UInt(3))
@@ -29,11 +33,12 @@ class IqEntryPayload(
   val ckptId       = Aligned(UInt(ckptIdxBits))
   val ftqPtr       = Aligned(UInt(ftqPtrBits))
   val isStore      = Aligned(Bool())
+  val isFpSrc2     = Aligned(Bool())
   val memSize      = Aligned(UInt(2))
   val memUnsigned  = Aligned(Bool())
   val lsuIdx       = Aligned(UInt(lsuIdxBits))
   val prs1         = Aligned(UInt(physBits))
-  val prs2         = Aligned(UInt(physBits))
+  val prs2         = Aligned(UInt(src2Bits))
   val rdy1         = Aligned(Bool())
   val rdy2         = Aligned(Bool())
   val pdst         = Aligned(UInt(physBits))
@@ -53,18 +58,19 @@ class DitDahA3IssueQueueIO(parameter: DitDahA3Parameter) extends HWBundle(parame
   private val lsuIdxB = math.max(parameter.lqIdxBits, parameter.sqIdxBits)
 
   val enqValid = Flipped(Vec(2, Bool()))
-  val enqBits  = Flipped(Vec(2, new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits, lsuIdxB)))
+  val enqBits  = Flipped(Vec(2, new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits, lsuIdxB, parameter.fpPhysRegBits)))
   val enqFire  = Flipped(Bool())
   val canEnq   = Aligned(Bool())
 
-  val cdb = Flipped(Vec(4, new CdbWakeupPort(parameter.physRegBits)))
+  val cdb   = Flipped(Vec(5, new CdbWakeupPort(parameter.physRegBits)))
+  val fpCdb = Flipped(Vec(3, new CdbWakeupPort(parameter.fpPhysRegBits)))
 
   val flush        = Flipped(Bool())
   val branchSquash = Flipped(Bool())
   val robHead      = Flipped(UInt(parameter.robPtrBits))
   val squashRobPtr = Flipped(UInt(parameter.robPtrBits))
 
-  val issue = Aligned(new Decoupled(new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits, lsuIdxB)))
+  val issue = Aligned(new Decoupled(new IqEntryPayload(parameter.physRegBits, parameter.robPtrBits, parameter.ckptIdxBits, parameter.ftqPtrBits, lsuIdxB, parameter.fpPhysRegBits)))
 
 @generator
 object DitDahA3IssueQueue
@@ -78,6 +84,7 @@ object DitDahA3IssueQueue
 
     val depth = parameter.intIqEntries
     val pb    = parameter.physRegBits
+    val fpb   = parameter.fpPhysRegBits
     val rpb   = parameter.robPtrBits
     val cb    = parameter.ckptIdxBits
     val fb    = parameter.ftqPtrBits
@@ -86,12 +93,17 @@ object DitDahA3IssueQueue
     val idxB  = math.max(1, 32 - Integer.numberOfLeadingZeros(depth - 1))
 
     val validArr = Seq.fill(depth)(RegInit(false.B))
-    val payload  = Seq.fill(depth)(Reg(new IqEntryPayload(pb, rpb, cb, fb, lb)))
+    val payload  = Seq.fill(depth)(Reg(new IqEntryPayload(pb, rpb, cb, fb, lb, fpb)))
     val count    = RegInit(0.U(cntB))
 
     def cdbHit(preg: Referable[UInt])(using org.llvm.mlir.scalalib.capi.ir.Block): Referable[Bool] =
-      (preg =/= 0.U(pb)) &
-        (0 until 4).map(k => io.cdb(k).valid & (io.cdb(k).pdst === preg)).reduce(_ | _)
+      val pInt = preg.asBits.bits(pb - 1, 0).asUInt
+      (pInt =/= 0.U(pb)) &
+        (0 until 5).map[Referable[Bool]](k => io.cdb(k).valid & (io.cdb(k).pdst === pInt)).reduce(_ | _)
+
+    def fpCdbHit(preg: Referable[UInt])(using org.llvm.mlir.scalalib.capi.ir.Block): Referable[Bool] =
+      val pFp = preg.asBits.bits(fpb - 1, 0).asUInt
+      (0 until 3).map[Referable[Bool]](k => io.fpCdb(k).valid & (io.fpCdb(k).pdst === pFp)).reduce(_ | _)
 
     // Enqueue count and capacity check (registered count avoids issue->dispatch comb loop).
     val enqCount = Wire(UInt(2))
@@ -117,7 +129,7 @@ object DitDahA3IssueQueue
       }
 
     io.issue.valid := selValid & !io.flush & !io.branchSquash
-    val selBits = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb))
+    val selBits = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb, fpb))
     selBits :<= payload(0)
     for i <- 0 until depth do
       when(selIdx === i.U(idxB)) { selBits :<= payload(i) }
@@ -128,15 +140,16 @@ object DitDahA3IssueQueue
 
     // Compact up to 2 incoming enqueues with same-cycle CDB wakeup snooping.
     def snoopEntry(in: Referable[IqEntryPayload]): Referable[IqEntryPayload] =
-      val out = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb))
+      val out = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb, fpb))
       out :<= in
+      val s2Wake = in.isFpSrc2.?(fpCdbHit(in.prs2), (in.prs2.asBits.bits(pb - 1, 0).asUInt === 0.U(pb)) | cdbHit(in.prs2))
       out.rdy1 := in.rdy1 | (in.prs1 === 0.U(pb)) | cdbHit(in.prs1)
-      out.rdy2 := in.rdy2 | (in.prs2 === 0.U(pb)) | cdbHit(in.prs2)
+      out.rdy2 := in.rdy2 | s2Wake
       out
 
     val enq0Snooped = snoopEntry(io.enqBits(0))
     val enq1Snooped = snoopEntry(io.enqBits(1))
-    val pack0 = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb))
+    val pack0 = Wire(new IqEntryPayload(pb, rpb, cb, fb, lb, fpb))
     pack0 :<= io.enqValid(0).?(enq0Snooped, enq1Snooped)
     val pack1 = enq1Snooped
 
@@ -154,7 +167,7 @@ object DitDahA3IssueQueue
     val baseCount = doIssue.?((count - 1.U(cntB)).asBits.bits(cntB - 1, 0).asUInt, count)
     val nextCount = doEnq.?((baseCount + enqCntExt).asBits.bits(cntB - 1, 0).asUInt, baseCount)
     val slotWake1 = Seq.tabulate(depth)(i => cdbHit(payload(i).prs1))
-    val slotWake2 = Seq.tabulate(depth)(i => cdbHit(payload(i).prs2))
+    val slotWake2 = Seq.tabulate(depth)(i => payload(i).isFpSrc2.?(fpCdbHit(payload(i).prs2), cdbHit(payload(i).prs2)))
 
     when(io.flush) {
       count := 0.U(cntB)

@@ -40,6 +40,7 @@ if ! command -v configure-ditdah-a3 >/dev/null 2>&1; then
   _a3_sby="$(_a3_pick_with_file "bin/sby" /nix/store/*-sby-*)"
   _a3_bitwuzla="$(_a3_pick_with_file "bin/bitwuzla" /nix/store/*-bitwuzla-*)"
   _a3_reuse="$(_a3_pick_with_file "bin/reuse" /nix/store/*-reuse-6.*)"
+  _a3_spike="$(_a3_pick_with_file "bin/spike" /nix/store/*-spike-*)"
   _a3_maven="$(_a3_pick_with_file "org/scala-lang/scala3-compiler_3/3.8.4/scala3-compiler_3-3.8.4.pom" /nix/store/*-mtf-maven-repository)"
 
   _a3_slang=""
@@ -68,5 +69,5 @@ if ! command -v configure-ditdah-a3 >/dev/null 2>&1; then
     export COURSIER_REPOSITORIES="file://${_a3_maven}"
     export DITDAH_SCALA_OFFLINE="1"
   fi
-  export PATH="${_a3_root}/scripts/bin:${_a3_circt}/bin:${_a3_verilator}/bin:${_a3_sby}/bin:${_a3_bitwuzla}/bin:${_a3_yosys}/bin:${_a3_scala}/bin:${_a3_reuse}/bin:${PATH}"
+  export PATH="${_a3_root}/scripts/bin:${_a3_circt}/bin:${_a3_verilator}/bin:${_a3_sby}/bin:${_a3_bitwuzla}/bin:${_a3_yosys}/bin:${_a3_scala}/bin:${_a3_reuse}/bin:${_a3_spike:+${_a3_spike}/bin:}${PATH}"
 fi

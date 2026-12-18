@@ -43,6 +43,7 @@ def main() -> int:
             if m:
                 raise AssertionError(f"Forbidden token {m.group(0)!r} found in production {sv.name}")
 
+        waiver = [str(REPO_ROOT / "rtl" / "hardfloat_lint.vlt")] if (out / "DitDahA3FloatLibrary.sv").is_file() else []
         subprocess.run(
             [
                 "verilator",
@@ -51,6 +52,7 @@ def main() -> int:
                 "-Wno-DECLFILENAME",
                 "-Wno-UNUSED",
                 "-Wno-PINCONNECTEMPTY",
+                *waiver,
                 "--top-module", "DitDahA3",
                 "-f", str(out / "filelist.f"),
             ],
@@ -69,6 +71,7 @@ def main() -> int:
         )
         manifest = json.loads((out_fpga / "fpga_memory_manifest.json").read_text(encoding="utf-8"))
         assert manifest["replacedCount"] >= 2, f"Expected >=2 replaced StorageArray modules, got {manifest}"
+        waiver_fpga = [str(REPO_ROOT / "rtl" / "hardfloat_lint.vlt")] if (out_fpga / "DitDahA3FloatLibrary.sv").is_file() else []
         subprocess.run(
             [
                 "verilator",
@@ -77,6 +80,7 @@ def main() -> int:
                 "-Wno-DECLFILENAME",
                 "-Wno-UNUSED",
                 "-Wno-PINCONNECTEMPTY",
+                *waiver_fpga,
                 "--top-module", "DitDahA3",
                 "-f", str(out_fpga / "filelist.f"),
             ],

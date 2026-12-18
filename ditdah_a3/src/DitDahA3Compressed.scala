@@ -9,9 +9,9 @@ import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
-/** Combinational RV64C 16-bit to RV64I 32-bit instruction expander (returns 0 on illegal encoding). */
+/** Combinational RV64C (and optional RV64D / Zcb) 16-bit to 32-bit instruction expander (returns 0 on illegal encoding). */
 object DitDahA3Compressed:
-  def expand(raw: Referable[UInt])(using Arena, Context, Block, InstanceContext): Referable[Bits] =
+  def expand(raw: Referable[UInt], enableZcb: Boolean = false, enableD: Boolean = false)(using Arena, Context, Block, InstanceContext): Referable[Bits] =
     val c         = raw.asBits
     val rd        = c.bits(11, 7)
     val rs2       = c.bits(6, 2)
@@ -24,10 +24,10 @@ object DitDahA3Compressed:
       imm ## a ## f.B(3) ## d ## (if word then 0x1b else 0x13).B(7)
     def encR(d: Referable[Bits], a: Referable[Bits], b: Referable[Bits], f: Referable[Bits], upper: Int = 0, word: Boolean = false)(using Block) =
       upper.B(7) ## b ## a ## f ## d ## (if word then 0x3b else 0x33).B(7)
-    def encLoad(d: Referable[Bits], a: Referable[Bits], imm: Referable[Bits], f: Int)(using Block) =
-      imm ## a ## f.B(3) ## d ## 0x03.B(7)
-    def encStore(a: Referable[Bits], b: Referable[Bits], imm: Referable[Bits], f: Int)(using Block) =
-      imm.bits(11, 5) ## b ## a ## f.B(3) ## imm.bits(4, 0) ## 0x23.B(7)
+    def encLoad(d: Referable[Bits], a: Referable[Bits], imm: Referable[Bits], f: Int, fp: Boolean = false)(using Block) =
+      imm ## a ## f.B(3) ## d ## (if fp then 0x07 else 0x03).B(7)
+    def encStore(a: Referable[Bits], b: Referable[Bits], imm: Referable[Bits], f: Int, fp: Boolean = false)(using Block) =
+      imm.bits(11, 5) ## b ## a ## f.B(3) ## imm.bits(4, 0) ## (if fp then 0x27 else 0x23).B(7)
 
     val out = Wire(Bits(32))
     out := 0.B(32)
@@ -38,10 +38,21 @@ object DitDahA3Compressed:
       when((c.bits(15, 13) === 0.B(3)) & (spOffset =/= 0.B(12))) { out := encI(target, 2.B(5), spOffset) }
       val offW = 0.B(5) ## c.bits(5, 5) ## c.bits(12, 10) ## c.bits(6, 6) ## 0.B(2)
       val offD = 0.B(4) ## c.bits(6, 5) ## c.bits(12, 10) ## 0.B(3)
+      if enableD then
+        when(c.bits(15, 13) === 1.B(3)) { out := encLoad(target, compact, offD, 3, fp = true) }
+        when(c.bits(15, 13) === 5.B(3)) { out := encStore(compact, target, offD, 3, fp = true) }
       when(c.bits(15, 13) === 2.B(3)) { out := encLoad(target, compact, offW, 2) }
       when(c.bits(15, 13) === 3.B(3)) { out := encLoad(target, compact, offD, 3) }
       when(c.bits(15, 13) === 6.B(3)) { out := encStore(compact, target, offW, 2) }
       when(c.bits(15, 13) === 7.B(3)) { out := encStore(compact, target, offD, 3) }
+      if enableZcb then
+        val offB = 0.B(10) ## c.bits(5, 5) ## c.bits(6, 6)
+        val offH = 0.B(10) ## c.bits(5, 5) ## 0.B(1)
+        when(c.bits(15, 10) === 0x20.B(6)) { out := encLoad(target, compact, offB, 4) }
+        when((c.bits(15, 10) === 0x21.B(6)) & !c.bit(6)) { out := encLoad(target, compact, offH, 5) }
+        when((c.bits(15, 10) === 0x21.B(6)) & c.bit(6)) { out := encLoad(target, compact, offH, 1) }
+        when(c.bits(15, 10) === 0x22.B(6)) { out := encStore(compact, target, offB, 0) }
+        when((c.bits(15, 10) === 0x23.B(6)) & !c.bit(6)) { out := encStore(compact, target, offH, 1) }
     }
 
     // Quadrant 01
@@ -74,6 +85,18 @@ object DitDahA3Compressed:
             out := encR(compact, compact, target, 0.B(3), word = true)
             when(!c.bit(5)) { out := encR(compact, compact, target, 0.B(3), 32, word = true) }
           }
+          if enableZcb then
+            when(c.bit(12) & (c.bits(6, 5) === 2.B(2))) {
+              out := encR(compact, compact, target, 0.B(3), upper = 1)
+            }
+            when(c.bit(12) & (c.bits(6, 5) === 3.B(2))) {
+              when(c.bits(4, 2) === 0.B(3)) { out := encI(compact, compact, 0x0ff.B(12), f = 7) }
+              when(c.bits(4, 2) === 1.B(3)) { out := encI(compact, compact, 0x604.B(12), f = 1) }
+              when(c.bits(4, 2) === 2.B(3)) { out := encR(compact, compact, 0.B(5), 4.B(3), upper = 4, word = true) }
+              when(c.bits(4, 2) === 3.B(3)) { out := encI(compact, compact, 0x605.B(12), f = 1) }
+              when(c.bits(4, 2) === 4.B(3)) { out := encR(compact, compact, 0.B(5), 0.B(3), upper = 4, word = true) }
+              when(c.bits(4, 2) === 5.B(3)) { out := encI(compact, compact, 0xfff.B(12), f = 4) }
+            }
         }
       }
       when(c.bits(15, 13) === 5.B(3)) {
@@ -92,10 +115,14 @@ object DitDahA3Compressed:
       when(c.bits(15, 13) === 0.B(3)) { out := encI(rd, rd, shift, 1) }
       val ldOffW = 0.B(4) ## c.bits(3, 2) ## c.bits(12, 12) ## c.bits(6, 4) ## 0.B(2)
       val ldOffD = 0.B(3) ## c.bits(4, 2) ## c.bits(12, 12) ## c.bits(6, 5) ## 0.B(3)
+      if enableD then
+        when(c.bits(15, 13) === 1.B(3)) { out := encLoad(rd, 2.B(5), ldOffD, 3, fp = true) }
       when((c.bits(15, 13) === 2.B(3)) & (rd =/= 0.B(5))) { out := encLoad(rd, 2.B(5), ldOffW, 2) }
       when((c.bits(15, 13) === 3.B(3)) & (rd =/= 0.B(5))) { out := encLoad(rd, 2.B(5), ldOffD, 3) }
       val stOffW = 0.B(4) ## c.bits(8, 7) ## c.bits(12, 9) ## 0.B(2)
       val stOffD = 0.B(3) ## c.bits(9, 7) ## c.bits(12, 10) ## 0.B(3)
+      if enableD then
+        when(c.bits(15, 13) === 5.B(3)) { out := encStore(2.B(5), rs2, stOffD, 3, fp = true) }
       when(c.bits(15, 13) === 6.B(3)) { out := encStore(2.B(5), rs2, stOffW, 2) }
       when(c.bits(15, 13) === 7.B(3)) { out := encStore(2.B(5), rs2, stOffD, 3) }
       when(c.bits(15, 13) === 4.B(3)) {

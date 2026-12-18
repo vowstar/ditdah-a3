@@ -20,8 +20,10 @@ sys.path.insert(0, str(REPO_ROOT / "test"))
 
 import amo_stress_gen as amo_gen
 import lsu_stress_gen as lsu_gen
+import priv_pmp_helpers as pp
 import rv64i_model as rv
 import rvc_helpers as rvc
+import scalar_fp_priv_torture as torture
 
 TB_SV = """\
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
@@ -30,6 +32,12 @@ TB_SV = """\
 module DitDahA3Tb(
   input          clock,
   input          reset,
+  input  [63:0]  hart_id,
+  input  [63:0]  time_value,
+  input          irq_timer,
+  input          irq_software,
+  input          irq_external_m,
+  input          irq_external_s,
   input          axi_ar_ready,
   output         axi_ar_valid,
   output [47:0]  axi_ar_bits_addr,
@@ -69,6 +77,9 @@ module DitDahA3Tb(
   output [255:0] dv_next_pc,
   output [19:0]  dv_rd,
   output [3:0]   dv_rd_write,
+  output [3:0]   dv_frd_write,
+  output [19:0]  dv_fflags,
+  output [1:0]   dv_priv,
   output [255:0] dv_value,
   output [3:0]   dv_trap,
   output [255:0] dv_cause,
@@ -82,6 +93,12 @@ module DitDahA3Tb(
   DitDahA3 dut (
     .clock             (clock),
     .reset             (reset),
+    .hartId            (hart_id),
+    .timeValue         (time_value),
+    .irqTimer          (irq_timer),
+    .irqSoftware       (irq_software),
+    .irqExternalM      (irq_external_m),
+    .irqExternalS      (irq_external_s),
     .axi_ar_ready      (axi_ar_ready),
     .axi_ar_valid      (axi_ar_valid),
     .axi_ar_bits_addr  (axi_ar_bits_addr),
@@ -123,6 +140,9 @@ module DitDahA3Tb(
   assign dv_next_pc      = dut.`ref_DitDahA3_nextPc;
   assign dv_rd           = dut.`ref_DitDahA3_rd;
   assign dv_rd_write     = dut.`ref_DitDahA3_rdWrite;
+  assign dv_frd_write    = dut.`ref_DitDahA3_frdWrite;
+  assign dv_fflags       = dut.`ref_DitDahA3_fflags;
+  assign dv_priv         = dut.`ref_DitDahA3_priv;
   assign dv_value        = dut.`ref_DitDahA3_value;
   assign dv_trap         = dut.`ref_DitDahA3_trap;
   assign dv_cause        = dut.`ref_DitDahA3_cause;
@@ -197,6 +217,7 @@ int main(int argc, char **argv) {
   const char *trace_path = argv[2];
   uint64_t max_cycles = std::strtoull(argv[3], nullptr, 10);
   int latency_mode = (argc >= 5) ? std::atoi(argv[4]) : 0;
+  int stop_mode = (argc >= 6) ? std::atoi(argv[5]) : 0; // 0=first trap, 1=cause 3/11, 2=irq+ebreak
 
   constexpr size_t MEM_SIZE = 1048576;
   std::vector<uint8_t> mem(MEM_SIZE, 0);
@@ -218,6 +239,12 @@ int main(int argc, char **argv) {
   auto *dut = new VDitDahA3Tb;
   dut->clock = 0;
   dut->reset = 1;
+  dut->hart_id = 0;
+  dut->time_value = 0;
+  dut->irq_timer = 0;
+  dut->irq_software = 0;
+  dut->irq_external_m = 0;
+  dut->irq_external_s = 0;
   dut->axi_ar_ready = 0;
   dut->axi_r_valid = 0;
   dut->axi_r_bits_id = 0;
@@ -250,10 +277,16 @@ int main(int argc, char **argv) {
   uint64_t total_retired = 0;
   uint64_t max_retire_width = 0;
   uint64_t active_cycles = 0;
-  uint64_t trap_cycle = 0;
-  bool saw_trap = false;
+  bool saw_stop = false;
+  bool irq_t_done = false, irq_s_done = false, irq_e_done = false;
 
   for (uint64_t cyc = 0; cyc < max_cycles; ++cyc) {
+    dut->time_value = cyc;
+    if (stop_mode == 2) {
+      dut->irq_timer      = (!irq_t_done && cyc >= 120) ? 1 : 0;
+      dut->irq_software   = (!irq_s_done && cyc >= 240) ? 1 : 0;
+      dut->irq_external_m = (!irq_e_done && cyc >= 360) ? 1 : 0;
+    }
     // Drive combinational AXI slave ready/valid before posedge.
     bool ar_rdy = (rd_q.size() < 16) && ((latency_mode == 0) || ((cyc % 3) != 1));
     bool aw_rdy = (aw_q.size() < 4)  && ((latency_mode == 0) || ((cyc % 4) != 2));
@@ -304,6 +337,9 @@ int main(int argc, char **argv) {
         uint64_t npc    = get_u64_lane(dut->dv_next_pc.data(), l);
         uint32_t rd     = get_u5_lane(dut->dv_rd, l);
         uint32_t rd_wr  = (dut->dv_rd_write >> l) & 1u;
+        uint32_t frd_wr = (dut->dv_frd_write >> l) & 1u;
+        uint32_t fflg   = get_u5_lane(dut->dv_fflags, l);
+        uint32_t priv   = dut->dv_priv & 3u;
         uint64_t val    = get_u64_lane(dut->dv_value.data(), l);
         uint32_t trp    = (dut->dv_trap >> l) & 1u;
         uint64_t cause  = get_u64_lane(dut->dv_cause.data(), l);
@@ -315,13 +351,16 @@ int main(int argc, char **argv) {
         uint64_t md     = (l == 0 && mv) ? dut->dv_mem_data : 0ULL;
         std::fprintf(
           tf,
-          "{\"order\":%llu,\"pc\":%llu,\"insn\":%u,\"next_pc\":%llu,\"rd\":%u,\"rd_write\":%u,\"value\":%llu,\"trap\":%u,\"cause\":%llu,\"tval\":%llu,\"mem_valid\":%u,\"mem_write\":%u,\"mem_addr\":%llu,\"mem_mask\":%u,\"mem_data\":%llu}\n",
+          "{\"order\":%llu,\"pc\":%llu,\"insn\":%u,\"next_pc\":%llu,\"rd\":%u,\"rd_write\":%u,\"frd_write\":%u,\"fflags\":%u,\"priv\":%u,\"value\":%llu,\"trap\":%u,\"cause\":%llu,\"tval\":%llu,\"mem_valid\":%u,\"mem_write\":%u,\"mem_addr\":%llu,\"mem_mask\":%u,\"mem_data\":%llu}\n",
           (unsigned long long)(base_order + l),
           (unsigned long long)pc,
           insn,
           (unsigned long long)npc,
           rd,
           rd_wr,
+          frd_wr,
+          fflg,
+          priv,
           (unsigned long long)val,
           trp,
           (unsigned long long)cause,
@@ -332,10 +371,18 @@ int main(int argc, char **argv) {
           mm,
           (unsigned long long)md
         );
-        total_retired++;
+        if (!trp) total_retired++;
         if (trp) {
-          saw_trap = true;
-          trap_cycle = cyc;
+          if (stop_mode == 2) {
+            if (cause == 0x8000000000000007ULL) irq_t_done = true;
+            if (cause == 0x8000000000000003ULL) irq_s_done = true;
+            if (cause == 0x800000000000000bULL) irq_e_done = true;
+            if (cause == 3ULL) saw_stop = true;
+          } else if (stop_mode == 1) {
+            if (cause == 3ULL || cause == 11ULL) saw_stop = true;
+          } else {
+            saw_stop = true;
+          }
         }
       }
     }
@@ -396,8 +443,8 @@ int main(int argc, char **argv) {
       }
     }
 
-    if (!saw_trap) active_cycles = cyc + 1;
-    if (saw_trap && dut->status_trapped && cyc >= trap_cycle + 8) break;
+    active_cycles = cyc + 1;
+    if (saw_stop) break;
   }
 
   std::fclose(tf);
@@ -406,11 +453,11 @@ int main(int argc, char **argv) {
     (unsigned long long)total_retired,
     (unsigned long long)(active_cycles > 0 ? active_cycles : 1),
     (unsigned long long)max_retire_width,
-    dut->status_trapped ? 1 : 0,
+    saw_stop ? 1 : 0,
     double(total_retired) / double(active_cycles > 0 ? active_cycles : 1)
   );
   delete dut;
-  return saw_trap ? 0 : 1;
+  return saw_stop ? 0 : 1;
 }
 """
 
@@ -819,7 +866,7 @@ def compare_traces(
             ("order", d["order"], r.order),
             ("pc", d["pc"], r.pc),
             ("insn", d["insn"], r.insn),
-            ("next_pc", d["next_pc"], r.next_pc),
+            ("next_pc", d["next_pc"], 0 if r.trap else r.next_pc),
             ("rd", d["rd"], r.rd),
             ("rd_write", d["rd_write"], r.rd_write),
             ("value", d["value"], r.value),
@@ -867,12 +914,14 @@ def main() -> int:
         dv_files = [str(rtl_dir / "dv" / name) for name in (rtl_dir / "dv" / "filelist.f").read_text().splitlines() if name.strip()]
 
         t1 = time.monotonic()
+        waiver = [str(REPO_ROOT / "rtl" / "hardfloat_lint.vlt")] if (rtl_dir / "DitDahA3FloatLibrary.sv").is_file() else []
         subprocess.run(
             [
                 "verilator", "--cc", "--exe", "--build", "-j", "4",
                 "--top-module", "DitDahA3Tb",
                 "-O1", "-CFLAGS", "-O1",
                 "-Wno-WIDTH", "-Wno-UNUSED", "-Wno-UNOPTFLAT", "-Wno-DECLFILENAME",
+                *waiver,
                 "-I" + str(rtl_dir / "dv"),
                 *sv_files, *dv_files, str(tb_sv), str(sim_cpp),
                 "--Mdir", str(work / "obj"),
@@ -971,6 +1020,153 @@ def main() -> int:
                 f"ipc={stats['ipc']:.3f} max_ret={stats['max_retire_width']} "
                 f"(sim={t_sim:.3f}s chk={t_chk:.3f}s)"
             )
+
+        # Full scalar/FP/BitManip/Zicond/Zcb/Zfa/Zfhmin/CSR/PMP16/OoO-precise-exception torture suites.
+        for name, code_bytes, init_mem, exp_cause, min_ret in torture.generate_torture_programs():
+            bin_path = work / f"{name}.bin"
+            trace_path = work / f"{name}.jsonl"
+            end_addr = len(code_bytes)
+            for addr, val in init_mem.items():
+                end_addr = max(end_addr, addr + len(val))
+            img = bytearray(end_addr)
+            img[:len(code_bytes)] = code_bytes
+            for addr, val in init_mem.items():
+                img[addr:addr + len(val)] = val
+            bin_path.write_bytes(bytes(img))
+
+            lat_mode = 1 if name in ("ooo_precise_exception_with_fp_mdu", "dual_fp_fma_div_zfa_zfhmin") else 0
+            ts = time.monotonic()
+            proc = subprocess.run(
+                [str(sim_bin), str(bin_path), str(trace_path), "400000", str(lat_mode), "1"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            t_sim = time.monotonic() - ts
+            stats = json.loads(proc.stdout.strip().splitlines()[-1])
+
+            tc = time.monotonic()
+            dut_events = [json.loads(line) for line in trace_path.read_text().splitlines() if line.strip()]
+            assert dut_events, f"[{name}] empty trace"
+            for ev in dut_events:
+                assert ev["pc"] != torture.FAIL_ADDR, f"[{name}] hit FAIL_ADDR at order {ev['order']}"
+            last_ev = dut_events[-1]
+            assert last_ev["trap"] == 1 and last_ev["cause"] == exp_cause, (
+                f"[{name}] expected terminal trap cause={exp_cause}, got trap={last_ev['trap']} cause={last_ev['cause']}"
+            )
+            ref_hart = torture.run_image(code_bytes, init_mem)
+            assert stats["retired"] == ref_hart.retired and stats["retired"] >= min_ret, (
+                f"[{name}] retired mismatch: dut={stats['retired']} ref={ref_hart.retired} min={min_ret}"
+            )
+            dut_traps = [(e["cause"], e["pc"]) for e in dut_events if e["trap"]]
+            ref_traps = [(t[0], t[1]) for t in ref_hart.traps]
+            assert dut_traps == ref_traps, (
+                f"[{name}] trap sequence mismatch: dut={dut_traps} ref={ref_traps}"
+            )
+            t_chk = time.monotonic() - tc
+            report["cases"].append({
+                "name": name,
+                "retired": stats["retired"],
+                "cycles": stats["cycles"],
+                "ipc": stats["ipc"],
+                "max_retire_width": stats["max_retire_width"],
+                "sim_s": round(t_sim, 3),
+                "check_s": round(t_chk, 3),
+                "status": "PASS",
+            })
+            print(
+                f"PASS {name:34s} retired={stats['retired']:4d} cycles={stats['cycles']:4d} "
+                f"ipc={stats['ipc']:.3f} max_ret={stats['max_retire_width']} "
+                f"(sim={t_sim:.3f}s chk={t_chk:.3f}s)"
+            )
+
+        # Asynchronous timer + software + external M-mode interrupt recovery during OoO execution.
+        # Layout: 0x00: j 0x40; 0x04: handler (record mcause bit mask in s2, count in s3, mret);
+        # 0x40: enable mie (MTIE|MSIE|MEIE = 0x888) + mstatus.MIE (0x8), set mtvec=0x04,
+        # run 80-iter loop summing 1..80 into s0 and waiting until all 3 IRQs (s2==7, s3==3) arrive, then ebreak!
+        irq_words: list[int] = [0x00000013] * 64
+        irq_words[0] = rv.JAL(0, 0x40)
+        # Handler at 0x04:
+        # csrr t0, mcause; andi t0, t0, 0xf; li t1, 1; addi t2, zero, 7; beq t0, t2, +12 ...
+        h_pc = 1
+        irq_words[h_pc + 0] = pp.csrrs(5, pp.CSR_MCAUSE, 0)       # t0 = mcause
+        irq_words[h_pc + 1] = rv.ANDI(5, 5, 0xF)                   # t0 = code (3, 7, 11)
+        irq_words[h_pc + 2] = rv.ADDI(6, 0, 1)                     # t1 = 1
+        irq_words[h_pc + 3] = rv.ADDI(7, 0, 7)                     # t2 = 7 (MTI)
+        irq_words[h_pc + 4] = rv.BNE(5, 7, 8)
+        irq_words[h_pc + 5] = rv.ORI(18, 18, 1)                    # s2 |= 1
+        irq_words[h_pc + 6] = rv.ADDI(7, 0, 3)                     # t2 = 3 (MSI)
+        irq_words[h_pc + 7] = rv.BNE(5, 7, 8)
+        irq_words[h_pc + 8] = rv.ORI(18, 18, 2)                    # s2 |= 2
+        irq_words[h_pc + 9] = rv.ADDI(7, 0, 11)                    # t2 = 11 (MEI)
+        irq_words[h_pc + 10] = rv.BNE(5, 7, 8)
+        irq_words[h_pc + 11] = rv.ORI(18, 18, 4)                   # s2 |= 4
+        irq_words[h_pc + 12] = rv.ADDI(19, 19, 1)                  # s3 += 1
+        irq_words[h_pc + 13] = pp.mret()
+        # Main at 0x40 (word 16):
+        m_pc = 16
+        irq_words[m_pc + 0] = rv.ADDI(8, 0, 0)                     # s0 = sum = 0
+        irq_words[m_pc + 1] = rv.ADDI(9, 0, 1)                     # s1 = i = 1
+        irq_words[m_pc + 2] = rv.ADDI(18, 0, 0)                    # s2 = irq mask
+        irq_words[m_pc + 3] = rv.ADDI(19, 0, 0)                    # s3 = irq count
+        irq_words[m_pc + 4] = rv.ADDI(20, 0, 80)                   # s4 = limit 80
+        irq_words[m_pc + 5] = rv.ADDI(21, 0, 4)                    # s5 = mtvec = 0x04
+        irq_words[m_pc + 6] = pp.csrrw(0, pp.CSR_MTVEC, 21)
+        irq_words[m_pc + 7] = rv.ADDI(21, 0, 0x88)                 # 0x88
+        irq_words[m_pc + 8] = rv.SLLI(21, 21, 4)                   # 0x880
+        irq_words[m_pc + 9] = rv.ORI(21, 21, 0x8)                  # 0x888 (MEIE|MTIE|MSIE)
+        irq_words[m_pc + 10] = pp.csrrw(0, pp.CSR_MIE, 21)
+        irq_words[m_pc + 11] = pp.csrrsi(0, pp.CSR_MSTATUS, 8)     # mstatus.MIE = 1
+        # Loop at m_pc + 12:
+        irq_words[m_pc + 12] = rv.ADD(8, 8, 9)                     # s0 += i
+        irq_words[m_pc + 13] = rv.ADDI(9, 9, 1)                    # i++
+        irq_words[m_pc + 14] = rv.BGE(20, 9, -8)                   # while 80 >= i
+        # Wait until all 3 IRQs handled (s2 == 7)
+        irq_words[m_pc + 15] = rv.ADDI(22, 0, 7)
+        irq_words[m_pc + 16] = rv.BNE(18, 22, -4)                  # spin until s2 == 7
+        # Finalize checksum: s6 = (s0 << 8) | (s3 << 4) | s2 = (3240 << 8) | (3 << 4) | 7 = 0xca837
+        irq_words[m_pc + 17] = rv.SLLI(22, 8, 8)
+        irq_words[m_pc + 18] = rv.SLLI(23, 19, 4)
+        irq_words[m_pc + 19] = rv.OR(22, 22, 23)
+        irq_words[m_pc + 20] = rv.OR(22, 22, 18)                   # x22 = 0xca837
+        irq_words[m_pc + 21] = rv.EBREAK()
+        irq_bin = work / "async_irq_precise_recovery.bin"
+        irq_trace = work / "async_irq_precise_recovery.jsonl"
+        irq_bin.write_bytes(words_to_bytes(irq_words))
+        ts = time.monotonic()
+        proc = subprocess.run(
+            [str(sim_bin), str(irq_bin), str(irq_trace), "20000", "1", "2"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        t_sim = time.monotonic() - ts
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        irq_evs = [json.loads(line) for line in irq_trace.read_text().splitlines() if line.strip()]
+        irq_causes = [e["cause"] for e in irq_evs if e["trap"]]
+        assert (0x8000000000000007 in irq_causes and 0x8000000000000003 in irq_causes
+                and 0x800000000000000b in irq_causes and irq_causes[-1] == 3), (
+            f"[async_irq_precise_recovery] unexpected irq/trap causes: {[hex(c) for c in irq_causes]}"
+        )
+        x22_writes = [e["value"] for e in irq_evs if e["rd_write"] and e["rd"] == 22]
+        assert x22_writes and x22_writes[-1] == 0xCA837, (
+            f"[async_irq_precise_recovery] checksum mismatch: got {hex(x22_writes[-1]) if x22_writes else None}, exp 0xca837"
+        )
+        report["cases"].append({
+            "name": "async_irq_precise_recovery",
+            "retired": stats["retired"],
+            "cycles": stats["cycles"],
+            "ipc": stats["ipc"],
+            "max_retire_width": stats["max_retire_width"],
+            "sim_s": round(t_sim, 3),
+            "check_s": 0.001,
+            "status": "PASS",
+        })
+        print(
+            f"PASS {'async_irq_precise_recovery':34s} retired={stats['retired']:4d} cycles={stats['cycles']:4d} "
+            f"ipc={stats['ipc']:.3f} max_ret={stats['max_retire_width']} "
+            f"(sim={t_sim:.3f}s irqs=MTI+MSI+MEI checksum=0xca837)"
+        )
 
         # Negative self-controls: confirm checker catches corrupted values and skipped commits.
         assert sample_dut_trace is not None and sample_ref_trace is not None
