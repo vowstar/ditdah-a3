@@ -1380,6 +1380,7 @@ def build_cluster_sim(work_dir: Path, harts: int, topology: str, jobs: int) -> t
             "--build",
             "-j", j,
             "--build-jobs", j,
+            "--output-groups", "32",
             "--top-module", "DitDahA3Cluster",
             "--x-assign", "fast",
             "--x-initial", "fast",

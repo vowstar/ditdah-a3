@@ -34,24 +34,29 @@ class DitDahA3VectorRenameIO(parameter: DitDahA3Parameter) extends HWBundle(para
   val clock = Flipped(Clock())
   val reset = Flipped(Reset())
 
-  val disp             = Flipped(Vec(4, new VectorRenameDispIn(parameter.archRegBits)))
-  val dispFire         = Flipped(Bool())
-  val dispBranchRobPtr = Flipped(UInt(parameter.robPtrBits))
-  val dispOut          = Aligned(Vec(4, new VectorRenameDispOut(parameter.vectorPhysRegBits)))
+  val disp              = Flipped(Vec(4, new VectorRenameDispIn(parameter.archRegBits)))
+  val dispFire          = Flipped(Bool())
+  val dispBranchRobPtr  = Flipped(UInt(parameter.robPtrBits))
+  val dispBranch1RobPtr = Flipped(UInt(parameter.robPtrBits))
+  val dispOut           = Aligned(Vec(4, new VectorRenameDispOut(parameter.vectorPhysRegBits)))
 
-  val canAlloc     = Aligned(Bool())
-  val ckptCanAlloc = Aligned(Bool())
-  val allocCkptId  = Aligned(UInt(parameter.ckptIdxBits))
+  val canAlloc      = Aligned(Bool())
+  val ckptCanAlloc  = Aligned(Bool())
+  val ckptCanAlloc2 = Aligned(Bool())
+  val allocCkptId   = Aligned(UInt(parameter.ckptIdxBits))
+  val allocCkptId1  = Aligned(UInt(parameter.ckptIdxBits))
 
   val retire = Flipped(Vec(4, new VectorRenameRetireIn(parameter.archRegBits, parameter.vectorPhysRegBits)))
 
-  val robHead       = Flipped(UInt(parameter.robPtrBits))
-  val branchResolve = Flipped(Bool())
-  val resolveCkptId = Flipped(UInt(parameter.ckptIdxBits))
-  val branchRestore = Flipped(Bool())
-  val restoreCkptId = Flipped(UInt(parameter.ckptIdxBits))
-  val squashRobPtr  = Flipped(UInt(parameter.robPtrBits))
-  val trapFlush     = Flipped(Bool())
+  val robHead        = Flipped(UInt(parameter.robPtrBits))
+  val branchResolve  = Flipped(Bool())
+  val resolveCkptId  = Flipped(UInt(parameter.ckptIdxBits))
+  val branchResolve1 = Flipped(Bool())
+  val resolveCkptId1 = Flipped(UInt(parameter.ckptIdxBits))
+  val branchRestore  = Flipped(Bool())
+  val restoreCkptId  = Flipped(UInt(parameter.ckptIdxBits))
+  val squashRobPtr   = Flipped(UInt(parameter.robPtrBits))
+  val trapFlush      = Flipped(Bool())
 
   val restoredFreeMask = Aligned(Vec(parameter.vectorPrfEntries, Bool()))
 
@@ -59,15 +64,6 @@ class DitDahA3VectorRenameIO(parameter: DitDahA3Parameter) extends HWBundle(para
 object DitDahA3VectorRename
     extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3VectorRenameIO, DitDahA3UnitProbe]:
   override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3VectorRename"
-
-  private def firstFree(mask: Seq[Referable[Bool]], bits: Int)(using
-    Arena, Context, Block, InstanceContext
-  ): (Referable[Bool], Referable[UInt]) =
-    val idx = Wire(UInt(bits))
-    idx := 0.U(bits)
-    for p <- mask.indices.reverse do
-      when(mask(p)) { idx := p.U(bits) }
-    (mask.reduce(_ | _), idx)
 
   def architecture(parameter: DitDahA3Parameter) =
     val io = summon[Interface[DitDahA3VectorRenameIO]]
@@ -93,27 +89,20 @@ object DitDahA3VectorRename
     val ckptFree   = Seq.fill(ckptN)(Seq.tabulate(physN)(p => RegInit((p >= archN).B)))
 
     def readTable(table: Seq[Referable[UInt]], addr: Referable[UInt])(using Block): Referable[UInt] =
-      val value = Wire(UInt(pb))
-      value := table.head
-      for a <- 1 until archN do
-        when(addr === a.U(ab)) { value := table(a) }
-      value
+      DitDahA3Rename.muxTreeUInt(addr, table)
 
-    // Select the lowest free checkpoint slot in lockstep with scalar and FP rename units.
-    val (ckptFound, ckptSlot) = firstFree(ckptValid.map(c => !c), cb)
-    io.ckptCanAlloc := ckptFound
-    io.allocCkptId  := ckptSlot
+    // A slot freed by either resolver becomes eligible next cycle.
+    val (ckptFound, ckptSlot0, ckptFound2, ckptSlot1) =
+      DitDahA3Rename.pickFirstTwo(ckptValid.map[Referable[Bool]](c => !c), cb)
+    io.ckptCanAlloc  := ckptFound
+    io.ckptCanAlloc2 := ckptFound2
+    io.allocCkptId   := ckptSlot0
+    io.allocCkptId1  := ckptSlot1
 
     // Each writing lane allocates one physical register, including writes to v0.
-    val needAlloc = lanes.map(i => io.disp(i).valid & io.disp(i).writesVd)
-    var remaining: Seq[Referable[Bool]] = freeMask
-    val candidates = lanes.map { i =>
-      val (found, idx) = firstFree(remaining, pb)
-      remaining = remaining.indices.map(p => remaining(p) & !(needAlloc(i) & (idx === p.U(pb))))
-      (!needAlloc(i) | found, needAlloc(i).?(idx, 0.U(pb)))
-    }
-    val allocPhysVd = candidates.map(_._2)
-    io.canAlloc := candidates.map[Referable[Bool]](_._1).reduce(_ & _)
+    val needAlloc = lanes.map[Referable[Bool]](i => io.disp(i).valid & io.disp(i).writesVd)
+    val (canAlloc, allocPhysVd) = DitDahA3Rename.allocFour(freeMask, needAlloc, pb)
+    io.canAlloc := canAlloc
 
     // Intra-bundle RAW and WAW bypass from the youngest older writer.
     def forwarded(lane: Int, addr: Referable[UInt])(using Block): Referable[UInt] =
@@ -143,43 +132,25 @@ object DitDahA3VectorRename
       lanes.map[Referable[Bool]](i => retWrites(i) & (io.retire(i).oldPhysVd === p.U(pb))).reduce(_ | _)
     }
     val trapFreeMask = Seq.tabulate(physN) { p =>
-      !nextArchMap.map[Referable[Bool]](v => v === p.U(pb)).reduce(_ | _)
+      !DitDahA3Rename.balancedOr(nextArchMap.map[Referable[Bool]](v => v === p.U(pb)))
     }
 
-    // The checkpoint includes the branch and excludes all younger lanes.
-    val branches      = lanes.map[Referable[Bool]](i => io.disp(i).valid & io.disp(i).isBranch)
-    val dispHasBranch = branches.reduce(_ | _)
-    val throughBranch = lanes.map(i => branches.drop(i).reduce(_ | _))
-    val snapWrites    = lanes.map(i => needAlloc(i) & throughBranch(i))
-    val snapAllocMask = Seq.tabulate(physN) { p =>
-      lanes.map[Referable[Bool]](i => snapWrites(i) & (allocPhysVd(i) === p.U(pb))).reduce(_ | _)
-    }
-    def dispatchTable(writes: Seq[Referable[Bool]])(using Block): Seq[Referable[UInt]] =
-      Seq.tabulate(archN) { a =>
-        val value = Wire(UInt(pb))
-        value := specMap(a)
-        for i <- lanes do
-          when(writes(i) & (io.disp(i).vd === a.U(ab))) { value := allocPhysVd(i) }
-        value
-      }
-    val postDispSpecMap = dispatchTable(needAlloc)
-    val snapSpecMap     = dispatchTable(snapWrites)
+    val branches = lanes.map[Referable[Bool]](i => io.disp(i).valid & io.disp(i).isBranch)
+    val (dispHasBranch, br0Lane, dispHasBranch1, br1Lane) = DitDahA3Rename.pickFirstTwo(branches, 2)
+    val dstArch = lanes.map[Referable[UInt]](i => io.disp(i).vd)
+    val (postDisp, snap0, snap1) = DitDahA3Rename.dispatchStates(
+      specMap, dstArch, needAlloc, allocPhysVd, ab, pb, physN, br0Lane, br1Lane
+    )
 
-    val restoreSlot = Seq.tabulate(ckptN)(c => io.restoreCkptId === c.U(cb))
-    val resolveSlot = Seq.tabulate(ckptN)(c => io.resolveCkptId === c.U(cb))
+    val restoreSlot  = Seq.tabulate(ckptN)(c => io.restoreCkptId === c.U(cb))
+    val resolveSlot  = Seq.tabulate(ckptN)(c => io.resolveCkptId === c.U(cb))
+    val resolveSlot1 = Seq.tabulate(ckptN)(c => io.resolveCkptId1 === c.U(cb))
     val restoredRat = Seq.tabulate(archN) { a =>
-      val value = Wire(UInt(pb))
-      value := ckptRat.head(a)
-      for c <- 1 until ckptN do
-        when(restoreSlot(c)) { value := ckptRat(c)(a) }
-      value
+      DitDahA3Rename.muxTreeUInt(io.restoreCkptId, (0 until ckptN).map[Referable[UInt]](c => ckptRat(c)(a)))
     }
     val restoredFree = Seq.tabulate(physN) { p =>
-      val value = Wire(Bool())
-      value := ckptFree.head(p)
-      for c <- 1 until ckptN do
-        when(restoreSlot(c)) { value := ckptFree(c)(p) }
-      value | retireFreedMask(p)
+      DitDahA3Rename.muxTreeBool(io.restoreCkptId, (0 until ckptN).map[Referable[Bool]](c => ckptFree(c)(p))) |
+        retireFreedMask(p)
     }
     for p <- 0 until physN do io.restoredFreeMask(p) := restoredFree(p)
 
@@ -198,25 +169,26 @@ object DitDahA3VectorRename
         for p <- 0 until physN do freeMask(p) := restoredFree(p)
       }.otherwise {
         when(io.dispFire) {
-          for a <- 0 until archN do specMap(a) := postDispSpecMap(a)
+          for a <- 0 until archN do specMap(a) := postDisp.rat(a)
         }
         for p <- 0 until physN do
-          freeMask(p) := io.dispFire.?(remaining(p), freeMask(p)) | retireFreedMask(p)
+          freeMask(p) := (freeMask(p) & !(io.dispFire & postDisp.allocMask(p))) | retireFreedMask(p)
       }
     }
 
-    for c <- 0 until ckptN do
-      val kill = io.trapFlush | io.branchRestore.?(ckptKillOnRestore(c), io.branchResolve & resolveSlot(c))
-      val save = !io.trapFlush & !io.branchRestore & io.dispFire & dispHasBranch & (ckptSlot === c.U(cb))
-      when(kill) { ckptValid(c) := false.B }
-      when(save) {
-        ckptValid(c) := true.B
-        ckptRobPtr(c) := io.dispBranchRobPtr
-        for a <- 0 until archN do ckptRat(c)(a) := snapSpecMap(a)
-      }
-      for p <- 0 until physN do
-        val snapshot = freeMask(p) & !snapAllocMask(p)
-        ckptFree(c)(p) := save.?(snapshot, ckptFree(c)(p)) | retireFreedMask(p)
+    // An older correct branch can resolve while a younger branch redirects.
+    val kill = Seq.tabulate(ckptN) { c =>
+      val resolved = (io.branchResolve & resolveSlot(c)) | (io.branchResolve1 & resolveSlot1(c))
+      io.trapFlush | (io.branchRestore & ckptKillOnRestore(c)) | resolved
+    }
+    val dispatch = io.dispFire & !io.trapFlush & !io.branchRestore
+    val allocBranch0 = dispatch & dispHasBranch
+    val allocBranch1 = dispatch & dispHasBranch1
+    DitDahA3Rename.writeCheckpoints(
+      ckptValid, ckptRobPtr, ckptRat, ckptFree, freeMask, retireFreedMask, kill,
+      DitDahA3Rename.CheckpointWrite(allocBranch0, ckptSlot0, io.dispBranchRobPtr, snap0),
+      DitDahA3Rename.CheckpointWrite(allocBranch1, ckptSlot1, io.dispBranch1RobPtr, snap1), cb
+    )
 
     def isFree(mask: Seq[Referable[Bool]], addr: Referable[UInt])(using Block): Referable[Bool] =
       mask.indices.map[Referable[Bool]](p => mask(p) & (addr === p.U(pb))).reduce(_ | _)
@@ -224,14 +196,19 @@ object DitDahA3VectorRename
     DitDahA3Formal.assume(parameter) {
       val restoreValid = ckptValid.indices.map[Referable[Bool]](c => restoreSlot(c) & ckptValid(c)).reduce(_ | _)
       val resolveValid = ckptValid.indices.map[Referable[Bool]](c => resolveSlot(c) & ckptValid(c)).reduce(_ | _)
+      val resolveValid1 = ckptValid.indices.map[Referable[Bool]](c => resolveSlot1(c) & ckptValid(c)).reduce(_ | _)
+      val brCnt = branches.map(b => (0.B(2) ## b.asBits).asUInt).reduce((a, b) => (a + b).asBits.bits(2, 0).asUInt)
       DitDahA3Formal.assumeActive(!io.dispFire | (io.canAlloc & !io.trapFlush & !io.branchRestore), "assume_vec_disp_legal")
-      for i <- lanes; j <- i + 1 until 4 do
-        DitDahA3Formal.assumeActive(!(branches(i) & branches(j)), s"assume_vec_one_branch_${i}_$j")
+      DitDahA3Formal.assumeActive(brCnt <= 2.U(3), "assume_vec_at_most_two_branches")
       DitDahA3Formal.assumeActive(!(io.dispFire & dispHasBranch) | io.ckptCanAlloc, "assume_vec_ckpt_space")
+      DitDahA3Formal.assumeActive(!(io.dispFire & dispHasBranch1) | (dispHasBranch & io.ckptCanAlloc2), "assume_vec_ckpt_space2")
       DitDahA3Formal.assumeActive(!io.branchRestore | restoreValid, "assume_vec_restore_valid")
       DitDahA3Formal.assumeActive(!io.branchResolve | resolveValid, "assume_vec_resolve_valid")
-      DitDahA3Formal.assumeActive(!(io.branchResolve & io.branchRestore), "assume_vec_resolve_restore_mutex")
-      DitDahA3Formal.assumeActive(!(io.trapFlush & (io.branchResolve | io.branchRestore)), "assume_vec_flush_branch_mutex")
+      DitDahA3Formal.assumeActive(!io.branchResolve1 | resolveValid1, "assume_vec_resolve1_valid")
+      DitDahA3Formal.assumeActive(!(io.branchResolve & io.branchResolve1) | (io.resolveCkptId =/= io.resolveCkptId1),
+        "assume_vec_distinct_resolves")
+      DitDahA3Formal.assumeActive(!(io.trapFlush & (io.branchResolve | io.branchResolve1 | io.branchRestore)),
+        "assume_vec_flush_branch_mutex")
 
       var committed: Seq[Referable[UInt]] = archMap
       for i <- lanes do
@@ -258,6 +235,13 @@ object DitDahA3VectorRename
     }
 
     DitDahA3Formal.safety(parameter) {
+      DitDahA3Rename.checkCheckpointSelection(
+        branches, dispHasBranch, br0Lane, dispHasBranch1, br1Lane, ckptValid,
+        io.ckptCanAlloc, io.allocCkptId, io.ckptCanAlloc2, io.allocCkptId1, dispatch, kill, cb
+      )
+      DitDahA3Rename.checkSnapshot(specMap, dstArch, needAlloc, allocPhysVd, ab, pb, br0Lane, snap0, "ckpt0")
+      DitDahA3Rename.checkSnapshot(specMap, dstArch, needAlloc, allocPhysVd, ab, pb, br1Lane, snap1, "ckpt1")
+
       val countBits = pb + 1
       val freeCount = freeMask.map(m => (0.B(pb) ## m.asBits).asUInt)
         .reduce((x, y) => (x + y).asBits.bits(countBits - 1, 0).asUInt)
@@ -302,6 +286,13 @@ object DitDahA3VectorRename
     }
 
     DitDahA3Formal.cover(parameter) {
+      if ckptN >= 2 then
+        DitDahA3Formal.coverActive(allocBranch0 & allocBranch1, "cover_vec_dual_ckpt_alloc")
+        DitDahA3Formal.coverActive(io.branchResolve & io.branchResolve1, "cover_vec_dual_resolve")
+        DitDahA3Formal.coverActive(io.branchRestore & io.branchResolve1 & (io.restoreCkptId =/= io.resolveCkptId1),
+          "cover_vec_restore_and_resolve")
+        if ckptN >= 4 then
+          DitDahA3Formal.coverActive(allocBranch1 & io.branchResolve & io.branchResolve1, "cover_vec_dual_alloc_and_resolve")
       val writesV0 = io.dispFire & needAlloc(0) & (io.disp(0).vd === 0.U(ab))
       val reuseP0  = io.dispFire & needAlloc(0) & freeMask(0) & (io.dispOut(0).physVd === 0.U(pb))
       DitDahA3Formal.coverActive(writesV0, "cover_vec_write_v0")

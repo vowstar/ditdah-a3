@@ -140,10 +140,13 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
     val memWrReg  = RegInit(false.B)
     val memDatReg = RegInit(0.U(64))
 
-    // Single-hart LR/SC reservation set (exact address/size match, dword overlap invalidation).
-    val resValid = RegInit(false.B)
-    val resAddr  = RegInit(0.U(64))
-    val resSize  = RegInit(2.U(2))
+    // Single-hart LR/SC reservation set (exact address/size match, dword overlap invalidation)
+    // plus a bounded reservation hold (20 cycles) and snoop-service cooldown (8 cycles).
+    val resValid   = RegInit(false.B)
+    val resAddr    = RegInit(0.U(64))
+    val resSize    = RegInit(2.U(2))
+    val resLockCnt = RegInit(0.U(5))
+    val resCoolCnt = RegInit(0.U(4))
 
     val startLen  = (io.headLsu.memSize === 2.U(2)).?(4.U(64), 8.U(64))
     val startMis  = (io.headLsu.memSize === 2.U(2)).?(io.op1.asBits.bits(1, 0) =/= 0.B(2), io.op1.asBits.bits(2, 0) =/= 0.B(3))
@@ -164,8 +167,10 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
     val isScOp    = opReg === 0x03.U(5)
     val scAbort   = (state === 3.U(3)) & isScOp & (extInvHit | extInvHitAddr)
     val isAmoRmw  = !uncReg & (opReg =/= 0x02.U(5)) & (opReg =/= 0x03.U(5))
+    val scInProg  = isScOp & ((state === 3.U(3)) | (state === 4.U(3)))
+    val resHold   = (resLockCnt =/= 0.U(5)) & (resValid | scInProg)
     io.lockLine.foreach { l =>
-      l := isAmoRmw & (((state === 2.U(3)) & io.memResp.valid & !io.memResp.bits.busError) | (state === 3.U(3)) | (state === 4.U(3)))
+      l := (isAmoRmw & (((state === 2.U(3)) & io.memResp.valid & !io.memResp.bits.busError) | (state === 3.U(3)) | (state === 4.U(3)))) | resHold
     }
     val byteOff   = addrReg.asBits.bits(2, 0).asUInt
     val shiftBits = (byteOff.asBits ## 0.B(3)).asUInt
@@ -214,6 +219,15 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
     io.wb.memMask   := baseMask
     io.wb.memData   := memDatReg
 
+    when(resLockCnt =/= 0.U(5)) {
+      val nextLock = (resLockCnt - 1.U(5)).asBits.bits(4, 0).asUInt
+      resLockCnt := nextLock
+      when(nextLock === 0.U(5)) { resCoolCnt := 8.U(4) }
+    }.otherwise {
+      when(resCoolCnt =/= 0.U(4)) {
+        resCoolCnt := (resCoolCnt - 1.U(4)).asBits.bits(3, 0).asUInt
+      }
+    }
     when(io.coreFlush) {
       state := 0.U(3)
     }.otherwise {
@@ -277,13 +291,15 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
             }.otherwise {
               retValReg := oldExt
               when(isLr) {
-                resValid  := !extInvHitAddr
-                resAddr   := addrReg
-                resSize   := sizeReg
-                memValReg := true.B
-                memWrReg  := false.B
-                memDatReg := oldExt
-                state     := 5.U(3)
+                val grantLock = !extInvHitAddr & !resValid & (resLockCnt === 0.U(5)) & (resCoolCnt === 0.U(4))
+                resValid   := !extInvHitAddr
+                resAddr    := addrReg
+                resSize    := sizeReg
+                when(grantLock) { resLockCnt := 20.U(5) }
+                memValReg  := true.B
+                memWrReg   := false.B
+                memDatReg  := oldExt
+                state      := 5.U(3)
               }.otherwise {
                 when(resValid & (addrReg.asBits.bits(63, 3).asUInt === resAddr.asBits.bits(63, 3).asUInt)) {
                   resValid := false.B
@@ -310,6 +326,10 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
             causeReg  := DitDahA3Op.CauseStoreAccessFault.U(6)
             gaddrReg  := 0.U(64)
             when(scFail) { retValReg := 1.U(64) }
+            when(isScOp) {
+              resLockCnt := 0.U(5)
+              resCoolCnt := 8.U(4)
+            }
             memValReg := !bErr & !scFail
             memWrReg  := true.B
             memDatReg := wrDataReg
@@ -321,7 +341,11 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         }
       }
     }
-    when(io.trapFlush | retStoreHitRes | io.retVecStoreValid | extInvHit) { resValid := false.B }
+    when(io.trapFlush | retStoreHitRes | io.retVecStoreValid | extInvHit) {
+      resValid   := false.B
+      resLockCnt := 0.U(5)
+      when(resLockCnt =/= 0.U(5)) { resCoolCnt := 8.U(4) }
+    }
 
     // Embedded Formal SVA Layers (Assume / Safety / Cover).
     val prevTrapFlush   = RegInit(false.B)
@@ -357,6 +381,8 @@ object DitDahA3Atomic extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       DitDahA3Formal.assertActive(ownsCache === ((state >= 1.U(3)) & (state <= 4.U(3))), "amo_owns_cache_match")
       DitDahA3Formal.assertActive(!io.wb.valid | ((state === 5.U(3)) & !io.lsqWbValid & !io.coreFlush), "amo_wb_state_valid")
       DitDahA3Formal.assertActive(!prevTrapFlush | !resValid, "amo_trap_clears_res")
+      DitDahA3Formal.assertActive(resLockCnt <= 20.U(5), "amo_res_lock_bounded")
+      DitDahA3Formal.assertActive(resCoolCnt <= 8.U(4), "amo_res_cool_bounded")
       DitDahA3Formal.assertActive(!prevRetVecStore | !resValid, "amo_vec_store_clears_res")
       DitDahA3Formal.assertActive(!io.memReq.bits.isSc | (io.memReq.bits.isWrite & isScOp), "amo_req_is_sc_valid")
       DitDahA3Formal.assertActive(!scAbort | !io.memReq.valid, "amo_sc_abort_blocks_req")

@@ -36,8 +36,8 @@ class DitDahA3FpIssueQueueIO(parameter: DitDahA3Parameter) extends HWBundle(para
   val enqFire  = Flipped(Bool())
   val canEnq   = Aligned(Bool())
 
-  val intCdb = Flipped(Vec(5, new CdbWakeupPort(parameter.physRegBits)))
-  val fpCdb  = Flipped(Vec(3, new CdbWakeupPort(parameter.fpPhysRegBits)))
+  val intCdb = Flipped(Vec(7, new CdbWakeupPort(parameter.physRegBits)))
+  val fpCdb  = Flipped(Vec(4, new CdbWakeupPort(parameter.fpPhysRegBits)))
 
   val flush        = Flipped(Bool())
   val branchSquash = Flipped(Bool())
@@ -70,12 +70,12 @@ object DitDahA3FpIssueQueue
     def intCdbHit(preg: Referable[UInt])(using org.llvm.mlir.scalalib.capi.ir.Block): Referable[Bool] =
       val pInt = preg.asBits.bits(ipb - 1, 0).asUInt
       (pInt =/= 0.U(ipb)) &
-        (0 until 5).map[Referable[Bool]](k => io.intCdb(k).valid & (io.intCdb(k).pdst === pInt)).reduce(_ | _)
+        DitDahA3Rename.balancedOr((0 until 7).map(k => io.intCdb(k).valid & (io.intCdb(k).pdst === pInt)))
 
     // Note: FP physical register 0 is a real mutable register (f0 is not hardwired zero).
     def fpCdbHit(preg: Referable[UInt])(using org.llvm.mlir.scalalib.capi.ir.Block): Referable[Bool] =
       val pFp = preg.asBits.bits(fpb - 1, 0).asUInt
-      (0 until 3).map[Referable[Bool]](k => io.fpCdb(k).valid & (io.fpCdb(k).pdst === pFp)).reduce(_ | _)
+      DitDahA3Rename.balancedOr((0 until 4).map(k => io.fpCdb(k).valid & (io.fpCdb(k).pdst === pFp)))
 
     val enqCount = Wire(UInt(2))
     enqCount := 0.U(2)
@@ -86,24 +86,28 @@ object DitDahA3FpIssueQueue
     val freeSlots = (depth.U(cntB) - count).asBits.bits(cntB - 1, 0).asUInt
     io.canEnq := freeSlots >= enqCntExt
 
-    // Oldest-first ready select across all 3 sources.
+    // Oldest-first ready select and payload mux via O(log N) balanced binary tree.
+    def pickFirst[T](items: Seq[(Referable[Bool], T)])(mux: (Referable[Bool], T, T) => T): (Referable[Bool], T) =
+      if items.size == 1 then items.head
+      else
+        val mid = items.size / 2
+        val (lv, ld) = pickFirst(items.take(mid))(mux)
+        val (rv, rd) = pickFirst(items.drop(mid))(mux)
+        (lv | rv, mux(lv, ld, rd))
+
     val entryReady = Seq.tabulate(depth)(i => validArr(i) & payload(i).rdy1 & payload(i).rdy2 & payload(i).rdy3)
-    val selValid   = Wire(Bool())
-    val selIdx     = Wire(UInt(idxB))
-    selValid := false.B
-    selIdx   := 0.U(idxB)
-    for i <- (depth - 1) to 0 by -1 do
-      when(entryReady(i)) {
-        selValid := true.B
-        selIdx   := i.U(idxB)
-      }
+    val (selValid, selPair) = pickFirst(
+      (0 until depth).map(i => (entryReady(i), (i.U(idxB): Referable[UInt], payload(i): Referable[FpIqEntryPayload])))
+    ) { (s, a, b) =>
+      val mp = Wire(new FpIqEntryPayload(ipb, fpb, rpb))
+      mp :<= s.?(a._2, b._2)
+      (s.?(a._1, b._1), mp)
+    }
+    val selIdx  = selValid.?(selPair._1, 0.U(idxB))
+    val selBits = selPair._2
 
     io.issue.valid := selValid & !io.flush & !io.branchSquash
-    val selBits = Wire(new FpIqEntryPayload(ipb, fpb, rpb))
-    selBits :<= payload(0)
-    for i <- 0 until depth do
-      when(selIdx === i.U(idxB)) { selBits :<= payload(i) }
-    io.issue.bits :<= selBits
+    io.issue.bits  :<= selBits
 
     val doIssue = io.issue.valid & io.issue.ready
     val doEnq   = io.enqFire & !io.flush & !io.branchSquash
@@ -128,10 +132,10 @@ object DitDahA3FpIssueQueue
       val entryAge = (payload(i).robPtr - io.robHead).asBits.bits(rpb - 1, 0).asUInt
       validArr(i) & (entryAge > squashAge)
     }
-    val survCount = Wire(UInt(cntB))
-    survCount := 0.U(cntB)
-    for i <- 0 until depth do
-      when(validArr(i) & !squashed(i)) { survCount := (i + 1).U(cntB) }
+    val (firstSquashFound, firstSquashIdx) = pickFirst(
+      (0 until depth).map(i => (squashed(i), i.U(cntB): Referable[UInt]))
+    )((s, a, b) => s.?(a, b))
+    val survCount = firstSquashFound.?(firstSquashIdx, count)
 
     val baseCount = doIssue.?((count - 1.U(cntB)).asBits.bits(cntB - 1, 0).asUInt, count)
     val nextCount = doEnq.?((baseCount + enqCntExt).asBits.bits(cntB - 1, 0).asUInt, baseCount)
@@ -222,6 +226,10 @@ object DitDahA3FpIssueQueue
     val coverFpP0Wake = doEnq & io.enqValid(0) & !io.enqBits(0).usesIntRs1 & !io.enqBits(0).rdy1 &
       (io.enqBits(0).prs1.asBits.bits(fpb - 1, 0).asUInt === 0.U(fpb)) & fpCdbHit(io.enqBits(0).prs1)
     DitDahA3Formal.cover(parameter) {
+      val wokeIntHead = RegInit(false.B)
+      wokeIntHead := !io.flush & !io.branchSquash & validArr(0) & payload(0).usesIntRs1 &
+        !payload(0).rdy1 & slotWake1(0) & payload(0).rdy2 & payload(0).rdy3
+      DitDahA3Formal.coverActive(wokeIntHead & io.issue.valid & (selIdx === 0.U(idxB)), "cover_fpiq_int_registered_wakeup")
       DitDahA3Formal.coverActive(count === depth.U(cntB), "cover_fpiq_full")
       DitDahA3Formal.coverActive(io.issue.valid & (selIdx > 0.U(idxB)), "cover_fpiq_ooo_issue")
       DitDahA3Formal.coverActive(coverFpP0Wake, "cover_fpiq_p0_wakeup")

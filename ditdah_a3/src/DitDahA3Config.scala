@@ -99,8 +99,10 @@ object DitDahA3Config:
         "ftqEntries" -> p.ftqEntries,
         "lqEntries" -> p.lqEntries,
         "sqEntries" -> p.sqEntries,
+        "l1IBytes" -> p.l1IBytes,
         "l1DBytes" -> p.l1DBytes,
         "l1DMshrEntries" -> p.l1DMshrEntries,
+        "l2TlbEntries" -> p.l2TlbEntries,
         "enableDebug" -> p.enableDebug,
         "debugTriggers" -> p.debugTriggers,
         "enablePowerCtrl" -> p.enablePowerCtrl,
@@ -132,9 +134,40 @@ object DitDahA3Config:
     val defaultCfg = DitDahA3Parameter()
     defaultCfg.validateRtl()
     assert(parameter(document(defaultCfg)) == defaultCfg)
+    assert(defaultCfg.l1IBytes == 32768 && defaultCfg.l1ISets == 128)
+    assert(defaultCfg.robEntries == 128 && defaultCfg.intPrfEntries == 160 && defaultCfg.fpPrfEntries == 128)
+    assert(defaultCfg.intIqEntries == 24 && defaultCfg.fpIqEntries == 12)
+    assert(defaultCfg.branchCheckpoints == 32 && defaultCfg.btbEntries == 1024 && defaultCfg.tageEntries == 1024)
+    assert(defaultCfg.ftqEntries == 64 && defaultCfg.lqEntries == 64 && defaultCfg.sqEntries == 32 && defaultCfg.l1DMshrEntries == 8)
+    assert(defaultCfg.l2TlbEntries == 512)
     val formalCfg = DitDahA3Parameter.formalUnit
     formalCfg.validateRtl()
     assert(parameter(document(formalCfg)) == formalCfg)
+    assert(formalCfg.l1IBytes == 4096 && formalCfg.l1ISets == 16 && formalCfg.l2TlbEntries == 16)
+    for icBytes <- Seq(0, 4096, 16384, 32768, 65536) do
+      val icCfg = DitDahA3Parameter(l1IBytes = icBytes)
+      icCfg.validateRtl()
+      assert(parameter(document(icCfg)) == icCfg)
+    val wideOooCfg = DitDahA3Parameter(
+      l1IBytes = 65536,
+      l1DBytes = 65536,
+      robEntries = 128,
+      intPrfEntries = 160,
+      fpPrfEntries = 128,
+      intIqEntries = 24,
+      fpIqEntries = 12,
+      branchCheckpoints = 32,
+      btbEntries = 512,
+      tageEntries = 512,
+      rasEntries = 16,
+      ftqEntries = 64,
+      lqEntries = 64,
+      sqEntries = 32,
+      l1DMshrEntries = 8,
+      l2TlbEntries = 1024
+    )
+    wideOooCfg.validateRtl()
+    assert(parameter(document(wideOooCfg)) == wideOooCfg)
     val target16 = DitDahA3Parameter(
       hartCount = 16,
       robEntries = 128,
@@ -185,11 +218,23 @@ object DitDahA3Config:
     rejects { DitDahA3Parameter(resetVector = BigInt(1)); () }
     rejects { DitDahA3Parameter(enableC = false, resetVector = BigInt(2)); () }
     rejects { DitDahA3Parameter(btbEntries = 12); () }
+    rejects { DitDahA3Parameter(btbEntries = 2048); () }
+    rejects { DitDahA3Parameter(tageEntries = 2048); () }
     rejects { DitDahA3Parameter(ftqEntries = 3); () }
+    rejects { DitDahA3Parameter(ftqEntries = 128); () }
     rejects { DitDahA3Parameter(lqEntries = 3); () }
     rejects { DitDahA3Parameter(sqEntries = 5); () }
+    rejects { DitDahA3Parameter(sqEntries = 64); () }
     rejects { DitDahA3Parameter(l1DMshrEntries = 3); () }
+    rejects { DitDahA3Parameter(l1DMshrEntries = 16); () }
+    rejects { DitDahA3Parameter(l1IBytes = 8192); () }
+    rejects { DitDahA3Parameter(l1IBytes = 131072); () }
     rejects { DitDahA3Parameter(l1DBytes = 8192); () }
+    rejects { DitDahA3Parameter(l2TlbEntries = 32); () }
+    rejects { DitDahA3Parameter(l2TlbEntries = 2048); () }
+    rejects { DitDahA3Parameter(robEntries = 256); () }
+    rejects { DitDahA3Parameter(intIqEntries = 20); () }
+    rejects { DitDahA3Parameter(branchCheckpoints = 64); () }
     rejects { DitDahA3Parameter(fpPrfEntries = 32); () }
     rejects { DitDahA3Parameter(enableF = false, enableD = true); () }
     rejects { DitDahA3Parameter(enableC = false, enableZcb = true); () }

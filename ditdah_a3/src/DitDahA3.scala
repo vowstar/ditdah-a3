@@ -9,6 +9,87 @@ import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
 import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
+private[a3] class RnDpLane(parameter: DitDahA3Parameter) extends Bundle:
+  private val dstBits = math.max(parameter.vectorPhysRegBits, math.max(parameter.physRegBits, parameter.fpPhysRegBits))
+  val valid        = Aligned(Bool())
+  val pc           = Aligned(UInt(64))
+  val execInsn     = Aligned(UInt(32))
+  val insnLen2     = Aligned(Bool())
+  val execUnit     = Aligned(UInt(3))
+  val aluOp        = Aligned(UInt(4))
+  val isBitManip   = Aligned(Bool())
+  val isWord       = Aligned(Bool())
+  val useImm       = Aligned(Bool())
+  val brOp         = Aligned(UInt(3))
+  val isBranch     = Aligned(Bool())
+  val isCondBranch = Aligned(Bool())
+  val isCall       = Aligned(Bool())
+  val isRet        = Aligned(Bool())
+  val predTaken    = Aligned(Bool())
+  val ftqPtr       = Aligned(UInt(parameter.ftqPtrBits))
+  val ftqEnd       = Aligned(Bool())
+  val isLoad       = Aligned(Bool())
+  val isStore      = Aligned(Bool())
+  val isFpMem      = Aligned(Bool())
+  val isFence      = Aligned(Bool())
+  val isFenceI     = Aligned(Bool())
+  val isAtomic     = Aligned(Bool())
+  val memSize      = Aligned(UInt(2))
+  val memUnsigned  = Aligned(Bool())
+  val isSys        = Aligned(Bool())
+  val isCsr        = Aligned(Bool())
+  val isMret       = Aligned(Bool())
+  val isSret       = Aligned(Bool())
+  val isMnret      = Aligned(Bool())
+  val isDret       = Aligned(Bool())
+  val isEbreak     = Aligned(Bool())
+  val isWfi        = Aligned(Bool())
+  val isSfence     = Aligned(Bool())
+  val fpRm         = Aligned(UInt(3))
+  val usesRs1      = Aligned(Bool())
+  val usesRs2      = Aligned(Bool())
+  val usesFrs1     = Aligned(Bool())
+  val usesFrs2     = Aligned(Bool())
+  val usesFrs3     = Aligned(Bool())
+  val fpUsesIntRs1 = Aligned(Bool())
+  val writesRd     = Aligned(Bool())
+  val writesFrd    = Aligned(Bool())
+  val isVector     = Aligned(Bool())
+  val vecIsLoad    = Aligned(Bool())
+  val vecIsStore   = Aligned(Bool())
+  val vecIsVset    = Aligned(Bool())
+  val vecWritesVd  = Aligned(Bool())
+  val trap         = Aligned(Bool())
+  val trapCause    = Aligned(UInt(6))
+  val raw16        = Aligned(UInt(16))
+  val imm32        = Aligned(UInt(32))
+  val prs1         = Aligned(UInt(parameter.physRegBits))
+  val prs2         = Aligned(UInt(parameter.physRegBits))
+  val fprs1        = Aligned(UInt(parameter.fpPhysRegBits))
+  val fprs2        = Aligned(UInt(parameter.fpPhysRegBits))
+  val fprs3        = Aligned(UInt(parameter.fpPhysRegBits))
+  val pdst         = Aligned(UInt(dstBits))
+  val oldPdst      = Aligned(UInt(dstBits))
+  val intRaw1      = Aligned(Bool())
+  val intRaw2      = Aligned(Bool())
+  val fpRaw1       = Aligned(Bool())
+  val fpRaw2       = Aligned(Bool())
+  val fpRaw3       = Aligned(Bool())
+
+private[a3] class RnDpGroup(parameter: DitDahA3Parameter) extends Bundle:
+  val count       = Aligned(UInt(3))
+  val hasBranch0  = Aligned(Bool())
+  val hasBranch1  = Aligned(Bool())
+  val br0Lane     = Aligned(UInt(2))
+  val br1Lane     = Aligned(UInt(2))
+  val ckptId0     = Aligned(UInt(parameter.ckptIdxBits))
+  val ckptId1     = Aligned(UInt(parameter.ckptIdxBits))
+  val predTarget0 = Aligned(UInt(64))
+  val predTarget1 = Aligned(UInt(64))
+  val trapTval    = Aligned(UInt(64))
+  val trapGaddr   = Aligned(UInt(64))
+  val uops        = Aligned(Vec(4, new RnDpLane(parameter)))
+
 class ExPipeReg(
   physBits: Int,
   robPtrBits: Int,
@@ -41,6 +122,18 @@ class ExPipeReg(
   val op1          = Aligned(UInt(64))
   val op2          = Aligned(UInt(64))
   val imm          = Aligned(UInt(64))
+
+class AguPipeReg(robPtrBits: Int, lsuIdxBits: Int) extends Bundle:
+  val robPtr      = Aligned(UInt(robPtrBits))
+  val isStore     = Aligned(Bool())
+  val qIdx        = Aligned(UInt(lsuIdxBits))
+  val addr        = Aligned(UInt(64))
+  val vaddr       = Aligned(UInt(64))
+  val misaligned  = Aligned(Bool())
+  val accessFault = Aligned(Bool())
+  val faultCause  = Aligned(UInt(6))
+  val trapGaddr   = Aligned(UInt(64))
+  val uncached    = Aligned(Bool())
 
 class SysExecOut extends Bundle:
   val fire        = Aligned(Bool())
@@ -150,6 +243,47 @@ object DitDahA3VectorBridge:
     Arena, Context, Block, InstanceContext
   ): Referable[UInt] =
     if dstW == srcW then x else (0.B(dstW - srcW) ## x.asBits).asUInt
+
+  private def orTreeBool(xs: Seq[Referable[Bool]])(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[Bool] =
+    if xs.size == 1 then xs.head
+    else
+      val mid = xs.size / 2
+      orTreeBool(xs.take(mid)) | orTreeBool(xs.drop(mid))
+
+  private def orTreeBits(xs: Seq[Referable[Bits]])(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[Bits] =
+    if xs.size == 1 then xs.head
+    else
+      val mid = xs.size / 2
+      orTreeBits(xs.take(mid)) | orTreeBits(xs.drop(mid))
+
+  private def bypassInt(
+    preg: Referable[UInt],
+    pb: Int,
+    prfVal: Referable[UInt],
+    cdbValids: Seq[Referable[Bool]],
+    cdbPdsts: Seq[Referable[UInt]],
+    cdbDatas: Seq[Referable[UInt]]
+  )(using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    val hits = cdbValids.indices.map(k => (preg =/= 0.U(pb)) & cdbValids(k) & (cdbPdsts(k) === preg))
+    val anyHit = orTreeBool(hits)
+    val bypVal = orTreeBits(cdbValids.indices.map(k => hits(k).?(cdbDatas(k).asBits, 0.B(64)))).asUInt
+    anyHit.?(bypVal, prfVal)
+
+  def bypassFp(
+    preg: Referable[UInt],
+    prfVal: Referable[UInt],
+    cdbValids: Seq[Referable[Bool]],
+    cdbPdsts: Seq[Referable[UInt]],
+    cdbDatas: Seq[Referable[UInt]]
+  )(using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    val hits = cdbValids.indices.map(k => cdbValids(k) & (cdbPdsts(k) === preg))
+    val anyHit = orTreeBool(hits)
+    val bypVal = orTreeBits(cdbValids.indices.map(k => hits(k).?(cdbDatas(k).asBits, 0.B(64)))).asUInt
+    anyHit.?(bypVal, prfVal)
 
   private def regionCheck(
     parameter: DitDahA3Parameter,
@@ -350,6 +484,7 @@ object DitDahA3VectorBridge:
     mmuIo: Interface[DitDahA3MmuIO],
     mmu0Ready: Referable[Bool],
     exAgu0Valid: Referable[Bool],
+    amoPrepValid: Referable[Bool],
     amoTryMmu: Referable[Bool],
     amoMissReg: Referable[Bool],
     coreFlush: Referable[Bool],
@@ -371,7 +506,7 @@ object DitDahA3VectorBridge:
 
         out.xlatWant := vxIdle & xlat.request.valid
         out.xlatWait := vxWait
-        val canStartX = vxIdle & !exAgu0Valid & !amoTryMmu & !amoMissReg & !coreFlush
+        val canStartX = vxIdle & !exAgu0Valid & !amoPrepValid & !amoTryMmu & !amoMissReg & !coreFlush
         xlat.request.ready := canStartX
         val vxFire = xlat.request.valid & xlat.request.ready
         out.xlatStart  := vxFire
@@ -423,20 +558,18 @@ object DitDahA3VectorBridge:
         out.xlatWrite  := false.B
         out.xlatAtomic := false.B
 
-  def wireVectorSubsystem(
+  private[a3] def wireVectorSubsystem(
     parameter: DitDahA3Parameter,
     vtopOpt: Option[Interface[DitDahA3VectorTopIO]],
     robIo: Interface[DitDahA3RobIO],
     csrIo: Interface[DitDahA3CsrIO],
     lsqIo: Interface[DitDahA3LsqIO],
     mmuIo: Interface[DitDahA3MmuIO],
-    renIo: Interface[DitDahA3RenameIO],
-    fpRenIo: Interface[DitDahA3FpRenameIO],
+    dp: Reg[RnDpGroup],
     prfIo: Interface[DitDahA3PrfIO],
     fpPrfIo: Interface[DitDahA3FpPrfIO],
-    fbValid: Referable[Bool],
-    fbUops: Ref[Vec[DecodedUop]],
-    dispFire: Referable[Bool],
+    dpValid: Referable[Bool],
+    dpFire: Referable[Bool],
     coreFlush: Referable[Bool],
     branchSquash: Referable[Bool],
     squashRobPtr: Referable[UInt],
@@ -444,6 +577,7 @@ object DitDahA3VectorBridge:
     atomicBusy: Referable[Bool],
     sysWantPrf: Referable[Bool],
     amoWantPrf: Referable[Bool],
+    amoPrepValid: Referable[Bool],
     exAgu0Valid: Referable[Bool],
     amoTryMmu: Referable[Bool],
     amoMissReg: Referable[Bool],
@@ -464,15 +598,9 @@ object DitDahA3VectorBridge:
     val rpb = parameter.robPtrBits
 
     def prfReady(preg: Referable[UInt]): Referable[Bool] =
-      val r = Wire(Bool())
-      r := true.B
-      for p <- 1 until parameter.intPrfEntries do when(preg === p.U(pb)) { r := prfIo.readyMask(p) }
-      r
+      (preg === 0.U(pb)) | orTreeBool((1 until parameter.intPrfEntries).map(p => (preg === p.U(pb)) & prfIo.readyMask(p)))
     def fpPrfReady(preg: Referable[UInt]): Referable[Bool] =
-      val r = Wire(Bool())
-      r := fpPrfIo.readyMask(0)
-      for p <- 1 until parameter.fpPrfEntries do when(preg === p.U(fpb)) { r := fpPrfIo.readyMask(p) }
-      r
+      orTreeBool((0 until parameter.fpPrfEntries).map(p => (preg === p.U(fpb)) & fpPrfIo.readyMask(p)))
     def isYounger(ptr: Referable[UInt]): Referable[Bool] =
       ((ptr - robIo.headPtr).asBits.bits(rpb - 1, 0).asUInt) >
         ((squashRobPtr - robIo.headPtr).asBits.bits(rpb - 1, 0).asUInt)
@@ -507,7 +635,7 @@ object DitDahA3VectorBridge:
         val vFreeSlots = (vqDepth.U(vqPtrB) - vCount).asBits.bits(vqPtrB - 1, 0).asUInt
         val vInFlight  = (vSend - vCommit).asBits.bits(vqPtrB - 1, 0).asUInt
         val vSentCount = (vSend - vHead).asBits.bits(vqPtrB - 1, 0).asUInt
-        val isVecLane  = Seq.tabulate(4)(i => fbValid & fbUops(i).valid & fbUops(i).isVector)
+        val isVecLane  = Seq.tabulate(4)(i => dpValid & dp.uops(i).valid & dp.uops(i).isVector)
         val dispVecCnt = isVecLane.map(v => (0.B(vqPtrB - 1) ## v.asBits).asUInt)
           .reduce((a, b) => (a + b).asBits.bits(vqPtrB - 1, 0).asUInt)
         out.queueCanEnq := vFreeSlots >= dispVecCnt
@@ -558,8 +686,8 @@ object DitDahA3VectorBridge:
         vtop.dispatch.bits.retryStore.foreach(_ := false.B)
         vtop.dispatch.bits.instruction := vSendEnt.instruction
         vtop.dispatch.bits.pc          := vSendEnt.pc
-        vtop.dispatch.bits.scalar1     := vSendEnt.rs1Valid.?(prfIo.readData(8), 0.U(64))
-        vtop.dispatch.bits.scalar2     := vSendEnt.rs2Valid.?(prfIo.readData(9), 0.U(64))
+        vtop.dispatch.bits.scalar1     := vSendEnt.rs1Valid.?(prfIo.readData(10), 0.U(64))
+        vtop.dispatch.bits.scalar2     := vSendEnt.rs2Valid.?(prfIo.readData(11), 0.U(64))
         vtop.dispatch.bits.fpScalar.foreach(_ := vSendEnt.fpRs1Valid.?(fpPrfIo.readData(7), 0.U(64)))
         vtop.dispatch.bits.csr         :<= csrIo.vecView.get
         vtop.dispatch.bits.privilege   := csrIo.dataPrivilege
@@ -619,24 +747,24 @@ object DitDahA3VectorBridge:
           val eU = e.U(vqIdxB)
           for i <- 0 until 4 do
             val slot = (vTail + laneOff(i)).asBits.bits(vqIdxB - 1, 0).asUInt
-            when(dispFire & !coreFlush & !branchSquash & isVecLane(i) & (slot === eU)) {
-              val u = fbUops(i)
+            when(dpFire & !coreFlush & !branchSquash & isVecLane(i) & (slot === eU)) {
+              val u = dp.uops(i)
               vqEntries(e).robPtr       := robIo.allocPtrs(i)
               vqEntries(e).instruction  := u.execInsn
               vqEntries(e).pc           := u.pc
               vqEntries(e).rs1Valid     := u.usesRs1
-              vqEntries(e).physRs1      := renIo.dispOut(i).prs1
+              vqEntries(e).physRs1      := u.prs1
               vqEntries(e).rs2Valid     := u.usesRs2
-              vqEntries(e).physRs2      := renIo.dispOut(i).prs2
+              vqEntries(e).physRs2      := u.prs2
               vqEntries(e).fpRs1Valid   := u.usesFrs1
-              vqEntries(e).physFrs1     := fpRenIo.dispOut(i).prs1
+              vqEntries(e).physFrs1     := u.fprs1
               vqEntries(e).isLoad       := u.vecIsLoad
               vqEntries(e).isStore      := u.vecIsStore
               vqEntries(e).isVset       := u.vecIsVset
               vqEntries(e).writesRd     := u.writesRd
-              vqEntries(e).physRd       := renIo.dispOut(i).pdst
+              vqEntries(e).physRd       := u.pdst.asBits.bits(pb - 1, 0).asUInt
               vqEntries(e).writesFd     := u.writesFrd
-              vqEntries(e).physFd       := fpRenIo.dispOut(i).pdst
+              vqEntries(e).physFd       := u.pdst.asBits.bits(fpb - 1, 0).asUInt
               vqEntries(e).done         := false.B
               vqEntries(e).fault        := false.B
               vqEntries(e).writeVtypeVl := false.B
@@ -678,11 +806,11 @@ object DitDahA3VectorBridge:
           when(branchSquash) {
             vTail := (vHead + surviveCnt).asBits.bits(vqPtrB - 1, 0).asUInt
           }.otherwise {
-            when(dispFire) { vTail := (vTail + dispVecCnt).asBits.bits(vqPtrB - 1, 0).asUInt }
+            when(dpFire) { vTail := (vTail + dispVecCnt).asBits.bits(vqPtrB - 1, 0).asUInt }
           }
         }
 
-        wireVectorXlatBridge(parameter, vtop.translation, mmuIo, mmu0Ready, exAgu0Valid, amoTryMmu, amoMissReg, coreFlush, out)
+        wireVectorXlatBridge(parameter, vtop.translation, mmuIo, mmu0Ready, exAgu0Valid, amoPrepValid, amoTryMmu, amoMissReg, coreFlush, out)
         wireVectorMemBridge(parameter, vtop.slowMem, vtop.wideMem, vecDcReq, vecDcReady, vecDcResp, vecDcRespReady)
 
       case None =>
@@ -722,13 +850,113 @@ object DitDahA3VectorBridge:
         vecDcRespReady    := true.B
 
 @generator
-object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDahA3Interface, DitDahA3Probe]:
-  override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3"
+object DitDahA3BrIssueQueueBank
+    extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3IssueQueueIO, DitDahA3UnitProbe]:
+  override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3IssueQueueBrBank"
 
-  private def zeroExt(x: Referable[UInt], srcW: Int, dstW: Int)(using
+  def architecture(parameter: DitDahA3Parameter) =
+    val io = summon[Interface[DitDahA3IssueQueueIO]]
+    val depth = math.max(4, parameter.brIqEntries / 2)
+    DitDahA3IssueQueueImpl.architecture(parameter, io, "br", Some(depth))
+
+private object DitDahA3CoreWiring:
+  final case class BranchCompletion(
+    ex: Reg[ExPipeReg], result: Referable[BruResult], survives: Referable[Bool], resolve: Referable[Bool]
+  )
+
+  final case class BranchResolution(
+    bru0: BranchCompletion, bru1: BranchCompletion,
+    branchSquash: Referable[Bool], squashRobPtr: Referable[UInt],
+    restoreCkptId: Referable[UInt], redirectPc: Referable[UInt]
+  )
+
+  def resolveBranches(
+    parameter: DitDahA3Parameter, head: Referable[UInt], coreFlush: Referable[Bool],
+    exBru0: Reg[ExPipeReg], exBru0Valid: Reg[Bool], exBru1: Reg[ExPipeReg], exBru1Valid: Reg[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree]): BranchResolution =
+    def evaluate(ex: Reg[ExPipeReg]): Referable[BruResult] =
+      DitDahA3IntPipes.evalBru(
+        ex.brOp, ex.pc, ex.insnLen2, parameter.enableC, ex.predTaken, ex.predTarget, ex.op1, ex.op2, ex.imm
+      )
+    def age(ex: Reg[ExPipeReg]): Referable[UInt] =
+      (ex.robPtr - head).asBits.bits(parameter.robPtrBits - 1, 0).asUInt
+
+    val bru0Res = evaluate(exBru0)
+    val bru1Res = evaluate(exBru1)
+    val bru0Live = exBru0Valid & !coreFlush
+    val bru1Live = exBru1Valid & !coreFlush
+    val bru0Mis = bru0Live & bru0Res.mispredicted
+    val bru1Mis = bru1Live & bru1Res.mispredicted
+    val bru0Older = age(exBru0) < age(exBru1)
+    val pick0Squash = bru0Mis & (!bru1Mis | bru0Older)
+    val pick1Squash = bru1Mis & !pick0Squash
+    val branchSquash = pick0Squash | pick1Squash
+    val squashRobPtr = pick0Squash.?(exBru0.robPtr, exBru1.robPtr)
+    val restoreCkptId = pick0Squash.?(exBru0.ckptId, exBru1.ckptId)
+    val redirectPc = pick0Squash.?(bru0Res.nextPc, bru1Res.nextPc)
+
+    val bru0Survives = bru0Live & !(pick1Squash & !bru0Older)
+    val bru1Survives = bru1Live & !(pick0Squash & bru0Older)
+    val branchResolve  = bru0Survives & !bru0Res.mispredicted
+    val branchResolve1 = bru1Survives & !bru1Res.mispredicted
+
+    DitDahA3Formal.safety(parameter) {
+      DitDahA3Formal.assertActive(!bru1Live | !exBru1.writesRd, "bru1_no_link_write")
+      DitDahA3Formal.assertActive(!(bru0Live & bru1Live) | (exBru0.ckptId =/= exBru1.ckptId), "bru_distinct_checkpoints")
+      DitDahA3Formal.assertActive(!(branchSquash & branchResolve) | (restoreCkptId =/= exBru0.ckptId), "bru0_resolve_not_restore")
+      DitDahA3Formal.assertActive(!(branchSquash & branchResolve1) | (restoreCkptId =/= exBru1.ckptId), "bru1_resolve_not_restore")
+    }
+    BranchResolution(
+      BranchCompletion(exBru0, bru0Res, bru0Survives, branchResolve),
+      BranchCompletion(exBru1, bru1Res, bru1Survives, branchResolve1),
+      branchSquash, squashRobPtr, restoreCkptId, redirectPc
+    )
+
+  def zeroExt(x: Referable[UInt], srcW: Int, dstW: Int)(using
     Arena, Context, Block, InstanceContext
   ): Referable[UInt] =
     if dstW == srcW then x else (0.B(dstW - srcW) ## x.asBits).asUInt
+
+  def orTreeBool(xs: Seq[Referable[Bool]])(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[Bool] =
+    if xs.size == 1 then xs.head
+    else
+      val mid = xs.size / 2
+      orTreeBool(xs.take(mid)) | orTreeBool(xs.drop(mid))
+
+  def orTreeBits(xs: Seq[Referable[Bits]])(using
+    Arena, Context, Block, InstanceContext
+  ): Referable[Bits] =
+    if xs.size == 1 then xs.head
+    else
+      val mid = xs.size / 2
+      orTreeBits(xs.take(mid)) | orTreeBits(xs.drop(mid))
+
+  def bypassInt(
+    preg: Referable[UInt],
+    pb: Int,
+    prfVal: Referable[UInt],
+    cdbValids: Seq[Referable[Bool]],
+    cdbPdsts: Seq[Referable[UInt]],
+    cdbDatas: Seq[Referable[UInt]]
+  )(using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    val hits = cdbValids.indices.map(k => (preg =/= 0.U(pb)) & cdbValids(k) & (cdbPdsts(k) === preg))
+    val anyHit = orTreeBool(hits)
+    val bypVal = orTreeBits(cdbValids.indices.map(k => hits(k).?(cdbDatas(k).asBits, 0.B(64)))).asUInt
+    anyHit.?(bypVal, prfVal)
+
+  def bypassFp(
+    preg: Referable[UInt],
+    prfVal: Referable[UInt],
+    cdbValids: Seq[Referable[Bool]],
+    cdbPdsts: Seq[Referable[UInt]],
+    cdbDatas: Seq[Referable[UInt]]
+  )(using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    val hits = cdbValids.indices.map(k => cdbValids(k) & (cdbPdsts(k) === preg))
+    val anyHit = orTreeBool(hits)
+    val bypVal = orTreeBits(cdbValids.indices.map(k => hits(k).?(cdbDatas(k).asBits, 0.B(64)))).asUInt
+    anyHit.?(bypVal, prfVal)
 
   private def regionCheck(
     parameter: DitDahA3Parameter,
@@ -762,7 +990,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     }
     if hits.isEmpty then false.B else hits.reduce(_ | _)
 
-  private def wireAxiArbiter(
+  def wireAxiArbiter(
     parameter: DitDahA3Parameter,
     axi: Ref[AxiMasterBundle],
     dcAxi: Ref[AxiMasterBundle],
@@ -777,7 +1005,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     axi.ar.valid        := pickDcAr | pickIfuAr
     axi.ar.bits.addr    := pickDcAr.?(dcAxi.ar.bits.addr, feIo.ifuArAddr)
     axi.ar.bits.id      := pickDcAr.?(1.U(parameter.axiIdBits), 0.U(parameter.axiIdBits))
-    axi.ar.bits.len     := pickDcAr.?(dcAxi.ar.bits.len, 0.U(8))
+    axi.ar.bits.len     := pickDcAr.?(dcAxi.ar.bits.len, feIo.ifuArLen)
     axi.ar.bits.size    := pickDcAr.?(dcAxi.ar.bits.size, 4.U(3))
     axi.ar.bits.burst   := pickDcAr.?(dcAxi.ar.bits.burst, 1.B(2))
     dcAxi.ar.ready      := pickDcAr & axi.ar.ready
@@ -791,7 +1019,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
 
     val rIsIfu = axi.r.bits.id === 0.U(parameter.axiIdBits)
     val rIsDc  = axi.r.bits.id === 1.U(parameter.axiIdBits)
-    axi.r.ready         := rIsIfu.?(true.B, dcAxi.r.ready)
+    axi.r.ready         := rIsIfu.?(feIo.ifuRReady, dcAxi.r.ready)
     dcAxi.r.valid       := axi.r.valid & rIsDc
     dcAxi.r.bits.data   := axi.r.bits.data
     dcAxi.r.bits.id     := 0.U(parameter.axiIdBits)
@@ -800,6 +1028,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     feIo.ifuRFire       := axi.r.valid & rIsIfu
     feIo.ifuRData       := axi.r.bits.data
     feIo.ifuRResp       := axi.r.bits.resp
+    feIo.ifuRLast       := axi.r.bits.last
 
     axi.aw.valid        := dcAxi.aw.valid
     axi.aw.bits.addr    := dcAxi.aw.bits.addr
@@ -820,7 +1049,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     dcAxi.b.bits.resp   := axi.b.bits.resp
     axi.b.ready         := dcAxi.b.ready
 
-  private def wireCacheMux(
+  def wireCacheMux(
     parameter: DitDahA3Parameter,
     amoIo: Interface[DitDahA3AtomicIO],
     lsqIo: Interface[DitDahA3LsqIO],
@@ -906,7 +1135,18 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     dcIo.resp.ready := respIsVec.?(vecDcRespReady, respIsPtw.?(mmuIo.ptwResp.ready, amoOwns.?(amoIo.memResp.ready, lsqIo.memResp.ready)))
     dcIo.flushReq   := dcFlushReq
 
-  private def maskedDataVa(
+    // Parallel read-only L1D load-hit Port 1 <-> LSQ Port 1.
+    dcIo.req1.valid            := !amoOwns & lsqIo.memReq1.valid
+    dcIo.req1.bits.addr        := lsqIo.memReq1.bits.addr
+    dcIo.req1.bits.reqId       := (0.B(1) ## lsqIo.memReq1.bits.reqId.asBits).asUInt
+    lsqIo.memReq1.ready        := !amoOwns & dcIo.req1.ready
+    lsqIo.memResp1.valid       := dcIo.resp1.valid
+    lsqIo.memResp1.bits.reqId  := dcIo.resp1.bits.reqId.asBits.bits(lsuIdxB - 1, 0).asUInt
+    lsqIo.memResp1.bits.rdata  := dcIo.resp1.bits.rdata
+    lsqIo.memResp1.bits.miss   := dcIo.resp1.bits.miss
+    dcIo.resp1.ready           := lsqIo.memResp1.ready
+
+  def maskedDataVa(
     parameter: DitDahA3Parameter,
     csrIo: Interface[DitDahA3CsrIO],
     va: Referable[UInt]
@@ -922,10 +1162,11 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
         (paged & vaB.bit(63 - n)).?(((BigInt(1) << n) - 1).B(n), 0.B(n)) ## vaB.bits(63 - n, 0)
       (csrIo.pmm === 2.U(2)).?(ext(7), (csrIo.pmm === 3.U(2)).?(ext(16), vaB)).asUInt
 
-  private def wireAguPort(
+  def latchAguPipe(
     parameter: DitDahA3Parameter,
     csrIo: Interface[DitDahA3CsrIO],
-    aguPort: Ref[LsqAguInput],
+    pipeValid: Reg[Bool],
+    pipeReg: Reg[AguPipeReg],
     mmuResp: Ref[MmuResp],
     effAddr: Referable[UInt],
     mis: Referable[Bool],
@@ -946,20 +1187,70 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val mmuFault = mmuResp.fault
     val accFault = !mis & (mmuFault | !regOk)
     val fbCause  = ex.isStore.?(DitDahA3Op.CauseStoreAccessFault.U(6), DitDahA3Op.CauseLoadAccessFault.U(6))
-    aguPort.valid       := fire
-    aguPort.isStore     := ex.isStore
-    aguPort.qIdx        := ex.lsuIdx
-    aguPort.addr        := mis.?(effAddr, pa64)
-    aguPort.vaddr       := maskedDataVa(parameter, csrIo, effAddr)
-    aguPort.wdata       := ex.op2
-    aguPort.hasData     := true.B
-    aguPort.misaligned  := mis
-    aguPort.accessFault := accFault
-    aguPort.faultCause  := mmuFault.?(mmuResp.cause, fbCause)
-    aguPort.trapGaddr   := mmuFault.?(mmuResp.gaddr, 0.U(64))
-    aguPort.uncached    := !cacheOk | (mmuResp.pbmt =/= 0.U(2))
+    pipeValid := fire
+    when(fire) {
+      pipeReg.robPtr      := ex.robPtr
+      pipeReg.isStore     := ex.isStore
+      pipeReg.qIdx        := ex.lsuIdx
+      pipeReg.addr        := mis.?(effAddr, pa64)
+      pipeReg.vaddr       := maskedDataVa(parameter, csrIo, effAddr)
+      pipeReg.misaligned  := mis
+      pipeReg.accessFault := accFault
+      pipeReg.faultCause  := mmuFault.?(mmuResp.cause, fbCause)
+      pipeReg.trapGaddr   := mmuFault.?(mmuResp.gaddr, 0.U(64))
+      pipeReg.uncached    := !cacheOk | (mmuResp.pbmt =/= 0.U(2))
+    }
 
-  private def wireHeadSysAndCsr(
+  def driveLsqAguPort(
+    aguPort: Ref[LsqAguInput],
+    pipeReg: Reg[AguPipeReg],
+    fire: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    aguPort.valid       := fire
+    aguPort.isStore     := pipeReg.isStore
+    aguPort.qIdx        := pipeReg.qIdx
+    aguPort.addr        := pipeReg.addr
+    aguPort.vaddr       := pipeReg.vaddr
+    aguPort.misaligned  := pipeReg.misaligned
+    aguPort.accessFault := pipeReg.accessFault
+    aguPort.faultCause  := pipeReg.faultCause
+    aguPort.trapGaddr   := pipeReg.trapGaddr
+    aguPort.uncached    := pipeReg.uncached
+
+  def wireSpecLoadPath(
+    parameter: DitDahA3Parameter,
+    dcIo: Interface[DitDahA3DCacheIO],
+    lsqIo: Interface[DitDahA3LsqIO],
+    exAgu0Valid: Referable[Bool],
+    exAgu0: Reg[ExPipeReg],
+    exAgu1Valid: Referable[Bool],
+    exAgu1: Reg[ExPipeReg],
+    aguPipe0Fire: Referable[Bool],
+    aguPipe0: Reg[AguPipeReg],
+    aguPipe1Fire: Referable[Bool],
+    aguPipe1: Reg[AguPipeReg]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    val paB = parameter.physicalAddressBits
+    val agu0Low14 = (exAgu0.op1.asBits.bits(13, 0).asUInt + exAgu0.imm.asBits.bits(13, 0).asUInt).asBits.bits(13, 0).asUInt
+    val agu1Low14 = (exAgu1.op1.asBits.bits(13, 0).asUInt + exAgu1.imm.asBits.bits(13, 0).asUInt).asBits.bits(13, 0).asUInt
+
+    // Launch speculative L1D VIPT lookup from pure EX-AGU FF state (no squash/flush gating).
+    dcIo.specLd0.valid    := exAgu0Valid & !exAgu0.isStore
+    dcIo.specLd0.vaddrLow := agu0Low14
+    dcIo.specLd1.valid    := exAgu1Valid & !exAgu1.isStore
+    dcIo.specLd1.vaddrLow := agu1Low14
+
+    dcIo.specChk0.valid := aguPipe0Fire & !aguPipe0.isStore & !aguPipe0.misaligned & !aguPipe0.accessFault & !aguPipe0.uncached
+    dcIo.specChk0.paddr := aguPipe0.addr.asBits.bits(paB - 1, 0).asUInt
+    dcIo.specChk1.valid := aguPipe1Fire & !aguPipe1.isStore & !aguPipe1.misaligned & !aguPipe1.accessFault & !aguPipe1.uncached
+    dcIo.specChk1.paddr := aguPipe1.addr.asBits.bits(paB - 1, 0).asUInt
+
+    lsqIo.aguSpecHit(0)  := dcIo.specResp0.hit
+    lsqIo.aguSpecData(0) := dcIo.specResp0.rdata
+    lsqIo.aguSpecHit(1)  := dcIo.specResp1.hit
+    lsqIo.aguSpecData(1) := dcIo.specResp1.rdata
+
+  def wireHeadSysAndCsr(
     parameter: DitDahA3Parameter,
     io: Interface[DitDahA3Interface],
     robIo: Interface[DitDahA3RobIO],
@@ -989,10 +1280,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val pb    = parameter.physRegBits
 
     def prfReady(preg: Referable[UInt]): Referable[Bool] =
-      val r = Wire(Bool())
-      r := true.B
-      for p <- 1 until physN do when(preg === p.U(pb)) { r := prfReadyMask(p) }
-      r
+      (preg === 0.U(pb)) | orTreeBool((1 until physN).map(p => (preg === p.U(pb)) & prfReadyMask(p)))
 
     val headSys           = robIo.headSys
     val pendingReg        = RegInit(false.B)
@@ -1082,14 +1370,35 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       ))
     )
 
-    mmuMaint.valid    := canExec & headSys.isSfence & sfenceOk & !isSvinvalBar
-    mmuMaint.isGuest  := isHfenceG
-    mmuMaint.isVs     := isHfenceV
-    mmuMaint.hasVaddr := rs1Field =/= 0.U(5)
-    mmuMaint.hasAsid  := rs2Field =/= 0.U(5)
-    mmuMaint.vaddr    := src1Val
-    mmuMaint.asid     := src2Val.asBits.bits(15, 0).asUInt
-    mmuMaint.vmid     := src2Val.asBits.bits(13, 0).asUInt
+    // Register TLB maintenance one cycle so ROB/CSR -> MMU maintenance is never combinational;
+    // the SFENCE retires with sysFlush on the same cycle mmuMaintReg fires.
+    val maintValidReg    = RegInit(false.B)
+    val maintIsGuestReg  = RegInit(false.B)
+    val maintIsVsReg     = RegInit(false.B)
+    val maintHasVaddrReg = RegInit(false.B)
+    val maintHasAsidReg  = RegInit(false.B)
+    val maintVaddrReg    = RegInit(0.U(64))
+    val maintAsidReg     = RegInit(0.U(16))
+    val maintVmidReg     = RegInit(0.U(14))
+    val fireMaint        = canExec & headSys.isSfence & sfenceOk & !isSvinvalBar
+    maintValidReg := fireMaint
+    when(fireMaint) {
+      maintIsGuestReg  := isHfenceG
+      maintIsVsReg     := isHfenceV
+      maintHasVaddrReg := rs1Field =/= 0.U(5)
+      maintHasAsidReg  := rs2Field =/= 0.U(5)
+      maintVaddrReg    := src1Val
+      maintAsidReg     := src2Val.asBits.bits(15, 0).asUInt
+      maintVmidReg     := src2Val.asBits.bits(13, 0).asUInt
+    }
+    mmuMaint.valid    := maintValidReg
+    mmuMaint.isGuest  := maintIsGuestReg
+    mmuMaint.isVs     := maintIsVsReg
+    mmuMaint.hasVaddr := maintHasVaddrReg
+    mmuMaint.hasAsid  := maintHasAsidReg
+    mmuMaint.vaddr    := maintVaddrReg
+    mmuMaint.asid     := maintAsidReg
+    mmuMaint.vmid     := maintVmidReg
 
     val doCsrWrite = canExec & headSys.isCsr & csrWrIntent & csrOk
     csrIo.write := debugCsrEn.?(debugCsrWr & csrIo.writeLegal, doCsrWrite)
@@ -1131,47 +1440,129 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     out.wfiSleeping := wfiSleeping
     out
 
-  private def wireRobAlloc(
+  private def captureLane(
     parameter: DitDahA3Parameter,
-    fbValid: Referable[Bool],
-    fbCount: Referable[UInt],
-    fbUops: Ref[Vec[DecodedUop]],
-    renIo: Interface[DitDahA3RenameIO],
-    fpRenIo: Interface[DitDahA3FpRenameIO],
-    vecRenIo: Option[Interface[DitDahA3VectorRenameIO]],
+    lane: Ref[RnDpLane],
+    u: Referable[DecodedUop],
+    intTags: Referable[RenameDispOut],
+    fpTags: Referable[FpRenameDispOut],
+    vecTags: Option[Referable[VectorRenameDispOut]]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    val pb  = parameter.physRegBits
+    val fpb = parameter.fpPhysRegBits
+    val vpb = parameter.vectorPhysRegBits
+    val dstBits = math.max(vpb, math.max(pb, fpb))
+    def destination(rd: Referable[UInt], frd: Referable[UInt], vd: Referable[UInt]): Referable[UInt] =
+      u.writesFrd.?(zeroExt(frd, fpb, dstBits),
+        u.vecWritesVd.?(zeroExt(vd, vpb, dstBits), zeroExt(rd, pb, dstBits)))
+
+    lane.valid        := u.valid
+    lane.pc           := u.pc
+    lane.execInsn     := u.execInsn
+    lane.insnLen2     := u.insnLen2
+    lane.execUnit     := u.execUnit
+    lane.aluOp        := u.aluOp
+    lane.isBitManip   := u.isBitManip
+    lane.isWord       := u.isWord
+    lane.useImm       := u.useImm
+    lane.brOp         := u.brOp
+    lane.isBranch     := u.isBranch
+    lane.isCondBranch := u.isCondBranch
+    lane.isCall       := u.isCall
+    lane.isRet        := u.isRet
+    lane.predTaken    := u.predTaken
+    lane.ftqPtr       := u.ftqPtr
+    lane.ftqEnd       := u.ftqEnd
+    lane.isLoad       := u.isLoad
+    lane.isStore      := u.isStore
+    lane.isFpMem      := u.isFpMem
+    lane.isFence      := u.isFence
+    lane.isFenceI     := u.isFenceI
+    lane.isAtomic     := u.isAtomic
+    lane.memSize      := u.memSize
+    lane.memUnsigned  := u.memUnsigned
+    lane.isSys        := u.isSys
+    lane.isCsr        := u.isCsr
+    lane.isMret       := u.isMret
+    lane.isSret       := u.isSret
+    lane.isMnret      := u.isMnret
+    lane.isDret       := u.isDret
+    lane.isEbreak     := u.isEbreak
+    lane.isWfi        := u.isWfi
+    lane.isSfence     := u.isSfence
+    lane.fpRm         := u.fpRm
+    lane.usesRs1      := u.usesRs1
+    lane.usesRs2      := u.usesRs2
+    lane.usesFrs1     := u.usesFrs1
+    lane.usesFrs2     := u.usesFrs2
+    lane.usesFrs3     := u.usesFrs3
+    lane.fpUsesIntRs1 := u.fpUsesIntRs1
+    lane.writesRd     := u.writesRd
+    lane.writesFrd    := u.writesFrd
+    lane.isVector     := u.isVector
+    lane.vecIsLoad    := u.vecIsLoad
+    lane.vecIsStore   := u.vecIsStore
+    lane.vecIsVset    := u.vecIsVset
+    lane.vecWritesVd  := u.vecWritesVd
+    lane.trap         := u.trap
+    lane.trapCause    := u.trapCause
+    lane.raw16        := u.insn.asBits.bits(15, 0).asUInt
+    lane.imm32        := u.imm.asBits.bits(31, 0).asUInt
+    lane.prs1         := intTags.prs1
+    lane.prs2         := intTags.prs2
+    lane.fprs1        := fpTags.prs1
+    lane.fprs2        := fpTags.prs2
+    lane.fprs3        := fpTags.prs3
+    lane.pdst         := destination(intTags.pdst, fpTags.pdst, vecTags.map(_.physVd).getOrElse(0.U(vpb)))
+    lane.oldPdst      := destination(intTags.oldPdst, fpTags.oldPdst, vecTags.map(_.oldPhysVd).getOrElse(0.U(vpb)))
+
+  private def dispatchImm(u: Referable[RnDpLane])(using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    val b = u.imm32.asBits
+    (b.bit(31).?(BigInt("ffffffff", 16).B(32), 0.B(32)) ## b).asUInt
+
+  def wireRobAlloc(
+    parameter: DitDahA3Parameter,
+    dpValid: Referable[Bool],
+    dp: Reg[RnDpGroup],
     robIo: Interface[DitDahA3RobIO],
     lsqIo: Interface[DitDahA3LsqIO],
-    dispFire: Referable[Bool],
+    dpFire: Referable[Bool],
     branchSquash: Referable[Bool],
     squashRobPtr: Referable[UInt],
     dcBusy: Referable[Bool],
     vecIdle: Referable[Bool],
     fenceIFlushed: Referable[Bool],
-    irqTake: Referable[Bool]
+    irqTake: Referable[Bool],
+    robMemViol: Referable[Bool],
+    robViolPtr: Referable[UInt]
   )(using Arena, Context, Block, InstanceContext): Unit =
+    val pb  = parameter.physRegBits
+    val fpb = parameter.fpPhysRegBits
+    val vpb = parameter.vectorPhysRegBits
     for i <- 0 until 4 do
-      val u = fbUops(i)
+      val u = dp.uops(i)
+      val dst = u.execInsn.asBits.bits(11, 7).asUInt
       val headDeferred = u.isAtomic | u.isCsr | u.isMret | u.isSret | u.isMnret | u.isDret | u.isWfi | u.isSfence
-      robIo.alloc(i).valid       := fbValid & u.valid
+      robIo.alloc(i).valid       := dpValid & u.valid
       robIo.alloc(i).done        := (u.isSys | u.trap) & !headDeferred
       robIo.alloc(i).pc          := u.pc
-      robIo.alloc(i).insn        := u.insn
+      robIo.alloc(i).insn        := u.insnLen2.?((0.B(16) ## u.raw16.asBits).asUInt, u.execInsn)
       robIo.alloc(i).insnLen2    := u.insnLen2
       robIo.alloc(i).ftqEnd      := u.ftqEnd
-      robIo.alloc(i).rd          := u.rd
+      robIo.alloc(i).rd          := u.writesRd.?(dst, 0.U(5))
       robIo.alloc(i).writesRd    := u.writesRd
-      robIo.alloc(i).pdst        := renIo.dispOut(i).pdst
-      robIo.alloc(i).oldPdst     := renIo.dispOut(i).oldPdst
-      robIo.alloc(i).frd         := u.frd
+      robIo.alloc(i).pdst        := u.pdst.asBits.bits(pb - 1, 0).asUInt
+      robIo.alloc(i).oldPdst     := u.oldPdst.asBits.bits(pb - 1, 0).asUInt
+      robIo.alloc(i).frd         := u.writesFrd.?(dst, 0.U(5))
       robIo.alloc(i).writesFrd   := u.writesFrd
-      robIo.alloc(i).fpPdst      := fpRenIo.dispOut(i).pdst
-      robIo.alloc(i).fpOldPdst   := fpRenIo.dispOut(i).oldPdst
+      robIo.alloc(i).fpPdst      := u.pdst.asBits.bits(fpb - 1, 0).asUInt
+      robIo.alloc(i).fpOldPdst   := u.oldPdst.asBits.bits(fpb - 1, 0).asUInt
       robIo.alloc(i).isVector     := u.isVector
       robIo.alloc(i).vecIsStore   := u.vecIsStore
       robIo.alloc(i).vecWritesVd  := u.vecWritesVd
-      robIo.alloc(i).vecVd        := u.vecVd
-      robIo.alloc(i).vecPhysVd    := vecRenIo.map(_.dispOut(i).physVd).getOrElse(0.U(parameter.vectorPhysRegBits))
-      robIo.alloc(i).vecOldPhysVd := vecRenIo.map(_.dispOut(i).oldPhysVd).getOrElse(0.U(parameter.vectorPhysRegBits))
+      robIo.alloc(i).vecVd        := u.isVector.?(dst, 0.U(5))
+      robIo.alloc(i).vecPhysVd    := u.pdst.asBits.bits(vpb - 1, 0).asUInt
+      robIo.alloc(i).vecOldPhysVd := u.oldPdst.asBits.bits(vpb - 1, 0).asUInt
       robIo.alloc(i).isBranch    := u.isBranch
       robIo.alloc(i).isLoad      := u.isLoad
       robIo.alloc(i).isStore     := u.isStore
@@ -1186,54 +1577,93 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       robIo.alloc(i).isEbreak    := u.isEbreak
       robIo.alloc(i).isWfi       := u.isWfi
       robIo.alloc(i).isSfence    := u.isSfence
-      robIo.alloc(i).amoOp       := u.amoOp
+      robIo.alloc(i).amoOp       := u.execInsn.asBits.bits(31, 27).asUInt
       robIo.alloc(i).memSize     := u.memSize
       robIo.alloc(i).memUnsigned := u.memUnsigned
-      robIo.alloc(i).prs1        := renIo.dispOut(i).prs1
-      robIo.alloc(i).prs2        := renIo.dispOut(i).prs2
+      robIo.alloc(i).prs1        := u.prs1
+      robIo.alloc(i).prs2        := u.prs2
       robIo.alloc(i).usesRs1     := u.usesRs1
       robIo.alloc(i).usesRs2     := u.usesRs2
-      robIo.alloc(i).imm         := u.imm
+      robIo.alloc(i).imm         := dispatchImm(u)
       robIo.alloc(i).trap        := u.trap
       robIo.alloc(i).trapCause   := u.trapCause
-      robIo.alloc(i).trapTval    := u.trapTval
-      robIo.alloc(i).trapGaddr   := u.trapGaddr
-    robIo.allocCount     := fbCount
-    robIo.allocFire      := dispFire
+      robIo.alloc(i).trapTval    := dp.trapTval
+      robIo.alloc(i).trapGaddr   := dp.trapGaddr
+    robIo.allocCount     := dpValid.?(dp.count, 0.U(3))
+    robIo.allocFire      := dpFire
     robIo.branchSquash   := branchSquash
     robIo.squashRobPtr   := squashRobPtr
-    robIo.memViolation   := lsqIo.memViolation
-    robIo.violRobPtr     := lsqIo.violRobPtr
+    robIo.memViolation   := robMemViol
+    robIo.violRobPtr     := robViolPtr
     robIo.fenceCanRetire := lsqIo.memIdle & !dcBusy & vecIdle & (!robIo.headIsFenceI | fenceIFlushed)
     robIo.irqTake        := irqTake
 
-  private def wireRenamesAndLsq(
+  def wireRenameDispatch(
     parameter: DitDahA3Parameter,
-    fbValid: Referable[Bool],
-    fbUops: Ref[Vec[DecodedUop]],
+    feIo: Interface[DitDahA3FrontendIO],
     renIo: Interface[DitDahA3RenameIO],
     fpRenIo: Interface[DitDahA3FpRenameIO],
     vecRenIo: Option[Interface[DitDahA3VectorRenameIO]],
     robIo: Interface[DitDahA3RobIO],
     lsqIo: Interface[DitDahA3LsqIO],
-    dispFire: Referable[Bool],
-    branchResolve: Referable[Bool],
-    branchSquash: Referable[Bool],
-    squashRobPtr: Referable[UInt],
-    bruCkptId: Referable[UInt],
-    coreFlush: Referable[Bool],
-    amoBusy: Referable[Bool]
-  )(using Arena, Context, Block, InstanceContext): Unit =
-    val ab    = parameter.archRegBits
-    val rpb   = parameter.robPtrBits
-    val pb    = parameter.physRegBits
-    val fpb   = parameter.fpPhysRegBits
-    val pdstB = math.max(pb, fpb)
+    iqs: Seq[Interface[DitDahA3IssueQueueIO]],
+    fpIqs: Seq[Interface[DitDahA3FpIssueQueueIO]],
+    vecCanEnq: Referable[Bool],
+    rnDpValid: Reg[Bool],
+    rnDpBuf: Reg[RnDpGroup],
+    br: BranchResolution,
+    coreFlush: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): (Referable[Bool], Referable[Bool]) =
+    val ab       = parameter.archRegBits
+    val rpb      = parameter.robPtrBits
+    val fbValid  = feIo.fbValid
+    val fbUops   = feIo.fbUops
+    val redirect = coreFlush | br.branchSquash
+    val iqSpace  = !orTreeBool(iqs.map[Referable[Bool]](q => !q.canEnq) ++ fpIqs.map[Referable[Bool]](q => !q.canEnq))
+    val dpFire   = rnDpValid & !redirect & robIo.canAlloc & lsqIo.canAlloc & vecCanEnq & iqSpace
+    val rnCanAccept = !rnDpValid | dpFire
+    val branches = Seq.tabulate(4)(i => fbUops(i).valid & fbUops(i).isBranch)
+    val (br0Valid, br0Lane, br1Valid, br1Lane) = DitDahA3Rename.pickFirstTwo(branches, 2)
+    val ckptCanAlloc  = renIo.ckptCanAlloc & fpRenIo.ckptCanAlloc & vecRenIo.map(_.ckptCanAlloc).getOrElse(true.B)
+    val ckptCanAlloc2 = renIo.ckptCanAlloc2 & fpRenIo.ckptCanAlloc2 & vecRenIo.map(_.ckptCanAlloc2).getOrElse(true.B)
+    val rnFire = fbValid & !redirect & rnCanAccept & renIo.canAlloc & fpRenIo.canAlloc &
+      vecRenIo.map(_.canAlloc).getOrElse(true.B) & (!br0Valid | ckptCanAlloc) & (!br1Valid | ckptCanAlloc2)
 
-    val dispBranchRobPtr = Wire(UInt(rpb))
-    dispBranchRobPtr := robIo.allocPtrs(0)
-    for i <- 1 until 4 do
-      when(fbValid & fbUops(i).valid & fbUops(i).isBranch) { dispBranchRobPtr := robIo.allocPtrs(i) }
+    // A stalled group owns the current tail. A simultaneous replacement starts just beyond it.
+    val rnDpCount = zeroExt(rnDpBuf.count, 3, rpb)
+    val rnRobBase = dpFire.?((robIo.tailPtr + rnDpCount).asBits.bits(rpb - 1, 0).asUInt, robIo.tailPtr)
+    val dispBranchRobPtr  = (rnRobBase + zeroExt(br0Lane, 2, rpb)).asBits.bits(rpb - 1, 0).asUInt
+    val dispBranch1RobPtr = (rnRobBase + zeroExt(br1Lane, 2, rpb)).asBits.bits(rpb - 1, 0).asUInt
+
+    rnDpValid := !redirect & (rnFire | (rnDpValid & !dpFire))
+    when(rnFire) {
+      rnDpBuf.count       := feIo.fbCount
+      rnDpBuf.hasBranch0  := br0Valid
+      rnDpBuf.hasBranch1  := br1Valid
+      rnDpBuf.br0Lane     := br0Lane
+      rnDpBuf.br1Lane     := br1Lane
+      rnDpBuf.ckptId0     := renIo.allocCkptId
+      rnDpBuf.ckptId1     := renIo.allocCkptId1
+      rnDpBuf.predTarget0 := fbUops(br0Lane).predTarget
+      rnDpBuf.predTarget1 := fbUops(br1Lane).predTarget
+      for i <- 3 to 0 by -1 do
+        when(fbUops(i).valid & fbUops(i).trap) {
+          rnDpBuf.trapTval  := fbUops(i).trapTval
+          rnDpBuf.trapGaddr := fbUops(i).trapGaddr
+        }
+    }
+
+    def intRaw(lane: Int, reg: Referable[UInt])(using Block): Referable[Bool] =
+      if lane == 0 then false.B
+      else (0 until lane).map[Referable[Bool]] { j =>
+        fbUops(j).valid & fbUops(j).writesRd & (fbUops(j).rd === reg) & (reg =/= 0.U(5))
+      }.reduce(_ | _)
+
+    def fpRaw(lane: Int, reg: Referable[UInt])(using Block): Referable[Bool] =
+      if lane == 0 then false.B
+      else (0 until lane).map[Referable[Bool]] { j =>
+        fbUops(j).valid & fbUops(j).writesFrd & (fbUops(j).frd === reg)
+      }.reduce(_ | _)
 
     for i <- 0 until 4 do
       val u = fbUops(i)
@@ -1279,51 +1709,89 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
         vr.retire(i).oldPhysVd := robIo.retire(i).vecOldPhysVd
       }
 
-      lsqIo.alloc(i).valid       := fbValid & u.valid
+      when(rnFire) {
+        val lane = rnDpBuf.uops(i)
+        captureLane(parameter, lane, u, renIo.dispOut(i), fpRenIo.dispOut(i), vecRenIo.map(_.dispOut(i)))
+        lane.intRaw1 := intRaw(i, u.rs1)
+        lane.intRaw2 := intRaw(i, u.rs2)
+        lane.fpRaw1  := fpRaw(i, u.frs1)
+        lane.fpRaw2  := fpRaw(i, u.frs2)
+        lane.fpRaw3  := fpRaw(i, u.frs3)
+      }
+
+    renIo.dispFire          := rnFire
+    renIo.dispBranchRobPtr  := dispBranchRobPtr
+    renIo.dispBranch1RobPtr := dispBranch1RobPtr
+    renIo.robHead           := robIo.headPtr
+    renIo.branchResolve     := br.bru0.resolve
+    renIo.resolveCkptId     := br.bru0.ex.ckptId
+    renIo.branchResolve1    := br.bru1.resolve
+    renIo.resolveCkptId1    := br.bru1.ex.ckptId
+    renIo.branchRestore     := br.branchSquash
+    renIo.restoreCkptId     := br.restoreCkptId
+    renIo.squashRobPtr      := br.squashRobPtr
+    renIo.trapFlush         := coreFlush
+
+    fpRenIo.dispFire          := rnFire
+    fpRenIo.dispBranchRobPtr  := dispBranchRobPtr
+    fpRenIo.dispBranch1RobPtr := dispBranch1RobPtr
+    fpRenIo.robHead           := robIo.headPtr
+    fpRenIo.branchResolve     := br.bru0.resolve
+    fpRenIo.resolveCkptId     := br.bru0.ex.ckptId
+    fpRenIo.branchResolve1    := br.bru1.resolve
+    fpRenIo.resolveCkptId1    := br.bru1.ex.ckptId
+    fpRenIo.branchRestore     := br.branchSquash
+    fpRenIo.restoreCkptId     := br.restoreCkptId
+    fpRenIo.squashRobPtr      := br.squashRobPtr
+    fpRenIo.trapFlush         := coreFlush
+
+    vecRenIo.foreach { vr =>
+      vr.dispFire          := rnFire
+      vr.dispBranchRobPtr  := dispBranchRobPtr
+      vr.dispBranch1RobPtr := dispBranch1RobPtr
+      vr.robHead           := robIo.headPtr
+      vr.branchResolve     := br.bru0.resolve
+      vr.resolveCkptId     := br.bru0.ex.ckptId
+      vr.branchResolve1    := br.bru1.resolve
+      vr.resolveCkptId1    := br.bru1.ex.ckptId
+      vr.branchRestore     := br.branchSquash
+      vr.restoreCkptId     := br.restoreCkptId
+      vr.squashRobPtr      := br.squashRobPtr
+      vr.trapFlush         := coreFlush
+    }
+
+    (rnFire, dpFire)
+
+  def wireLsqAlloc(
+    parameter: DitDahA3Parameter,
+    dpValid: Referable[Bool],
+    dp: Reg[RnDpGroup],
+    robIo: Interface[DitDahA3RobIO],
+    lsqIo: Interface[DitDahA3LsqIO],
+    dpFire: Referable[Bool],
+    branchSquash: Referable[Bool],
+    squashRobPtr: Referable[UInt],
+    coreFlush: Referable[Bool],
+    amoBusy: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    val pb    = parameter.physRegBits
+    val fpb   = parameter.fpPhysRegBits
+    val pdstB = math.max(pb, fpb)
+    for i <- 0 until 4 do
+      val u = dp.uops(i)
+      lsqIo.alloc(i).valid       := dpValid & u.valid
       lsqIo.alloc(i).isLoad      := u.isLoad
       lsqIo.alloc(i).isStore     := u.isStore
       lsqIo.alloc(i).robPtr      := robIo.allocPtrs(i)
-      lsqIo.alloc(i).pdst        := u.writesFrd.?(zeroExt(fpRenIo.dispOut(i).pdst, fpb, pdstB), zeroExt(renIo.dispOut(i).pdst, pb, pdstB))
+      lsqIo.alloc(i).pdst        := u.pdst.asBits.bits(pdstB - 1, 0).asUInt
       lsqIo.alloc(i).writesRd    := u.writesRd
       lsqIo.alloc(i).writesFrd   := u.writesFrd
       lsqIo.alloc(i).memSize     := u.memSize
       lsqIo.alloc(i).memUnsigned := u.memUnsigned
-      lsqIo.retireValid(i)       := retOk
+      lsqIo.retireValid(i)       := robIo.retire(i).valid & !robIo.retire(i).trap
       lsqIo.retireRobPtr(i)      := robIo.retireRobPtr(i)
 
-    renIo.dispFire         := dispFire
-    renIo.dispBranchRobPtr := dispBranchRobPtr
-    renIo.robHead          := robIo.headPtr
-    renIo.branchResolve    := branchResolve
-    renIo.resolveCkptId    := bruCkptId
-    renIo.branchRestore    := branchSquash
-    renIo.restoreCkptId    := bruCkptId
-    renIo.squashRobPtr     := squashRobPtr
-    renIo.trapFlush        := coreFlush
-
-    fpRenIo.dispFire         := dispFire
-    fpRenIo.dispBranchRobPtr := dispBranchRobPtr
-    fpRenIo.robHead          := robIo.headPtr
-    fpRenIo.branchResolve    := branchResolve
-    fpRenIo.resolveCkptId    := bruCkptId
-    fpRenIo.branchRestore    := branchSquash
-    fpRenIo.restoreCkptId    := bruCkptId
-    fpRenIo.squashRobPtr     := squashRobPtr
-    fpRenIo.trapFlush        := coreFlush
-
-    vecRenIo.foreach { vr =>
-      vr.dispFire         := dispFire
-      vr.dispBranchRobPtr := dispBranchRobPtr
-      vr.robHead          := robIo.headPtr
-      vr.branchResolve    := branchResolve
-      vr.resolveCkptId    := bruCkptId
-      vr.branchRestore    := branchSquash
-      vr.restoreCkptId    := bruCkptId
-      vr.squashRobPtr     := squashRobPtr
-      vr.trapFlush        := coreFlush
-    }
-
-    lsqIo.allocFire     := dispFire
+    lsqIo.allocFire     := dpFire
     lsqIo.robHead       := robIo.headPtr
     lsqIo.retireTrap    := robIo.retireTrap
     lsqIo.fenceWait     := robIo.hasBarrier | amoBusy
@@ -1332,14 +1800,73 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     lsqIo.squashRobPtr  := squashRobPtr
     lsqIo.trapFlush     := coreFlush
 
-  private def wireIssueQueues(
+  // Alternate by rank among eligible lanes. Each adjacent pair contributes at most one entry per queue.
+  private def wireLsuPair(
+    iq0: Interface[DitDahA3IssueQueueIO],
+    iq1: Interface[DitDahA3IssueQueueIO],
+    lanes: Seq[Referable[Bool]],
+    payloads: Seq[Referable[IqEntryPayload]],
+    dpFire: Referable[Bool],
+    coreFlush: Referable[Bool],
+    addrOnly: Boolean,
+    src2Bits: Int
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val lsuSteer = RegInit(false.B)
+    val anyLsu = orTreeBool(lanes)
+    when(coreFlush) {
+      lsuSteer := false.B
+    }.otherwise {
+      when(dpFire & anyLsu) { lsuSteer := !lsuSteer }
+    }
+    val lsuPrefer1 = (iq0.occCount > iq1.occCount) | ((iq0.occCount === iq1.occCount) & lsuSteer)
+    val odd2 = lanes(0) =/= lanes(1)
+    val rankOdd = Seq[Referable[Bool]](false.B, lanes(0), odd2, odd2 =/= lanes(2))
+    val go1 = rankOdd.map(odd => lsuPrefer1 =/= odd)
+    for (iq, side) <- Seq(iq0, iq1).zipWithIndex do
+      val routed = lanes.indices.map(i => lanes(i) & (if side == 1 then go1(i) else !go1(i)))
+      for port <- 0 until 2 do
+        val i = port * 2
+        iq.enqValid(port) := routed(i) | routed(i + 1)
+        iq.enqBits(port)  :<= routed(i).?(payloads(i), payloads(i + 1))
+        if addrOnly then
+          iq.enqBits(port).prs2     := 0.U(src2Bits)
+          iq.enqBits(port).isFpSrc2 := false.B
+          iq.enqBits(port).rdy2     := true.B
+      iq.enqFire := dpFire
+
+  private def wireBranchPair(
+    iq0: Interface[DitDahA3IssueQueueIO], iq1: Interface[DitDahA3IssueQueueIO],
+    dpValid: Referable[Bool], dp: Reg[RnDpGroup], dpFire: Referable[Bool],
+    payloads: Seq[Referable[IqEntryPayload]]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    def select(lane: Referable[UInt]): Referable[IqEntryPayload] =
+      val hi = lane.asBits.bit(1)
+      val lo = lane.asBits.bit(0)
+      hi.?(lo.?(payloads(3), payloads(2)), lo.?(payloads(1), payloads(0)))
+
+    val first  = select(dp.br0Lane)
+    val second = select(dp.br1Lane)
+    // Split pairs unless both require the link port. Preserve program order on a double enqueue.
+    val prefer1   = iq0.occCount > iq1.occCount
+    val firstTo1  = !first.writesRd & (prefer1 | (dp.hasBranch1 & second.writesRd))
+    val secondTo1 = !second.writesRd & !firstTo1
+    val valid0 = dpValid & dp.hasBranch0
+    val valid1 = dpValid & dp.hasBranch1
+    iq0.enqValid(0) := valid0 & !firstTo1
+    iq0.enqValid(1) := valid1 & !secondTo1
+    iq1.enqValid(0) := valid0 & firstTo1
+    iq1.enqValid(1) := valid1 & secondTo1
+    for iq <- Seq(iq0, iq1) do
+      iq.enqBits(0) :<= first
+      iq.enqBits(1) :<= second
+      iq.enqFire    := dpFire
+
+  def wireIssueQueues(
     parameter: DitDahA3Parameter,
-    fbValid: Referable[Bool],
-    fbUops: Ref[Vec[DecodedUop]],
-    dispHasBranch: Referable[Bool],
-    dispFire: Referable[Bool],
-    renIo: Interface[DitDahA3RenameIO],
-    fpRenIo: Interface[DitDahA3FpRenameIO],
+    dpValid: Referable[Bool],
+    dp: Reg[RnDpGroup],
+    dpFire: Referable[Bool],
+    aluProducers: Seq[(Referable[Bool], Referable[UInt])],
     robIo: Interface[DitDahA3RobIO],
     lsqIo: Interface[DitDahA3LsqIO],
     prfReadyMask: Ref[Vec[Bool]],
@@ -1353,7 +1880,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     intCdbPdsts: Seq[Referable[UInt]],
     fpCdbValids: Seq[Referable[Bool]],
     fpCdbPdsts: Seq[Referable[UInt]]
-  )(using Arena, Context, Block, InstanceContext): Unit =
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
     val physN   = parameter.intPrfEntries
     val fpPhysN = parameter.fpPrfEntries
     val pb      = parameter.physRegBits
@@ -1367,37 +1894,25 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val lsuIdxB = math.max(lqIdxB, sqIdxB)
 
     def prfReady(preg: Referable[UInt]): Referable[Bool] =
-      val r = Wire(Bool())
-      r := true.B
-      for p <- 1 until physN do when(preg === p.U(pb)) { r := prfReadyMask(p) }
-      r
+      (preg === 0.U(pb)) | orTreeBool((1 until physN).map(p => (preg === p.U(pb)) & prfReadyMask(p))) |
+        orTreeBool(aluProducers.map { case (valid, pdst) => valid & (pdst === preg) })
 
     def fpPrfReady(preg: Referable[UInt]): Referable[Bool] =
-      val r = Wire(Bool())
-      r := fpPrfReadyMask(0)
-      for p <- 1 until fpPhysN do when(preg === p.U(fpb)) { r := fpPrfReadyMask(p) }
-      r
+      orTreeBool((0 until fpPhysN).map(p => (preg === p.U(fpb)) & fpPrfReadyMask(p)))
 
-    def intRaw(lane: Int, reg: Referable[UInt]): Referable[Bool] =
-      if lane == 0 then false.B
-      else (0 until lane).map[Referable[Bool]] { j =>
-        fbUops(j).valid & fbUops(j).writesRd & (fbUops(j).rd === reg) & (reg =/= 0.U(5))
-      }.reduce(_ | _)
-
-    def fpRaw(lane: Int, reg: Referable[UInt]): Referable[Bool] =
-      if lane == 0 then false.B
-      else (0 until lane).map[Referable[Bool]] { j =>
-        fbUops(j).valid & fbUops(j).writesFrd & (fbUops(j).frd === reg)
-      }.reduce(_ | _)
-
+    val intReady1 = Seq.tabulate(4) { lane =>
+      val u = dp.uops(lane)
+      !u.usesRs1 | (!u.intRaw1 & prfReady(u.prs1))
+    }
+    val fpReady2 = Seq.tabulate(4) { lane =>
+      val u = dp.uops(lane)
+      !u.usesFrs2 | (!u.fpRaw2 & fpPrfReady(u.fprs2))
+    }
     val intPayloads = Seq.tabulate(4) { lane =>
-      val u    = fbUops(lane)
+      val u    = dp.uops(lane)
+      val isSecondBr = dp.hasBranch1 & (dp.br1Lane === lane.U(2))
       val fpS2 = u.isStore & u.isFpMem
-      val r1   = !u.usesRs1 | (!intRaw(lane, u.rs1) & prfReady(renIo.dispOut(lane).prs1))
-      val r2   = fpS2.?(
-        !u.usesFrs2 | (!fpRaw(lane, u.frs2) & fpPrfReady(fpRenIo.dispOut(lane).prs2)),
-        !u.usesRs2 | (!intRaw(lane, u.rs2) & prfReady(renIo.dispOut(lane).prs2))
-      )
+      val r2   = fpS2.?(fpReady2(lane), !u.usesRs2 | (!u.intRaw2 & prfReady(u.prs2)))
       val p = Wire(new IqEntryPayload(pb, rpb, cb, ftqPtrB, lsuIdxB, fpb))
       p.robPtr       := robIo.allocPtrs(lane)
       p.pc           := u.pc
@@ -1412,8 +1927,8 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       p.isCall       := u.isCall
       p.isRet        := u.isRet
       p.predTaken    := u.predTaken
-      p.predTarget   := u.predTarget
-      p.ckptId       := renIo.allocCkptId
+      p.predTarget   := isSecondBr.?(dp.predTarget1, dp.predTarget0)
+      p.ckptId       := isSecondBr.?(dp.ckptId1, dp.ckptId0)
       p.ftqPtr       := u.ftqPtr
       p.isStore      := u.isStore
       p.isFpSrc2     := fpS2
@@ -1423,60 +1938,76 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
         zeroExt(lsqIo.allocSqIdx(lane), sqIdxB, lsuIdxB),
         zeroExt(lsqIo.allocLqIdx(lane), lqIdxB, lsuIdxB)
       )
-      p.prs1     := renIo.dispOut(lane).prs1
-      p.prs2     := fpS2.?(zeroExt(fpRenIo.dispOut(lane).prs2, fpb, pdstB), zeroExt(renIo.dispOut(lane).prs2, pb, pdstB))
-      p.rdy1     := r1
+      p.prs1     := u.prs1
+      p.prs2     := fpS2.?(zeroExt(u.fprs2, fpb, pdstB), zeroExt(u.prs2, pb, pdstB))
+      p.rdy1     := intReady1(lane)
       p.rdy2     := r2
-      p.pdst     := renIo.dispOut(lane).pdst
+      p.pdst     := u.pdst.asBits.bits(pb - 1, 0).asUInt
       p.writesRd := u.writesRd
-      p.imm      := u.imm
+      p.imm      := dispatchImm(u)
       p
     }
 
     val fpPayloads = Seq.tabulate(4) { lane =>
-      val u     = fbUops(lane)
+      val u     = dp.uops(lane)
       val intS1 = u.fpUsesIntRs1
-      val r1    = intS1.?(
-        !u.usesRs1 | (!intRaw(lane, u.rs1) & prfReady(renIo.dispOut(lane).prs1)),
-        !u.usesFrs1 | (!fpRaw(lane, u.frs1) & fpPrfReady(fpRenIo.dispOut(lane).prs1))
-      )
-      val r2 = !u.usesFrs2 | (!fpRaw(lane, u.frs2) & fpPrfReady(fpRenIo.dispOut(lane).prs2))
-      val r3 = !u.usesFrs3 | (!fpRaw(lane, u.frs3) & fpPrfReady(fpRenIo.dispOut(lane).prs3))
-      val p  = Wire(new FpIqEntryPayload(pb, fpb, rpb))
+      val r1    = intS1.?(intReady1(lane), !u.usesFrs1 | (!u.fpRaw1 & fpPrfReady(u.fprs1)))
+      val r3    = !u.usesFrs3 | (!u.fpRaw3 & fpPrfReady(u.fprs3))
+      val p     = Wire(new FpIqEntryPayload(pb, fpb, rpb))
       p.robPtr     := robIo.allocPtrs(lane)
       p.insn       := u.execInsn
       p.rm         := u.fpRm
       p.usesIntRs1 := intS1
-      p.prs1       := intS1.?(zeroExt(renIo.dispOut(lane).prs1, pb, pdstB), zeroExt(fpRenIo.dispOut(lane).prs1, fpb, pdstB))
-      p.prs2       := fpRenIo.dispOut(lane).prs2
-      p.prs3       := fpRenIo.dispOut(lane).prs3
+      p.prs1       := intS1.?(zeroExt(u.prs1, pb, pdstB), zeroExt(u.fprs1, fpb, pdstB))
+      p.prs2       := u.fprs2
+      p.prs3       := u.fprs3
       p.rdy1       := r1
-      p.rdy2       := r2
+      p.rdy2       := fpReady2(lane)
       p.rdy3       := r3
-      p.pdst       := u.writesFrd.?(zeroExt(fpRenIo.dispOut(lane).pdst, fpb, pdstB), zeroExt(renIo.dispOut(lane).pdst, pb, pdstB))
+      p.pdst       := u.pdst.asBits.bits(pdstB - 1, 0).asUInt
       p.writesRd   := u.writesRd
       p.writesFrd  := u.writesFrd
       p
     }
 
-    val isAluLane = Seq.tabulate(4)(i => fbValid & fbUops(i).valid & (fbUops(i).execUnit === DitDahA3Op.UnitAlu.U(3)))
-    val isBrLane  = Seq.tabulate(4)(i => fbValid & fbUops(i).valid & (fbUops(i).execUnit === DitDahA3Op.UnitBr.U(3)))
-    val isLsuLane = Seq.tabulate(4)(i => fbValid & fbUops(i).valid & (fbUops(i).execUnit === DitDahA3Op.UnitLsu.U(3)))
-    val isMduLane = Seq.tabulate(4)(i => fbValid & fbUops(i).valid & (fbUops(i).execUnit === DitDahA3Op.UnitMdu.U(3)))
-    val isFpLane  = Seq.tabulate(4)(i => fbValid & fbUops(i).valid & (fbUops(i).execUnit === DitDahA3Op.UnitFp.U(3)))
+    val isAluLane = Seq.tabulate(4)(i => dpValid & dp.uops(i).valid & (dp.uops(i).execUnit === DitDahA3Op.UnitAlu.U(3)))
+    val isLsuLane = Seq.tabulate(4)(i => dpValid & dp.uops(i).valid & (dp.uops(i).execUnit === DitDahA3Op.UnitLsu.U(3)))
+    val isMduLane = Seq.tabulate(4)(i => dpValid & dp.uops(i).valid & (dp.uops(i).execUnit === DitDahA3Op.UnitMdu.U(3)))
+    val isFpLane  = Seq.tabulate(4)(i => dpValid & dp.uops(i).valid & (dp.uops(i).execUnit === DitDahA3Op.UnitFp.U(3)))
 
-    val Seq(iq0Io, iq1Io, brIqIo, lsuIq0Io, lsuIq1Io, mduIqIo) = iqs
+    val Seq(iq0Io, iq1Io, iq2Io, brIq0Io, brIq1Io, lsuIq0Io, lsuIq1Io, mduIqIo, stdIq0Io, stdIq1Io) = iqs
     val Seq(fpIq0Io, fpIq1Io) = fpIqs
 
-    iq0Io.enqValid(0) := isAluLane(0); iq0Io.enqValid(1) := isAluLane(2)
-    iq0Io.enqBits(0)  :<= intPayloads(0); iq0Io.enqBits(1) :<= intPayloads(2); iq0Io.enqFire := dispFire
-    iq1Io.enqValid(0) := isAluLane(1); iq1Io.enqValid(1) := isAluLane(3)
-    iq1Io.enqBits(0)  :<= intPayloads(1); iq1Io.enqBits(1) :<= intPayloads(3); iq1Io.enqFire := dispFire
+    // Balanced round-robin ALU steering across 3 ALU issue queues (up to 4 ALU ops/cycle).
+    val aluSteer = RegInit(0.U(2))
+    val anyAlu   = isAluLane(0) | isAluLane(1) | isAluLane(2) | isAluLane(3)
+    when(dpFire & anyAlu) {
+      aluSteer := (aluSteer === 2.U(2)).?(0.U(2), (aluSteer + 1.U(2)).asBits.bits(1, 0).asUInt)
+    }
+    val steer0 = aluSteer === 0.U(2)
+    val steer1 = aluSteer === 1.U(2)
+    val steer2 = aluSteer === 2.U(2)
+    iq0Io.enqValid(0) := steer0.?(isAluLane(0), steer1.?(isAluLane(2), isAluLane(1)))
+    iq0Io.enqBits(0)  :<= steer0.?(intPayloads(0), steer1.?(intPayloads(2), intPayloads(1)))
+    iq0Io.enqValid(1) := steer0 & isAluLane(3)
+    iq0Io.enqBits(1)  :<= intPayloads(3)
+    iq0Io.enqFire     := dpFire
 
-    lsuIq0Io.enqValid(0) := isLsuLane(0); lsuIq0Io.enqValid(1) := isLsuLane(2)
-    lsuIq0Io.enqBits(0)  :<= intPayloads(0); lsuIq0Io.enqBits(1) :<= intPayloads(2); lsuIq0Io.enqFire := dispFire
-    lsuIq1Io.enqValid(0) := isLsuLane(1); lsuIq1Io.enqValid(1) := isLsuLane(3)
-    lsuIq1Io.enqBits(0)  :<= intPayloads(1); lsuIq1Io.enqBits(1) :<= intPayloads(3); lsuIq1Io.enqFire := dispFire
+    iq1Io.enqValid(0) := steer0.?(isAluLane(1), steer1.?(isAluLane(0), isAluLane(2)))
+    iq1Io.enqBits(0)  :<= steer0.?(intPayloads(1), steer1.?(intPayloads(0), intPayloads(2)))
+    iq1Io.enqValid(1) := steer1 & isAluLane(3)
+    iq1Io.enqBits(1)  :<= intPayloads(3)
+    iq1Io.enqFire     := dpFire
+
+    iq2Io.enqValid(0) := steer0.?(isAluLane(2), steer1.?(isAluLane(1), isAluLane(0)))
+    iq2Io.enqBits(0)  :<= steer0.?(intPayloads(2), steer1.?(intPayloads(1), intPayloads(0)))
+    iq2Io.enqValid(1) := steer2 & isAluLane(3)
+    iq2Io.enqBits(1)  :<= intPayloads(3)
+    iq2Io.enqFire     := dpFire
+
+    val isStdLane = isLsuLane.indices.map(i => isLsuLane(i) & dp.uops(i).isStore)
+    wireLsuPair(lsuIq0Io, lsuIq1Io, isLsuLane, intPayloads, dpFire, coreFlush, addrOnly = true, src2Bits = pdstB)
+    wireLsuPair(stdIq0Io, stdIq1Io, isStdLane, intPayloads, dpFire, coreFlush, addrOnly = false, src2Bits = pdstB)
 
     // Route up to 2 MDU ops per dispatch group cleanly into mduIq (dispatch stalls if >2 MDU ops).
     val mduSlot0V = isMduLane(0) | isMduLane(1)
@@ -1489,18 +2020,20 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     mduIqIo.enqValid(1) := mduTwo01.?(true.B, mduTwo23.?(true.B, mduSlot1V))
     mduIqIo.enqBits(0)  :<= mduTwo01.?(intPayloads(0), mduTwo23.?(intPayloads(2), mduSlot0P))
     mduIqIo.enqBits(1)  :<= mduTwo01.?(intPayloads(1), mduTwo23.?(intPayloads(3), mduSlot1P))
-    mduIqIo.enqFire     := dispFire
+    mduIqIo.enqFire     := dpFire
 
-    val brPayload = Wire(new IqEntryPayload(pb, rpb, cb, ftqPtrB, lsuIdxB, fpb))
-    brPayload :<= intPayloads(0)
-    for i <- 1 until 4 do when(isBrLane(i)) { brPayload :<= intPayloads(i) }
-    brIqIo.enqValid(0) := dispHasBranch; brIqIo.enqValid(1) := false.B
-    brIqIo.enqBits(0)  :<= brPayload; brIqIo.enqBits(1) :<= brPayload; brIqIo.enqFire := dispFire
+    wireBranchPair(brIq0Io, brIq1Io, dpValid, dp, dpFire, intPayloads)
 
     fpIq0Io.enqValid(0) := isFpLane(0); fpIq0Io.enqValid(1) := isFpLane(2)
-    fpIq0Io.enqBits(0)  :<= fpPayloads(0); fpIq0Io.enqBits(1) :<= fpPayloads(2); fpIq0Io.enqFire := dispFire
+    fpIq0Io.enqBits(0)  :<= fpPayloads(0); fpIq0Io.enqBits(1) :<= fpPayloads(2); fpIq0Io.enqFire := dpFire
     fpIq1Io.enqValid(0) := isFpLane(1); fpIq1Io.enqValid(1) := isFpLane(3)
-    fpIq1Io.enqBits(0)  :<= fpPayloads(1); fpIq1Io.enqBits(1) :<= fpPayloads(3); fpIq1Io.enqFire := dispFire
+    fpIq1Io.enqBits(0)  :<= fpPayloads(1); fpIq1Io.enqBits(1) :<= fpPayloads(3); fpIq1Io.enqFire := dpFire
+
+    val earlyIqs = Seq(iq0Io, iq1Io, iq2Io, brIq0Io, brIq1Io, lsuIq0Io, lsuIq1Io, stdIq0Io, stdIq1Io)
+    for (wake, port) <- Seq(lsqIo.earlyLdWake0, lsqIo.earlyLdWake1).zipWithIndex do
+      for iq <- earlyIqs do iq.earlyLdWake(port) :<= wake
+      mduIqIo.earlyLdWake(port).valid := false.B
+      mduIqIo.earlyLdWake(port).pdst  := 0.U(pb)
 
     for iq <- iqs do
       iq.inOrderOnly  := false.B
@@ -1508,10 +2041,10 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       iq.branchSquash := branchSquash
       iq.robHead      := robIo.headPtr
       iq.squashRobPtr := squashRobPtr
-      for c <- 0 until 5 do
+      for c <- 0 until 7 do
         iq.cdb(c).valid := intCdbValids(c)
         iq.cdb(c).pdst  := intCdbPdsts(c)
-      for c <- 0 until 3 do
+      for c <- 0 until 4 do
         iq.fpCdb(c).valid := fpCdbValids(c)
         iq.fpCdb(c).pdst  := fpCdbPdsts(c)
 
@@ -1520,14 +2053,14 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       fiq.branchSquash := branchSquash
       fiq.robHead      := robIo.headPtr
       fiq.squashRobPtr := squashRobPtr
-      for c <- 0 until 5 do
+      for c <- 0 until 7 do
         fiq.intCdb(c).valid := intCdbValids(c)
         fiq.intCdb(c).pdst  := intCdbPdsts(c)
-      for c <- 0 until 3 do
+      for c <- 0 until 4 do
         fiq.fpCdb(c).valid := fpCdbValids(c)
         fiq.fpCdb(c).pdst  := fpCdbPdsts(c)
 
-  private def wireDvProbe(
+  def wireDvProbe(
     parameter: DitDahA3Parameter,
     robIo: Interface[DitDahA3RobIO],
     csrIo: Interface[DitDahA3CsrIO],
@@ -1588,51 +2121,285 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
         probe.memData.get     <== robIo.retire(0).memData
       }
 
+  def wireRegisterRead(
+    parameter: DitDahA3Parameter,
+    iqs: Seq[Interface[DitDahA3IssueQueueIO]],
+    fpIqs: Seq[Interface[DitDahA3FpIssueQueueIO]],
+    prfIo: Interface[DitDahA3PrfIO],
+    fpPrfIo: Interface[DitDahA3FpPrfIO],
+    robIo: Interface[DitDahA3RobIO],
+    lsqIo: Interface[DitDahA3LsqIO],
+    mduIo: Interface[DitDahA3MulDivIO],
+    fpus: Seq[Interface[DitDahA3FpuIO]],
+    exValids: Seq[Reg[Bool]],
+    ex: Seq[Reg[ExPipeReg]],
+    sysWinsWb4: Referable[Bool],
+    fpuWinsInt: Seq[Referable[Bool]],
+    agu0Hold: Referable[Bool], agu1Hold: Referable[Bool],
+    amoWantPrf: Referable[Bool], amoPrepValid: Referable[Bool], amoMmuValid: Referable[Bool],
+    sysWantPrf: Referable[Bool], vec: Referable[VecSubOut],
+    coreFlush: Referable[Bool], branchSquash: Referable[Bool], squashRobPtr: Referable[UInt],
+    intPrfWrValids: Seq[Referable[Bool]], intCdbPdsts: Seq[Referable[UInt]], intWbDatas: Seq[Referable[UInt]],
+    fpCdbValids: Seq[Referable[Bool]], fpCdbPdsts: Seq[Referable[UInt]], fpWbDatas: Seq[Referable[UInt]]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Seq[(Referable[Bool], Referable[UInt])] =
+    val pb  = parameter.physRegBits
+    val fpb = parameter.fpPhysRegBits
+    val rpb = parameter.robPtrBits
+    val head = robIo.headPtr
+    val squashAge = (squashRobPtr - head).asBits.bits(rpb - 1, 0).asUInt
+
+    // A kill takes precedence over a hold. Older RF occupants can drain during a redirect.
+    def rfLive(valid: Reg[Bool], ptr: Referable[UInt], hold: Referable[Bool], take: Referable[Bool]): Referable[Bool] =
+      val age = (ptr - head).asBits.bits(rpb - 1, 0).asUInt
+      val kill = coreFlush | (branchSquash & (age > squashAge))
+      val live = valid & !kill
+      valid := take | (live & hold)
+      live
+
+    def intSlot(iq: Interface[DitDahA3IssueQueueIO], kind: String, hold: Referable[Bool]): (Referable[IqEntryPayload], Referable[Bool]) =
+      val valid = RegInit(false.B)
+      val bits  = Reg(new SlimIqPayload(parameter, kind))
+      iq.issue.ready := !valid | !hold
+      val take = iq.issue.valid & iq.issue.ready
+      val live = rfLive(valid, bits.robPtr, hold, take)
+      val next = DitDahA3IssueQueueImpl.packPayload(parameter, kind, iq.issue.bits, true.B, true.B)
+      when(take) { bits :<= next }
+      (DitDahA3IssueQueueImpl.unpackPayload(parameter, kind, bits), live)
+
+    val (rfBru0, rfBru0Live) = intSlot(iqs(3), "br", false.B)
+    val (rfBru1, rfBru1Live) = intSlot(iqs(4), "br", false.B)
+
+    def fpSlot(i: Int): (Reg[FpIqEntryPayload], Referable[Bool], Referable[Bool]) =
+      val valid   = RegInit(false.B)
+      val bits    = Reg(new FpIqEntryPayload(pb, fpb, rpb))
+      val issue   = fpIqs(i).issue
+      val blocked = rfBru1Live & bits.usesIntRs1
+      val hold    = !fpus(i).req.ready | blocked
+      issue.ready := !valid | !hold
+      val take = issue.valid & issue.ready
+      val live = rfLive(valid, bits.robPtr, hold, take)
+      when(take) { bits :<= issue.bits }
+      (bits, live & !blocked, live & bits.usesIntRs1)
+
+    val (rfFpu0, fpu0Live, rfFpu0NeedInt) = fpSlot(0)
+    val (rfFpu1, fpu1Live, rfFpu1NeedInt) = fpSlot(1)
+    val mduBlocked = rfBru1Live | rfFpu0NeedInt | rfFpu1NeedInt
+    val rfAgu0Hold = agu0Hold | amoWantPrf | amoPrepValid | amoMmuValid | vec.xlatWait | vec.xlatWant
+    val rfStd1Hold = sysWantPrf | amoWantPrf | vec.wantPrf
+    val rfAgu1Hold = agu1Hold | rfStd1Hold
+    val (rfAlu0, alu0Live) = intSlot(iqs(0), "alu", false.B)
+    val (rfAlu1, alu1Live) = intSlot(iqs(1), "alu", false.B)
+    val (rfAlu2, alu2Live) = intSlot(iqs(2), "alu", false.B)
+    val (rfAgu0, agu0Live) = intSlot(iqs(5), "lsu", rfAgu0Hold)
+    val (rfAgu1, agu1Live) = intSlot(iqs(6), "lsu", rfAgu1Hold)
+    val (rfMdu,  mduLive)  = intSlot(iqs(7), "mdu", !mduIo.req.ready | mduBlocked)
+    val (rfStd0, std0Live) = intSlot(iqs(8), "std", false.B)
+    val (rfStd1, std1Live) = intSlot(iqs(9), "std", rfStd1Hold)
+    val stdRf = Seq(rfStd0, rfStd1)
+    val intRf = Seq(rfAlu0, rfAlu1, rfAlu2, rfBru0, rfBru1, rfAgu0, rfAgu1, rfMdu)
+    val fpRf  = Seq[Referable[FpIqEntryPayload]](rfFpu0, rfFpu1)
+    wirePrfPorts(
+      parameter, prfIo, fpPrfIo, intRf, stdRf, fpRf, robIo, sysWantPrf, amoWantPrf,
+      vec.wantPrf, vec.physRs1, vec.physRs2, vec.physFrs1, rfBru1Live, rfFpu0NeedInt, rfFpu1NeedInt
+    )
+
+    // Stalled slots retain tags and re-read the PRF after any intervening writeback.
+    def intRead(tag: Referable[UInt], port: Int): Referable[UInt] =
+      bypassInt(tag.asBits.bits(pb - 1, 0).asUInt, pb, prfIo.readData(port), intPrfWrValids, intCdbPdsts, intWbDatas)
+    def fpRead(tag: Referable[UInt], port: Int): Referable[UInt] =
+      bypassFp(tag.asBits.bits(fpb - 1, 0).asUInt, fpPrfIo.readData(port), fpCdbValids, fpCdbPdsts, fpWbDatas)
+
+    val simpleLive = Seq(alu0Live, alu1Live, alu2Live, rfBru0Live)
+    for i <- 0 until 4 do
+      val rf = intRf(i)
+      latchEx(exValids(i), ex(i), rf, simpleLive(i), intRead(rf.prs1, 2 * i), intRead(rf.prs2, 2 * i + 1))
+
+    // The port owner selects both the array address and the bypass tag.
+    val sharedData = Seq.tabulate(2)(i => intRead(prfIo.readAddr(12 + i), 12 + i))
+    latchEx(exValids(4), ex(4), rfBru1, rfBru1Live, sharedData(0), sharedData(1))
+
+    val aguAdvance = Seq(agu0Live & !rfAgu0Hold, agu1Live & !rfAgu1Hold)
+    val aguHold    = Seq(agu0Hold, agu1Hold)
+    val stdAdvance = Seq(std0Live, std1Live & !rfStd1Hold)
+    val fpLive     = Seq(fpu0Live, fpu1Live)
+    for i <- 0 until 2 do
+      val agu = intRf(5 + i)
+      latchEx(exValids(5 + i), ex(5 + i), agu, aguAdvance(i), intRead(agu.prs1, 8 + 2 * i), 0.U(64), Some(aguHold(i)))
+
+      val std = stdRf(i)
+      val data = std.isFpSrc2.?(fpRead(std.prs2, 6 + i), intRead(std.prs2, 9 + 2 * i))
+      latchStoreData(lsqIo.stData(i), parameter.sqIdxBits, stdAdvance(i), std.lsuIdx, data)
+
+      val fp = fpRf(i)
+      wireFpuPipe(
+        fp, fpLive(i), fpus(i), sharedData(i),
+        fpRead(fp.prs1, 3 * i), fpRead(fp.prs2, 3 * i + 1), fpRead(fp.prs3, 3 * i + 2),
+        head, coreFlush, branchSquash, squashRobPtr, !fpus(i).resp.bits.writesRd | fpuWinsInt(i)
+      )
+
+    mduIo.req.valid          := mduLive & !mduBlocked
+    mduIo.req.bits.funct3    := rfMdu.brOp
+    mduIo.req.bits.isWord    := rfMdu.isWord
+    mduIo.req.bits.op1       := sharedData(0)
+    mduIo.req.bits.op2       := sharedData(1)
+    mduIo.req.bits.robPtr    := rfMdu.robPtr
+    mduIo.req.bits.pdst      := rfMdu.pdst
+    mduIo.req.bits.writesRd  := rfMdu.writesRd
+    mduIo.resp.ready         := !sysWinsWb4
+    mduIo.flush              := coreFlush
+    mduIo.branchSquash       := branchSquash
+    mduIo.robHead            := head
+    mduIo.squashRobPtr       := squashRobPtr
+
+    (0 until 3).map(i => (simpleLive(i) & intRf(i).writesRd, intRf(i).pdst))
+
+  private def latchStoreData(
+    port: Ref[LsqStDataIn],
+    sqIdxBits: Int,
+    fire: Referable[Bool],
+    idx: Referable[UInt],
+    data: Referable[UInt]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    val exStdValid = RegInit(false.B)
+    val exStdIdx   = Reg(UInt(sqIdxBits))
+    val exStdData  = Reg(UInt(64))
+    exStdValid := fire
+    when(fire) {
+      exStdIdx  := idx.asBits.bits(sqIdxBits - 1, 0).asUInt
+      exStdData := data
+    }
+    port.valid := exStdValid
+    port.qIdx  := exStdIdx
+    port.data  := exStdData
+
+  private def wirePrfPorts(
+    parameter: DitDahA3Parameter,
+    prfIo: Interface[DitDahA3PrfIO],
+    fpPrfIo: Interface[DitDahA3FpPrfIO],
+    intRf: Seq[Referable[IqEntryPayload]],
+    stdRf: Seq[Referable[IqEntryPayload]],
+    fpRf: Seq[Referable[FpIqEntryPayload]],
+    robIo: Interface[DitDahA3RobIO],
+    sysWantPrf: Referable[Bool],
+    amoWantPrf: Referable[Bool],
+    vecWantPrf: Referable[Bool],
+    vecPhysRs1: Referable[UInt],
+    vecPhysRs2: Referable[UInt],
+    vecPhysFrs1: Referable[UInt],
+    rfBru1Live: Referable[Bool],
+    fpu0NeedInt: Referable[Bool],
+    fpu1NeedInt: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    val pb  = parameter.physRegBits
+    val fpb = parameter.fpPhysRegBits
+    val rfBru1 = intRf(4)
+    val rfAgu1 = intRf(6)
+    val rfMdu  = intRf(7)
+    val rfFpu0 = fpRf(0)
+    val rfFpu1 = fpRf(1)
+    for i <- 0 until 4 do
+      prfIo.readAddr(2 * i)     := intRf(i).prs1
+      prfIo.readAddr(2 * i + 1) := intRf(i).prs2.asBits.bits(pb - 1, 0).asUInt
+    prfIo.readAddr(8)  := intRf(5).prs1
+    prfIo.readAddr(9)  := stdRf(0).prs2.asBits.bits(pb - 1, 0).asUInt
+    prfIo.readAddr(10) := sysWantPrf.?(robIo.headSys.prs1, amoWantPrf.?(robIo.headLsu.prs1, vecWantPrf.?(vecPhysRs1, rfAgu1.prs1)))
+    prfIo.readAddr(11) := sysWantPrf.?(robIo.headSys.prs2, amoWantPrf.?(robIo.headLsu.prs2, vecWantPrf.?(vecPhysRs2, stdRf(1).prs2.asBits.bits(pb - 1, 0).asUInt)))
+    val sharedRs1 = fpu0NeedInt.?(rfFpu0.prs1.asBits.bits(pb - 1, 0).asUInt, rfMdu.prs1)
+    val sharedRs2 = fpu1NeedInt.?(rfFpu1.prs1.asBits.bits(pb - 1, 0).asUInt, rfMdu.prs2.asBits.bits(pb - 1, 0).asUInt)
+    prfIo.readAddr(12) := rfBru1Live.?(rfBru1.prs1, sharedRs1)
+    prfIo.readAddr(13) := rfBru1Live.?(rfBru1.prs2.asBits.bits(pb - 1, 0).asUInt, sharedRs2)
+
+    fpPrfIo.readAddr(0) := rfFpu0.prs1.asBits.bits(fpb - 1, 0).asUInt
+    fpPrfIo.readAddr(1) := rfFpu0.prs2
+    fpPrfIo.readAddr(2) := rfFpu0.prs3
+    fpPrfIo.readAddr(3) := rfFpu1.prs1.asBits.bits(fpb - 1, 0).asUInt
+    fpPrfIo.readAddr(4) := rfFpu1.prs2
+    fpPrfIo.readAddr(5) := rfFpu1.prs3
+    fpPrfIo.readAddr(6) := stdRf(0).prs2.asBits.bits(fpb - 1, 0).asUInt
+    fpPrfIo.readAddr(7) := vecWantPrf.?(vecPhysFrs1, stdRf(1).prs2.asBits.bits(fpb - 1, 0).asUInt)
+
+  def wirePrfWrites(
+    prfIo: Interface[DitDahA3PrfIO],
+    fpPrfIo: Interface[DitDahA3FpPrfIO],
+    renIo: Interface[DitDahA3RenameIO],
+    fpRenIo: Interface[DitDahA3FpRenameIO],
+    fbUops: Ref[Vec[DecodedUop]],
+    rnFire: Referable[Bool],
+    branchSquash: Referable[Bool],
+    coreFlush: Referable[Bool],
+    intPrfWrValids: Seq[Referable[Bool]],
+    intCdbPdsts: Seq[Referable[UInt]],
+    intWbDatas: Seq[Referable[UInt]],
+    fpCdbValids: Seq[Referable[Bool]],
+    fpCdbPdsts: Seq[Referable[UInt]],
+    fpWbDatas: Seq[Referable[UInt]]
+  )(using Arena, Context, Block, InstanceContext): Unit =
+    for w <- 0 until 7 do
+      prfIo.write(w).valid := intPrfWrValids(w)
+      prfIo.write(w).pdst  := intCdbPdsts(w)
+      prfIo.write(w).data  := intWbDatas(w)
+    for w <- 0 until 4 do
+      fpPrfIo.write(w).valid := fpCdbValids(w)
+      fpPrfIo.write(w).pdst  := fpCdbPdsts(w)
+      fpPrfIo.write(w).data  := fpWbDatas(w)
+
+    for i <- 0 until 4 do
+      prfIo.allocValid(i)   := rnFire & fbUops(i).valid & fbUops(i).writesRd
+      prfIo.allocPdst(i)    := renIo.dispOut(i).pdst
+      fpPrfIo.allocValid(i) := rnFire & fbUops(i).valid & fbUops(i).writesFrd
+      fpPrfIo.allocPdst(i)  := fpRenIo.dispOut(i).pdst
+
+    prfIo.freeReadyMask   :<= renIo.restoredFreeMask
+    prfIo.restoreReady    := branchSquash
+    prfIo.flushAll        := coreFlush
+    fpPrfIo.freeReadyMask :<= fpRenIo.restoredFreeMask
+    fpPrfIo.restoreReady  := branchSquash
+    fpPrfIo.flushAll      := coreFlush
+
   private def latchEx(
     validReg: Reg[Bool],
     pipeReg: Reg[ExPipeReg],
-    iss: Ref[Decoupled[IqEntryPayload]],
+    rf: Referable[IqEntryPayload],
+    fire: Referable[Bool],
     r1: Referable[UInt],
     r2: Referable[UInt],
-    redirect: Referable[Bool],
     hold: Option[Referable[Bool]] = None
   )(using Arena, Context, Block, InstanceContext): Unit =
-    val fire   = iss.valid & iss.ready & !redirect
     val doHold = hold.getOrElse(false.B)
     when(!doHold) {
       validReg := fire
       when(fire) {
         pipeReg.valid        := true.B
-        pipeReg.robPtr       := iss.bits.robPtr
-        pipeReg.pc           := iss.bits.pc
-        pipeReg.insn         := iss.bits.insn
-        pipeReg.insnLen2     := iss.bits.insnLen2
-        pipeReg.aluOp        := iss.bits.aluOp
-        pipeReg.isBitManip   := iss.bits.isBitManip
-        pipeReg.isWord       := iss.bits.isWord
-        pipeReg.useImm       := iss.bits.useImm
-        pipeReg.brOp         := iss.bits.brOp
-        pipeReg.isCondBranch := iss.bits.isCondBranch
-        pipeReg.isCall       := iss.bits.isCall
-        pipeReg.isRet        := iss.bits.isRet
-        pipeReg.predTaken    := iss.bits.predTaken
-        pipeReg.predTarget   := iss.bits.predTarget
-        pipeReg.ckptId       := iss.bits.ckptId
-        pipeReg.ftqPtr       := iss.bits.ftqPtr
-        pipeReg.isStore      := iss.bits.isStore
-        pipeReg.memSize      := iss.bits.memSize
-        pipeReg.lsuIdx       := iss.bits.lsuIdx
-        pipeReg.pdst         := iss.bits.pdst
-        pipeReg.writesRd     := iss.bits.writesRd
+        pipeReg.robPtr       := rf.robPtr
+        pipeReg.pc           := rf.pc
+        pipeReg.insn         := rf.insn
+        pipeReg.insnLen2     := rf.insnLen2
+        pipeReg.aluOp        := rf.aluOp
+        pipeReg.isBitManip   := rf.isBitManip
+        pipeReg.isWord       := rf.isWord
+        pipeReg.useImm       := rf.useImm
+        pipeReg.brOp         := rf.brOp
+        pipeReg.isCondBranch := rf.isCondBranch
+        pipeReg.isCall       := rf.isCall
+        pipeReg.isRet        := rf.isRet
+        pipeReg.predTaken    := rf.predTaken
+        pipeReg.predTarget   := rf.predTarget
+        pipeReg.ckptId       := rf.ckptId
+        pipeReg.ftqPtr       := rf.ftqPtr
+        pipeReg.isStore      := rf.isStore
+        pipeReg.memSize      := rf.memSize
+        pipeReg.lsuIdx       := rf.lsuIdx
+        pipeReg.pdst         := rf.pdst
+        pipeReg.writesRd     := rf.writesRd
         pipeReg.op1          := r1
         pipeReg.op2          := r2
-        pipeReg.imm          := iss.bits.imm
+        pipeReg.imm          := rf.imm
       }
     }
 
   private def wireFpuPipe(
-    parameter: DitDahA3Parameter,
-    fpIqIo: Interface[DitDahA3FpIssueQueueIO],
+    rf: Referable[FpIqEntryPayload],
+    live: Referable[Bool],
     fpuIo: Interface[DitDahA3FpuIO],
     intData: Referable[UInt],
     fpA: Referable[UInt],
@@ -1644,61 +2411,64 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     squashRobPtr: Referable[UInt],
     respReady: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext): Unit =
-    fpIqIo.issue.ready            := fpuIo.req.ready
-    fpuIo.req.valid               := fpIqIo.issue.valid
-    fpuIo.req.bits.instruction    := fpIqIo.issue.bits.insn
-    fpuIo.req.bits.a              := fpIqIo.issue.bits.usesIntRs1.?(intData, fpA)
+    fpuIo.req.valid               := live
+    fpuIo.req.bits.instruction    := rf.insn
+    fpuIo.req.bits.a              := rf.usesIntRs1.?(intData, fpA)
     fpuIo.req.bits.b              := fpB
     fpuIo.req.bits.c              := fpC
-    fpuIo.req.bits.roundingMode   := fpIqIo.issue.bits.rm
-    fpuIo.req.bits.robPtr         := fpIqIo.issue.bits.robPtr
-    fpuIo.req.bits.pdst           := fpIqIo.issue.bits.pdst
-    fpuIo.req.bits.writesRd       := fpIqIo.issue.bits.writesRd
-    fpuIo.req.bits.writesFrd      := fpIqIo.issue.bits.writesFrd
+    fpuIo.req.bits.roundingMode   := rf.rm
+    fpuIo.req.bits.robPtr         := rf.robPtr
+    fpuIo.req.bits.pdst           := rf.pdst
+    fpuIo.req.bits.writesRd       := rf.writesRd
+    fpuIo.req.bits.writesFrd      := rf.writesFrd
     fpuIo.resp.ready              := respReady
     fpuIo.flush                   := coreFlush
     fpuIo.branchSquash            := branchSquash
     fpuIo.robHead                 := robHead
     fpuIo.squashRobPtr            := squashRobPtr
 
+@generator
+object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDahA3Interface, DitDahA3Probe]:
+  import DitDahA3CoreWiring.*
+
+  override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3"
+
   private def wireFrontendControl(
     feIo: Interface[DitDahA3FrontendIO],
     robIo: Interface[DitDahA3RobIO],
     csrIo: Interface[DitDahA3CsrIO],
-    exBru: Reg[ExPipeReg],
-    bruRes: Referable[BruResult],
-    bruFire: Referable[Bool],
-    branchSquash: Referable[Bool],
-    redirectPc: Referable[UInt],
-    dispFire: Referable[Bool],
+    br: BranchResolution,
+    rnFire: Referable[Bool],
     rnmiTake: Referable[Bool],
     rnmiTargetPc: Referable[UInt],
     debugResume: Referable[Bool],
     debugResumePc: Referable[UInt],
     debugPauseFetch: Referable[Bool]
   )(using Arena, Context, Block, InstanceContext): Unit =
-    feIo.trapFlush      := robIo.trapFlush
-    feIo.trapTargetPc   := rnmiTake.?(rnmiTargetPc, csrIo.trapTargetPc)
-    feIo.sysFlush       := robIo.sysFlush | debugResume
-    feIo.sysNextPc      := debugResume.?(debugResumePc, robIo.sysNextPc)
+    feIo.trapFlush        := robIo.trapFlush
+    feIo.trapTargetPc     := rnmiTake.?(rnmiTargetPc, csrIo.trapTargetPc)
+    feIo.sysFlush         := robIo.sysFlush | debugResume
+    feIo.sysNextPc        := debugResume.?(debugResumePc, robIo.sysNextPc)
+    feIo.icacheInvalidate := robIo.sysFlush & robIo.headIsFenceI
     feIo.debugHalt.foreach(_ := debugPauseFetch)
     feIo.replayFlush    := robIo.replayFlush
     feIo.replayPc       := robIo.replayPc
-    feIo.branchSquash   := branchSquash
-    feIo.redirectPc     := redirectPc
-    feIo.bruFtqPtr      := exBru.ftqPtr
-    feIo.bruFire        := bruFire
-    feIo.bruTrap        := bruRes.trap
-    feIo.bruPc          := exBru.pc
-    feIo.bruTaken       := bruRes.taken
-    feIo.bruTargetPc    := bruRes.targetPc
-    feIo.bruIsCond      := exBru.isCondBranch
-    feIo.bruIsCall      := exBru.isCall
-    feIo.bruIsRet       := exBru.isRet
-    feIo.bruInsnLen2    := exBru.insnLen2
-    feIo.bruMispred     := bruRes.mispredicted
+    feIo.branchSquash   := br.branchSquash
+    feIo.redirectPc     := br.redirectPc
+    for (bru, i) <- Seq(br.bru0, br.bru1).zipWithIndex do
+      val res = feIo.bruRes(i)
+      feIo.bruFtqPtr(i) := bru.ex.ftqPtr
+      res.valid    := bru.survives & !bru.result.trap
+      res.pc       := bru.ex.pc
+      res.taken    := bru.result.taken
+      res.target   := bru.result.targetPc
+      res.isCond   := bru.ex.isCondBranch
+      res.isCall   := bru.ex.isCall
+      res.isRet    := bru.ex.isRet
+      res.insnLen2 := bru.ex.insnLen2
+      res.mispred  := bru.result.mispredicted
     feIo.ftqCommitValid := (0 until 4).map[Referable[Bool]](i => robIo.retire(i).valid & robIo.retire(i).ftqEnd).reduce(_ | _)
-    feIo.dispFire       := dispFire
+    feIo.dispFire       := rnFire
     feIo.privilege      := csrIo.privilege
     feIo.virtualMode    := csrIo.virtualMode
     feIo.fpEnabled      := csrIo.fpEnabled
@@ -1710,7 +2480,8 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     robIo: Interface[DitDahA3RobIO],
     exAlu0: Reg[ExPipeReg], alu0Fire: Referable[Bool], alu0Val: Referable[UInt],
     exAlu1: Reg[ExPipeReg], alu1Fire: Referable[Bool], alu1Val: Referable[UInt],
-    exBru: Reg[ExPipeReg], bruFire: Referable[Bool], bruRes: Referable[BruResult],
+    exAlu2: Reg[ExPipeReg], alu2Fire: Referable[Bool], alu2Val: Referable[UInt],
+    br: BranchResolution,
     lsqIo: Interface[DitDahA3LsqIO], amoIo: Interface[DitDahA3AtomicIO],
     sysWinsWb4: Referable[Bool], sysExecOut: Referable[SysExecOut],
     mduWinsWb4: Referable[Bool], mduIo: Interface[DitDahA3MulDivIO],
@@ -1721,7 +2492,7 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     fpu1WbFire: Referable[Bool], fpu1Io: Interface[DitDahA3FpuIO]
   )(using Arena, Context, Block, InstanceContext): Unit =
     val rpb = parameter.robPtrBits
-    for w <- 0 until 7 do
+    for w <- 0 until DitDahA3Rob.WbPorts do
       robIo.wb(w).valid := false.B; robIo.wb(w).robPtr := 0.U(rpb); robIo.wb(w).value := 0.U(64)
       robIo.wb(w).fflags := 0.U(5)
       robIo.wb(w).hasNextPc := false.B; robIo.wb(w).nextPc := 0.U(64)
@@ -1729,120 +2500,64 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       robIo.wb(w).memValid := false.B; robIo.wb(w).memWrite := false.B
       robIo.wb(w).memAddr := 0.U(64); robIo.wb(w).memMask := 0.U(8); robIo.wb(w).memData := 0.U(64)
 
-    val lsuV = lsqIo.wb.valid | amoIo.wb.valid
-    val lsuWrAny = lsqIo.wb.valid.?(lsqIo.wb.writesRd | lsqIo.wb.writesFrd, amoIo.wb.writesRd)
+    val lsu0V     = lsqIo.wb.valid | amoIo.wb.valid
+    val lsu0WrAny = lsqIo.wb.valid.?(lsqIo.wb.writesRd | lsqIo.wb.writesFrd, amoIo.wb.writesRd)
+    val lsu1WrAny = lsqIo.wb1.writesRd | lsqIo.wb1.writesFrd
     robIo.wb(0).valid := alu0Fire; robIo.wb(0).robPtr := exAlu0.robPtr; robIo.wb(0).value := exAlu0.writesRd.?(alu0Val, 0.U(64))
     robIo.wb(1).valid := alu1Fire; robIo.wb(1).robPtr := exAlu1.robPtr; robIo.wb(1).value := exAlu1.writesRd.?(alu1Val, 0.U(64))
-    robIo.wb(2).valid := bruFire;  robIo.wb(2).robPtr := exBru.robPtr;  robIo.wb(2).value := exBru.writesRd.?(bruRes.value, 0.U(64))
-    robIo.wb(2).hasNextPc := true.B; robIo.wb(2).nextPc := bruRes.nextPc
-    robIo.wb(2).trap := bruRes.trap; robIo.wb(2).trapCause := (0.B(2) ## bruRes.trapCause.asBits).asUInt; robIo.wb(2).trapTval := bruRes.trapTval
-    robIo.wb(3).valid     := lsuV
-    robIo.wb(3).robPtr    := lsqIo.wb.valid.?(lsqIo.wb.robPtr, amoIo.wb.robPtr)
-    robIo.wb(3).value     := lsuWrAny.?(lsqIo.wb.valid.?(lsqIo.wb.value, amoIo.wb.value), 0.U(64))
-    robIo.wb(3).trap      := lsqIo.wb.valid.?(lsqIo.wb.trap, amoIo.wb.trap)
-    robIo.wb(3).trapCause := lsqIo.wb.valid.?(lsqIo.wb.trapCause, amoIo.wb.trapCause)
-    robIo.wb(3).trapTval  := lsqIo.wb.valid.?(lsqIo.wb.trapTval, amoIo.wb.trapTval)
-    robIo.wb(3).trapGaddr := lsqIo.wb.valid.?(lsqIo.wb.trapGaddr, amoIo.wb.trapGaddr)
-    robIo.wb(3).memValid  := lsqIo.wb.valid.?(lsqIo.wb.memValid, amoIo.wb.memValid)
-    robIo.wb(3).memWrite  := lsqIo.wb.valid.?(lsqIo.wb.memWrite, amoIo.wb.memWrite)
-    robIo.wb(3).memAddr   := lsqIo.wb.valid.?(lsqIo.wb.memAddr, amoIo.wb.memAddr)
-    robIo.wb(3).memMask   := lsqIo.wb.valid.?(lsqIo.wb.memMask, amoIo.wb.memMask)
-    robIo.wb(3).memData   := lsqIo.wb.valid.?(lsqIo.wb.memData, amoIo.wb.memData)
-    robIo.wb(4).valid     := sysWinsWb4 | mduWinsWb4 | vecWinsWb4
-    robIo.wb(4).robPtr    := sysWinsWb4.?(robIo.headSys.robPtr, mduWinsWb4.?(mduIo.resp.bits.robPtr, vecRobPtr))
-    robIo.wb(4).value     := sysWinsWb4.?(sysExecOut.rdVal, mduWinsWb4.?(mduIo.resp.bits.writesRd.?(mduIo.resp.bits.value, 0.U(64)), vecScalarValid.?(vecScalarVal, 0.U(64))))
-    robIo.wb(4).fflags    := vecWinsWb4.?(vecFflags, 0.U(5))
-    robIo.wb(4).hasNextPc := sysWinsWb4 & sysExecOut.hasNpc
-    robIo.wb(4).nextPc    := sysExecOut.nextPc
-    robIo.wb(4).trap      := (sysWinsWb4 & sysExecOut.trap) | (vecWinsWb4 & vecFault)
-    robIo.wb(4).trapCause := sysWinsWb4.?(sysExecOut.cause, vecCause)
-    robIo.wb(4).trapTval  := sysWinsWb4.?(sysExecOut.tval, vecTval)
-    robIo.wb(4).trapGaddr := vecWinsWb4.?(vecGaddr, 0.U(64))
-    robIo.wb(5).valid     := fpu0WbFire
-    robIo.wb(5).robPtr    := fpu0Io.resp.bits.robPtr
-    robIo.wb(5).value     := fpu0Io.resp.bits.value
-    robIo.wb(5).fflags    := fpu0Io.resp.bits.flags
-    robIo.wb(6).valid     := fpu1WbFire
-    robIo.wb(6).robPtr    := fpu1Io.resp.bits.robPtr
-    robIo.wb(6).value     := fpu1Io.resp.bits.value
-    robIo.wb(6).fflags    := fpu1Io.resp.bits.flags
-
-  private def wirePrfPorts(
-    parameter: DitDahA3Parameter,
-    prfIo: Interface[DitDahA3PrfIO],
-    fpPrfIo: Interface[DitDahA3FpPrfIO],
-    iqs: Seq[Interface[DitDahA3IssueQueueIO]],
-    fpIqs: Seq[Interface[DitDahA3FpIssueQueueIO]],
-    robIo: Interface[DitDahA3RobIO],
-    renIo: Interface[DitDahA3RenameIO],
-    fpRenIo: Interface[DitDahA3FpRenameIO],
-    fbUops: Ref[Vec[DecodedUop]],
-    dispFire: Referable[Bool],
-    sysWantPrf: Referable[Bool],
-    amoWantPrf: Referable[Bool],
-    vecWantPrf: Referable[Bool],
-    vecPhysRs1: Referable[UInt],
-    vecPhysRs2: Referable[UInt],
-    vecPhysFrs1: Referable[UInt],
-    fpu0NeedInt: Referable[Bool],
-    fpu1NeedInt: Referable[Bool],
-    branchSquash: Referable[Bool],
-    coreFlush: Referable[Bool],
-    intCdbValids: Seq[Referable[Bool]],
-    intCdbPdsts: Seq[Referable[UInt]],
-    intWbDatas: Seq[Referable[UInt]],
-    fpCdbValids: Seq[Referable[Bool]],
-    fpCdbPdsts: Seq[Referable[UInt]],
-    fpWbDatas: Seq[Referable[UInt]]
-  )(using Arena, Context, Block, InstanceContext): Unit =
-    val pb  = parameter.physRegBits
-    val fpb = parameter.fpPhysRegBits
-    val Seq(iq0Io, iq1Io, brIqIo, lsuIq0Io, lsuIq1Io, mduIqIo) = iqs
-    val Seq(fpIq0Io, fpIq1Io) = fpIqs
-
-    prfIo.readAddr(0)  := iq0Io.issue.bits.prs1
-    prfIo.readAddr(1)  := iq0Io.issue.bits.prs2.asBits.bits(pb - 1, 0).asUInt
-    prfIo.readAddr(2)  := iq1Io.issue.bits.prs1
-    prfIo.readAddr(3)  := iq1Io.issue.bits.prs2.asBits.bits(pb - 1, 0).asUInt
-    prfIo.readAddr(4)  := brIqIo.issue.bits.prs1
-    prfIo.readAddr(5)  := brIqIo.issue.bits.prs2.asBits.bits(pb - 1, 0).asUInt
-    prfIo.readAddr(6)  := lsuIq0Io.issue.bits.prs1
-    prfIo.readAddr(7)  := lsuIq0Io.issue.bits.prs2.asBits.bits(pb - 1, 0).asUInt
-    prfIo.readAddr(8)  := sysWantPrf.?(robIo.headSys.prs1, amoWantPrf.?(robIo.headLsu.prs1, vecWantPrf.?(vecPhysRs1, lsuIq1Io.issue.bits.prs1)))
-    prfIo.readAddr(9)  := sysWantPrf.?(robIo.headSys.prs2, amoWantPrf.?(robIo.headLsu.prs2, vecWantPrf.?(vecPhysRs2, lsuIq1Io.issue.bits.prs2.asBits.bits(pb - 1, 0).asUInt)))
-    prfIo.readAddr(10) := fpu0NeedInt.?(fpIq0Io.issue.bits.prs1.asBits.bits(pb - 1, 0).asUInt, mduIqIo.issue.bits.prs1)
-    prfIo.readAddr(11) := fpu1NeedInt.?(fpIq1Io.issue.bits.prs1.asBits.bits(pb - 1, 0).asUInt, mduIqIo.issue.bits.prs2.asBits.bits(pb - 1, 0).asUInt)
-
-    fpPrfIo.readAddr(0) := fpIq0Io.issue.bits.prs1.asBits.bits(fpb - 1, 0).asUInt
-    fpPrfIo.readAddr(1) := fpIq0Io.issue.bits.prs2
-    fpPrfIo.readAddr(2) := fpIq0Io.issue.bits.prs3
-    fpPrfIo.readAddr(3) := fpIq1Io.issue.bits.prs1.asBits.bits(fpb - 1, 0).asUInt
-    fpPrfIo.readAddr(4) := fpIq1Io.issue.bits.prs2
-    fpPrfIo.readAddr(5) := fpIq1Io.issue.bits.prs3
-    fpPrfIo.readAddr(6) := lsuIq0Io.issue.bits.prs2.asBits.bits(fpb - 1, 0).asUInt
-    fpPrfIo.readAddr(7) := vecWantPrf.?(vecPhysFrs1, lsuIq1Io.issue.bits.prs2.asBits.bits(fpb - 1, 0).asUInt)
-
-    for w <- 0 until 5 do
-      prfIo.write(w).valid := intCdbValids(w)
-      prfIo.write(w).pdst  := intCdbPdsts(w)
-      prfIo.write(w).data  := intWbDatas(w)
-    for w <- 0 until 3 do
-      fpPrfIo.write(w).valid := fpCdbValids(w)
-      fpPrfIo.write(w).pdst  := fpCdbPdsts(w)
-      fpPrfIo.write(w).data  := fpWbDatas(w)
-
-    for i <- 0 until 4 do
-      prfIo.allocValid(i)   := dispFire & fbUops(i).valid & fbUops(i).writesRd
-      prfIo.allocPdst(i)    := renIo.dispOut(i).pdst
-      fpPrfIo.allocValid(i) := dispFire & fbUops(i).valid & fbUops(i).writesFrd
-      fpPrfIo.allocPdst(i)  := fpRenIo.dispOut(i).pdst
-
-    prfIo.freeReadyMask   :<= renIo.restoredFreeMask
-    prfIo.restoreReady    := branchSquash
-    prfIo.flushAll        := coreFlush
-    fpPrfIo.freeReadyMask :<= fpRenIo.restoredFreeMask
-    fpPrfIo.restoreReady  := branchSquash
-    fpPrfIo.flushAll      := coreFlush
+    robIo.wb(2).valid := alu2Fire; robIo.wb(2).robPtr := exAlu2.robPtr; robIo.wb(2).value := exAlu2.writesRd.?(alu2Val, 0.U(64))
+    for (bru, port) <- Seq((br.bru0, 3), (br.bru1, 9)) do
+      val wb = robIo.wb(port)
+      wb.valid     := bru.survives
+      wb.robPtr    := bru.ex.robPtr
+      wb.hasNextPc := true.B
+      wb.nextPc    := bru.result.nextPc
+      wb.trap      := bru.result.trap
+      wb.trapCause := (0.B(2) ## bru.result.trapCause.asBits).asUInt
+      wb.trapTval  := bru.result.trapTval
+    robIo.wb(3).value := br.bru0.ex.writesRd.?(br.bru0.result.value, 0.U(64))
+    robIo.wb(4).valid     := lsu0V
+    robIo.wb(4).robPtr    := lsqIo.wb.valid.?(lsqIo.wb.robPtr, amoIo.wb.robPtr)
+    robIo.wb(4).value     := lsu0WrAny.?(lsqIo.wb.valid.?(lsqIo.wb.value, amoIo.wb.value), 0.U(64))
+    robIo.wb(4).trap      := lsqIo.wb.valid.?(lsqIo.wb.trap, amoIo.wb.trap)
+    robIo.wb(4).trapCause := lsqIo.wb.valid.?(lsqIo.wb.trapCause, amoIo.wb.trapCause)
+    robIo.wb(4).trapTval  := lsqIo.wb.valid.?(lsqIo.wb.trapTval, amoIo.wb.trapTval)
+    robIo.wb(4).trapGaddr := lsqIo.wb.valid.?(lsqIo.wb.trapGaddr, amoIo.wb.trapGaddr)
+    robIo.wb(4).memValid  := lsqIo.wb.valid.?(lsqIo.wb.memValid, amoIo.wb.memValid)
+    robIo.wb(4).memWrite  := lsqIo.wb.valid.?(lsqIo.wb.memWrite, amoIo.wb.memWrite)
+    robIo.wb(4).memAddr   := lsqIo.wb.valid.?(lsqIo.wb.memAddr, amoIo.wb.memAddr)
+    robIo.wb(4).memMask   := lsqIo.wb.valid.?(lsqIo.wb.memMask, amoIo.wb.memMask)
+    robIo.wb(4).memData   := lsqIo.wb.valid.?(lsqIo.wb.memData, amoIo.wb.memData)
+    robIo.wb(5).valid     := lsqIo.wb1.valid
+    robIo.wb(5).robPtr    := lsqIo.wb1.robPtr
+    robIo.wb(5).value     := lsu1WrAny.?(lsqIo.wb1.value, 0.U(64))
+    robIo.wb(5).trap      := lsqIo.wb1.trap
+    robIo.wb(5).trapCause := lsqIo.wb1.trapCause
+    robIo.wb(5).trapTval  := lsqIo.wb1.trapTval
+    robIo.wb(5).trapGaddr := lsqIo.wb1.trapGaddr
+    robIo.wb(5).memValid  := lsqIo.wb1.memValid
+    robIo.wb(5).memWrite  := lsqIo.wb1.memWrite
+    robIo.wb(5).memAddr   := lsqIo.wb1.memAddr
+    robIo.wb(5).memMask   := lsqIo.wb1.memMask
+    robIo.wb(5).memData   := lsqIo.wb1.memData
+    robIo.wb(6).valid     := sysWinsWb4 | mduWinsWb4 | vecWinsWb4
+    robIo.wb(6).robPtr    := sysWinsWb4.?(robIo.headSys.robPtr, mduWinsWb4.?(mduIo.resp.bits.robPtr, vecRobPtr))
+    robIo.wb(6).value     := sysWinsWb4.?(sysExecOut.rdVal, mduWinsWb4.?(mduIo.resp.bits.writesRd.?(mduIo.resp.bits.value, 0.U(64)), vecScalarValid.?(vecScalarVal, 0.U(64))))
+    robIo.wb(6).fflags    := vecWinsWb4.?(vecFflags, 0.U(5))
+    robIo.wb(6).hasNextPc := sysWinsWb4 & sysExecOut.hasNpc
+    robIo.wb(6).nextPc    := sysExecOut.nextPc
+    robIo.wb(6).trap      := (sysWinsWb4 & sysExecOut.trap) | (vecWinsWb4 & vecFault)
+    robIo.wb(6).trapCause := sysWinsWb4.?(sysExecOut.cause, vecCause)
+    robIo.wb(6).trapTval  := sysWinsWb4.?(sysExecOut.tval, vecTval)
+    robIo.wb(6).trapGaddr := vecWinsWb4.?(vecGaddr, 0.U(64))
+    robIo.wb(7).valid     := fpu0WbFire
+    robIo.wb(7).robPtr    := fpu0Io.resp.bits.robPtr
+    robIo.wb(7).value     := fpu0Io.resp.bits.value
+    robIo.wb(7).fflags    := fpu0Io.resp.bits.flags
+    robIo.wb(8).valid     := fpu1WbFire
+    robIo.wb(8).robPtr    := fpu1Io.resp.bits.robPtr
+    robIo.wb(8).value     := fpu1Io.resp.bits.value
+    robIo.wb(8).fflags    := fpu1Io.resp.bits.flags
 
   private def wireTriggerPowerAndArchPc(
     parameter: DitDahA3Parameter,
@@ -2116,6 +2831,76 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     out.dbgFprWval     := dbgFprWval
     out
 
+  private def wireAtomicAndBackInv(
+    parameter: DitDahA3Parameter,
+    io: Interface[DitDahA3Interface],
+    dcacheIo: Interface[DitDahA3DCacheIO],
+    atomicIo: Interface[DitDahA3AtomicIO],
+    mmuIo: Interface[DitDahA3MmuIO],
+    robIo: Interface[DitDahA3RobIO],
+    lsqIo: Interface[DitDahA3LsqIO],
+    amoEffVa: Referable[UInt], amoMis: Referable[Bool], amoPrepOp2: Referable[UInt],
+    amoStart: Referable[Bool], coreFlush: Referable[Bool], trapFlush: Referable[Bool],
+    irqTake: Referable[Bool], amoMmuValidOut: Wire[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    io.backInvReq.foreach { req =>
+      dcacheIo.backInvReq.get.valid := req.valid
+      dcacheIo.backInvReq.get.bits  :<= req.bits
+      req.ready                     := dcacheIo.backInvReq.get.ready
+    }
+    io.backInvResp.foreach { resp =>
+      resp.valid                     := dcacheIo.backInvResp.get.valid
+      resp.bits                      :<= dcacheIo.backInvResp.get.bits
+      dcacheIo.backInvResp.get.ready := resp.ready
+    }
+    dcacheIo.amoLock.foreach(_ := atomicIo.lockLine.get)
+    atomicIo.extInvValid.foreach(_ := dcacheIo.snoopInvValid.get)
+    atomicIo.extInvAddr.foreach(_ := dcacheIo.snoopInvAddr.get)
+
+    // Register MMU translation output before atomic start to cut the MMU-to-atomic path.
+    val amoMmuValidReg = RegInit(false.B)
+    val amoMmuPa       = RegInit(0.U(64))
+    val amoMmuVa       = RegInit(0.U(64))
+    val amoMmuOp2      = RegInit(0.U(64))
+    val amoMmuFault    = RegInit(false.B)
+    val amoMmuCause    = RegInit(0.U(6))
+    val amoMmuGaddr    = RegInit(0.U(64))
+    val amoMmuUncached = RegInit(false.B)
+    val amoPa64        = zeroExt(mmuIo.mem0Resp.paddr, parameter.physicalAddressBits, 64)
+    when(coreFlush | irqTake) {
+      amoMmuValidReg := false.B
+    }.otherwise {
+      amoMmuValidReg := amoStart
+      when(amoStart) {
+        amoMmuPa       := amoMis.?(amoEffVa, amoPa64)
+        amoMmuVa       := amoEffVa
+        amoMmuOp2      := amoPrepOp2
+        amoMmuFault    := !amoMis & mmuIo.mem0Resp.fault
+        amoMmuCause    := mmuIo.mem0Resp.cause
+        amoMmuGaddr    := mmuIo.mem0Resp.gaddr
+        amoMmuUncached := !amoMis & (mmuIo.mem0Resp.pbmt =/= 0.U(2))
+      }
+    }
+    amoMmuValidOut := amoMmuValidReg
+
+    atomicIo.headLsu          :<= robIo.headLsu
+    atomicIo.op1              := amoMmuVa
+    atomicIo.paddr            := amoMmuPa
+    atomicIo.op2              := amoMmuOp2
+    atomicIo.pmpAllowed       := !amoMmuFault
+    atomicIo.mmuFault         := amoMmuFault
+    atomicIo.mmuCause         := amoMmuCause
+    atomicIo.mmuGaddr         := amoMmuGaddr
+    atomicIo.mmuUncached      := amoMmuUncached
+    atomicIo.start            := amoMmuValidReg & !coreFlush & !irqTake
+    atomicIo.coreFlush        := coreFlush
+    atomicIo.trapFlush        := trapFlush
+    atomicIo.retStoreValid    := robIo.retire(0).valid & !robIo.retire(0).trap &
+      robIo.retire(0).memValid & robIo.retire(0).memWrite
+    atomicIo.retStoreAddr     := robIo.retire(0).memAddr
+    atomicIo.retVecStoreValid := robIo.retire(0).valid & !robIo.retire(0).trap & robIo.retire(0).vecIsStore
+    atomicIo.lsqWbValid       := lsqIo.wb.valid
+
   def architecture(parameter: DitDahA3Parameter) =
     parameter.validateRtl()
     require(parameter.archRegs == 32, "Top-level DitDahA3 requires archRegs == 32")
@@ -2137,12 +2922,16 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val fpRename  = DitDahA3FpRename.instantiate(parameter)
     val vecRename = Option.when(parameter.enableVector)(DitDahA3VectorRename.instantiate(parameter))
     val rob       = DitDahA3Rob.instantiate(parameter)
-    val iq0       = DitDahA3IssueQueue.instantiate(parameter)
-    val iq1       = DitDahA3IssueQueue.instantiate(parameter)
-    val brIq      = DitDahA3IssueQueue.instantiate(parameter)
-    val lsuIq0    = DitDahA3IssueQueue.instantiate(parameter)
-    val lsuIq1    = DitDahA3IssueQueue.instantiate(parameter)
-    val mduIq     = DitDahA3IssueQueue.instantiate(parameter)
+    val iq0       = DitDahA3AluIssueQueue.instantiate(parameter)
+    val iq1       = DitDahA3AluIssueQueue.instantiate(parameter)
+    val iq2       = DitDahA3AluIssueQueue.instantiate(parameter)
+    val brIq0     = DitDahA3BrIssueQueueBank.instantiate(parameter)
+    val brIq1     = DitDahA3BrIssueQueueBank.instantiate(parameter)
+    val lsuIq0    = DitDahA3LsuIssueQueue.instantiate(parameter)
+    val lsuIq1    = DitDahA3LsuIssueQueue.instantiate(parameter)
+    val stdIq0    = DitDahA3StdIssueQueue.instantiate(parameter)
+    val stdIq1    = DitDahA3StdIssueQueue.instantiate(parameter)
+    val mduIq     = DitDahA3MduIssueQueue.instantiate(parameter)
     val fpIq0     = DitDahA3FpIssueQueue.instantiate(parameter)
     val fpIq1     = DitDahA3FpIssueQueue.instantiate(parameter)
     val prf       = DitDahA3Prf.instantiate(parameter)
@@ -2161,15 +2950,15 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
 
     for sub <- Seq(
       frontend.io.clock, rename.io.clock, fpRename.io.clock, rob.io.clock,
-      iq0.io.clock, iq1.io.clock, brIq.io.clock, lsuIq0.io.clock, lsuIq1.io.clock, mduIq.io.clock,
-      fpIq0.io.clock, fpIq1.io.clock, prf.io.clock, fpPrf.io.clock,
+      iq0.io.clock, iq1.io.clock, iq2.io.clock, brIq0.io.clock, brIq1.io.clock, lsuIq0.io.clock, lsuIq1.io.clock, mduIq.io.clock,
+      stdIq0.io.clock, stdIq1.io.clock, fpIq0.io.clock, fpIq1.io.clock, prf.io.clock, fpPrf.io.clock,
       mdu.io.clock, fpu0.io.clock, fpu1.io.clock,
       lsq.io.clock, dcache.io.clock, atomic.io.clock, csr.io.clock, mmu.io.clock
     ) ++ vecRename.map(_.io.clock) ++ vectorTop.map(_.io.clock) ++ triggers.map(_.io.clock) do sub := io.clock
     for sub <- Seq(
       frontend.io.reset, rename.io.reset, fpRename.io.reset, rob.io.reset,
-      iq0.io.reset, iq1.io.reset, brIq.io.reset, lsuIq0.io.reset, lsuIq1.io.reset, mduIq.io.reset,
-      fpIq0.io.reset, fpIq1.io.reset, prf.io.reset, fpPrf.io.reset,
+      iq0.io.reset, iq1.io.reset, iq2.io.reset, brIq0.io.reset, brIq1.io.reset, lsuIq0.io.reset, lsuIq1.io.reset, mduIq.io.reset,
+      stdIq0.io.reset, stdIq1.io.reset, fpIq0.io.reset, fpIq1.io.reset, prf.io.reset, fpPrf.io.reset,
       mdu.io.reset, fpu0.io.reset, fpu1.io.reset,
       lsq.io.reset, dcache.io.reset, atomic.io.reset, csr.io.reset, mmu.io.reset
     ) ++ vecRename.map(_.io.reset) ++ vectorTop.map(_.io.reset) ++ triggers.map(_.io.reset) do sub := io.reset
@@ -2197,39 +2986,33 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val sysFlush      = rob.io.sysFlush
     val replayFlush   = rob.io.replayFlush
     val coreFlush     = trapFlush | sysFlush | replayFlush
-    val branchSquash  = Wire(Bool())
-    val branchResolve = Wire(Bool())
-    val squashRobPtr  = Wire(UInt(rpb))
-    val redirectPc    = Wire(UInt(64))
-    val redirect      = coreFlush | branchSquash
 
     val exAlu0      = Reg(new ExPipeReg(pb, rpb, cb, ftqPtrB, lsuIdxB))
     val exAlu1      = Reg(new ExPipeReg(pb, rpb, cb, ftqPtrB, lsuIdxB))
-    val exBru       = Reg(new ExPipeReg(pb, rpb, cb, ftqPtrB, lsuIdxB))
+    val exAlu2      = Reg(new ExPipeReg(pb, rpb, cb, ftqPtrB, lsuIdxB))
+    val exBru0      = Reg(new ExPipeReg(pb, rpb, cb, ftqPtrB, lsuIdxB))
+    val exBru1      = Reg(new ExPipeReg(pb, rpb, cb, ftqPtrB, lsuIdxB))
     val exAgu0      = Reg(new ExPipeReg(pb, rpb, cb, ftqPtrB, lsuIdxB))
     val exAgu1      = Reg(new ExPipeReg(pb, rpb, cb, ftqPtrB, lsuIdxB))
     val exAlu0Valid = RegInit(false.B)
     val exAlu1Valid = RegInit(false.B)
-    val exBruValid  = RegInit(false.B)
+    val exAlu2Valid = RegInit(false.B)
+    val exBru0Valid = RegInit(false.B)
+    val exBru1Valid = RegInit(false.B)
     val exAgu0Valid = RegInit(false.B)
     val exAgu1Valid = RegInit(false.B)
 
-    val bruRes = DitDahA3IntPipes.evalBru(
-      exBru.brOp, exBru.pc, exBru.insnLen2, parameter.enableC,
-      exBru.predTaken, exBru.predTarget, exBru.op1, exBru.op2, exBru.imm
-    )
-    val bruFire = exBruValid & !coreFlush
-    branchSquash  := bruFire & bruRes.mispredicted
-    branchResolve := bruFire & !bruRes.mispredicted
-    squashRobPtr  := exBru.robPtr
-    redirectPc    := bruRes.nextPc
+    val br = resolveBranches(parameter, rob.io.headPtr, coreFlush, exBru0, exBru0Valid, exBru1, exBru1Valid)
+    val branchSquash = br.branchSquash
+    val squashRobPtr = br.squashRobPtr
 
-    def isYounger(ptr: Referable[UInt]): Referable[Bool] =
+    def isYounger(ptr: Referable[UInt])(using Block): Referable[Bool] =
       ((ptr - rob.io.headPtr).asBits.bits(rpb - 1, 0).asUInt) >
         ((squashRobPtr - rob.io.headPtr).asBits.bits(rpb - 1, 0).asUInt)
 
     val alu0Fire  = exAlu0Valid & !coreFlush & !(branchSquash & isYounger(exAlu0.robPtr))
     val alu1Fire  = exAlu1Valid & !coreFlush & !(branchSquash & isYounger(exAlu1.robPtr))
+    val alu2Fire  = exAlu2Valid & !coreFlush & !(branchSquash & isYounger(exAlu2.robPtr))
     val agu0Live  = exAgu0Valid & !coreFlush & !(branchSquash & isYounger(exAgu0.robPtr))
     val agu1Live  = exAgu1Valid & !coreFlush & !(branchSquash & isYounger(exAgu1.robPtr))
     val agu0Kill  = exAgu0Valid & (coreFlush | (branchSquash & isYounger(exAgu0.robPtr)))
@@ -2237,8 +3020,10 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
 
     val bm0     = DitDahA3BitManip.eval(parameter, exAlu0.insn, exAlu0.op1, exAlu0.op2)
     val bm1     = DitDahA3BitManip.eval(parameter, exAlu1.insn, exAlu1.op1, exAlu1.op2)
+    val bm2     = DitDahA3BitManip.eval(parameter, exAlu2.insn, exAlu2.op1, exAlu2.op2)
     val alu0Val = exAlu0.isBitManip.?(bm0.result, DitDahA3IntPipes.evalAlu(exAlu0.aluOp, exAlu0.isWord, exAlu0.useImm, exAlu0.pc, exAlu0.op1, exAlu0.op2, exAlu0.imm))
     val alu1Val = exAlu1.isBitManip.?(bm1.result, DitDahA3IntPipes.evalAlu(exAlu1.aluOp, exAlu1.isWord, exAlu1.useImm, exAlu1.pc, exAlu1.op1, exAlu1.op2, exAlu1.imm))
+    val alu2Val = exAlu2.isBitManip.?(bm2.result, DitDahA3IntPipes.evalAlu(exAlu2.aluOp, exAlu2.isWord, exAlu2.useImm, exAlu2.pc, exAlu2.op1, exAlu2.op2, exAlu2.imm))
 
     // Forward wires for vector subsystem coordination.
     val vecSub         = Wire(new VecSubOut(parameter))
@@ -2248,8 +3033,12 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val vecDcRespReady = Wire(Bool())
 
     // FENCE.I dirty L1D writeback flush control (ensures I-fetch coherence over writeback L1D).
-    val fenceIFlushed = RegInit(false.B)
-    val fenceIFlushReq = rob.io.headIsFenceI & lsq.io.memIdle & !atomic.io.busy & vecSub.idle & !fenceIFlushed
+    val aguPipe0Valid  = RegInit(false.B)
+    val aguPipe1Valid  = RegInit(false.B)
+    val amoMmuValid    = Wire(Bool())
+    val memAllIdle     = lsq.io.memIdle & !aguPipe0Valid & !aguPipe1Valid & !amoMmuValid
+    val fenceIFlushed  = RegInit(false.B)
+    val fenceIFlushReq = rob.io.headIsFenceI & memAllIdle & !atomic.io.busy & !amoMmuValid & vecSub.idle & !fenceIFlushed
     when(coreFlush | rob.io.retire(0).valid) {
       fenceIFlushed := false.B
     }.otherwise {
@@ -2297,8 +3086,8 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val dbgFprWval     = dbgOut.dbgFprWval
 
     sysExecOut :<= wireHeadSysAndCsr(
-      parameter, io, rob.io, csr.io, lsq.io, mmu.io.maint, prf.io.readyMask, prf.io.readData(8), prf.io.readData(9),
-      dcache.io.busy, atomic.io.busy, vecSub.idle, vecSub.retFpDirty, irqTake, rnmiTake, ebreakDebug, wfiWakeAny,
+      parameter, io, rob.io, csr.io, lsq.io, mmu.io.maint, prf.io.readyMask, prf.io.readData(10), prf.io.readData(11),
+      dcache.io.busy, atomic.io.busy | amoMmuValid, vecSub.idle, vecSub.retFpDirty, irqTake, rnmiTake, ebreakDebug, wfiWakeAny,
       debugHalted, debugResume, dbgOut.dbgIsCsr, dbgRegWrite, dbgOut.dbgCsrAddr, dbgOut.dbgRegWdata, coreFlush
     )
 
@@ -2309,25 +3098,30 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       archPcReg, archBooted, effArchPc
     )
 
-    // Head-of-ROB RV64A Atomic + Dual AGU0/AGU1 + Vector DTLB translation (atomic and vector share mem0Req when exAgu0 is idle).
+    // Head-of-ROB RV64A Atomic (1-cycle PRF prep breaks ROB->PRF->MMU) + Dual AGU0/AGU1 + Vector DTLB.
     def prfReadyRead(preg: Referable[UInt]): Referable[Bool] =
-      val r = Wire(Bool())
-      r := true.B
-      for p <- 1 until physN do when(preg === p.U(pb)) { r := prf.io.readyMask(p) }
-      r
-    val agu0MissReg = RegInit(false.B)
-    val agu1MissReg = RegInit(false.B)
-    val amoMissReg  = RegInit(false.B)
+      (preg === 0.U(pb)) | orTreeBool((1 until physN).map(p => (preg === p.U(pb)) & prf.io.readyMask(p)))
+    val agu0MissReg    = RegInit(false.B)
+    val agu1MissReg    = RegInit(false.B)
+    val amoMissReg     = RegInit(false.B)
+    val amoPrepValid   = RegInit(false.B)
+    val amoPrepOp1     = RegInit(0.U(64))
+    val amoPrepOp2     = RegInit(0.U(64))
+    val aguPipe0       = Reg(new AguPipeReg(rpb, lsuIdxB))
+    val aguPipe1       = Reg(new AguPipeReg(rpb, lsuIdxB))
 
     val headLsu    = rob.io.headLsu
     val amoRdy1    = !headLsu.usesRs1 | prfReadyRead(headLsu.prs1)
     val amoRdy2    = !headLsu.usesRs2 | prfReadyRead(headLsu.prs2)
-    val amoWantPrf = !atomic.io.busy & headLsu.valid & !coreFlush & lsq.io.memIdle & (!dcache.io.busy | amoMissReg)
+    val amoWantPrf = !atomic.io.busy & !amoPrepValid & !amoMmuValid & headLsu.valid & !coreFlush & lsq.io.memIdle & !dcache.io.busy
     val sysWantPrf = rob.io.headSys.valid & !sysExecOut.pending & !coreFlush
     val amoIsLr    = headLsu.amoOp === 0x02.U(5)
-    val amoEffVa   = maskedDataVa(parameter, csr.io, prf.io.readData(8))
+    val amoPrepFire = amoWantPrf & amoRdy1 & amoRdy2 & !irqTake & !sysWantPrf
+
+    val amoEffVa   = maskedDataVa(parameter, csr.io, amoPrepOp1)
     val amoMis     = (headLsu.memSize === 2.U(2)).?(amoEffVa.asBits.bits(1, 0) =/= 0.B(2), amoEffVa.asBits.bits(2, 0) =/= 0.B(3))
-    val amoTryMmu  = amoWantPrf & amoRdy1 & amoRdy2 & !irqTake & !exAgu0Valid & !vecSub.xlatWait
+    val amoTryMmu  = amoPrepValid & headLsu.valid & !atomic.io.busy & !amoMmuValid & !coreFlush & !irqTake & !exAgu0Valid &
+      !vecSub.xlatWait & lsq.io.memIdle & (!dcache.io.busy | amoMissReg)
 
     val agu0Eff = (exAgu0.op1 + exAgu0.imm).asBits.bits(63, 0).asUInt
     val agu1Eff = (exAgu1.op1 + exAgu1.imm).asBits.bits(63, 0).asUInt
@@ -2343,11 +3137,11 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     val amoNeedMmu  = amoTryMmu & !amoMis
 
     mmu.io.mem0Req.valid    := exAgu0Valid.?(agu0NeedMmu & !agu0MissReg, amoNeedMmu.?(!amoMissReg, vecSub.xlatStart))
-    mmu.io.mem0Req.vaddr    := exAgu0Valid.?(agu0Eff, amoNeedMmu.?(prf.io.readData(8), vecSub.xlatVaddr))
-    mmu.io.mem0Req.size     := exAgu0Valid.?((0.B(1) ## exAgu0.memSize.asBits).asUInt, amoNeedMmu.?((0.B(1) ## headLsu.memSize.asBits).asUInt, 0.U(3)))
-    mmu.io.mem0Req.isWrite  := exAgu0Valid.?(exAgu0.isStore, amoNeedMmu.?(!amoIsLr, vecSub.xlatWrite))
+    mmu.io.mem0Req.vaddr    := exAgu0Valid.?(agu0Eff, amoPrepValid.?(amoPrepOp1, vecSub.xlatVaddr))
+    mmu.io.mem0Req.size     := exAgu0Valid.?((0.B(1) ## exAgu0.memSize.asBits).asUInt, amoPrepValid.?((0.B(1) ## headLsu.memSize.asBits).asUInt, 0.U(3)))
+    mmu.io.mem0Req.isWrite  := exAgu0Valid.?(exAgu0.isStore, amoPrepValid.?(!amoIsLr, vecSub.xlatWrite))
     mmu.io.mem0Req.isFetch  := false.B
-    mmu.io.mem0Req.isAtomic := exAgu0Valid.?(false.B, amoNeedMmu.?(!amoIsLr, vecSub.xlatAtomic))
+    mmu.io.mem0Req.isAtomic := exAgu0Valid.?(false.B, amoPrepValid.?(!amoIsLr, vecSub.xlatAtomic))
     mmu.io.mem0Req.cancel   := exAgu0Valid.?(agu0Kill, coreFlush | irqTake)
 
     mmu.io.mem1Req.valid    := agu1NeedMmu & !agu1MissReg
@@ -2370,106 +3164,81 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
     agu1MissReg := agu1Hold
     amoMissReg  := amoNeedMmu & !mmu0Ready
 
-    wireAguPort(parameter, csr.io, lsq.io.agu(0), mmu.io.mem0Resp, agu0Eff, agu0Mis, agu0Fire, exAgu0)
-    wireAguPort(parameter, csr.io, lsq.io.agu(1), mmu.io.mem1Resp, agu1Eff, agu1Mis, agu1Fire, exAgu1)
+    when(coreFlush | irqTake | amoStart) {
+      amoPrepValid := false.B
+    }.otherwise {
+      when(amoPrepFire) {
+        amoPrepValid := true.B
+        amoPrepOp1   := prf.io.readData(10)
+        amoPrepOp2   := prf.io.readData(11)
+      }
+    }
+
+    latchAguPipe(parameter, csr.io, aguPipe0Valid, aguPipe0, mmu.io.mem0Resp, agu0Eff, agu0Mis, agu0Fire, exAgu0)
+    latchAguPipe(parameter, csr.io, aguPipe1Valid, aguPipe1, mmu.io.mem1Resp, agu1Eff, agu1Mis, agu1Fire, exAgu1)
+    val aguPipe0Fire = aguPipe0Valid & !coreFlush & !(branchSquash & isYounger(aguPipe0.robPtr))
+    val aguPipe1Fire = aguPipe1Valid & !coreFlush & !(branchSquash & isYounger(aguPipe1.robPtr))
+    // The LSQ checks age locally so its store interlock sees only registered AGU inputs.
+    driveLsqAguPort(lsq.io.agu(0), aguPipe0, aguPipe0Valid)
+    driveLsqAguPort(lsq.io.agu(1), aguPipe1, aguPipe1Valid)
+    wireSpecLoadPath(
+      parameter, dcache.io, lsq.io,
+      exAgu0Valid, exAgu0, exAgu1Valid, exAgu1,
+      aguPipe0Fire, aguPipe0, aguPipe1Fire, aguPipe1
+    )
+
+    // Register LSQ -> ROB memory-order violation one cycle to break LSQ CAM -> ROB replayArr.
+    val memViolReg    = RegInit(false.B)
+    val violRobPtrReg = RegInit(0.U(rpb))
+    val memViolNext   = lsq.io.memViolation & !(branchSquash & isYounger(lsq.io.violRobPtr))
+    when(coreFlush) {
+      memViolReg := false.B
+    }.otherwise {
+      memViolReg    := memViolNext
+      violRobPtrReg := lsq.io.violRobPtr
+    }
+    val robMemViol = memViolReg & !coreFlush & !(branchSquash & isYounger(violRobPtrReg))
     wireCacheMux(
       parameter, atomic.io, lsq.io, mmu.io, dcache.io, fenceIFlushReq,
       vecDcReq, vecDcReady, vecDcResp, vecDcRespReady
     )
     wireAxiArbiter(parameter, io.axi, dcache.io.axi, frontend.io)
-    io.backInvReq.foreach { req =>
-      dcache.io.backInvReq.get.valid := req.valid
-      dcache.io.backInvReq.get.bits  :<= req.bits
-      req.ready                      := dcache.io.backInvReq.get.ready
-    }
-    io.backInvResp.foreach { resp =>
-      resp.valid                      := dcache.io.backInvResp.get.valid
-      resp.bits                       :<= dcache.io.backInvResp.get.bits
-      dcache.io.backInvResp.get.ready := resp.ready
-    }
-    dcache.io.amoLock.foreach(_ := atomic.io.lockLine.get)
-    atomic.io.extInvValid.foreach(_ := dcache.io.snoopInvValid.get)
-    atomic.io.extInvAddr.foreach(_ := dcache.io.snoopInvAddr.get)
+    wireAtomicAndBackInv(
+      parameter, io, dcache.io, atomic.io, mmu.io, rob.io, lsq.io,
+      amoEffVa, amoMis, amoPrepOp2, amoStart, coreFlush, trapFlush, irqTake, amoMmuValid
+    )
 
-    val amoPa64 = zeroExt(mmu.io.mem0Resp.paddr, parameter.physicalAddressBits, 64)
-    atomic.io.headLsu       :<= headLsu
-    atomic.io.op1           := amoEffVa
-    atomic.io.paddr         := amoMis.?(amoEffVa, amoPa64)
-    atomic.io.op2           := prf.io.readData(9)
-    atomic.io.pmpAllowed    := !mmu.io.mem0Resp.fault
-    atomic.io.mmuFault      := !amoMis & mmu.io.mem0Resp.fault
-    atomic.io.mmuCause      := mmu.io.mem0Resp.cause
-    atomic.io.mmuGaddr      := mmu.io.mem0Resp.gaddr
-    atomic.io.mmuUncached   := !amoMis & (mmu.io.mem0Resp.pbmt =/= 0.U(2))
-    atomic.io.start         := amoStart
-    atomic.io.coreFlush     := coreFlush
-    atomic.io.trapFlush     := trapFlush
-    atomic.io.retStoreValid := rob.io.retire(0).valid & !rob.io.retire(0).trap &
-      rob.io.retire(0).memValid & rob.io.retire(0).memWrite
-    atomic.io.retStoreAddr     := rob.io.retire(0).memAddr
-    atomic.io.retVecStoreValid := rob.io.retire(0).valid & !rob.io.retire(0).trap & rob.io.retire(0).vecIsStore
-    atomic.io.lsqWbValid       := lsq.io.wb.valid
-
-    // MDU + Dual FP Pipes + Int WB Port 4 Arbitration.
+    // MDU + Dual FP Pipes + Int WB Port 6 Arbitration + 7-Port Int / 4-Port FP CDB & EX Bypass.
     val sysWinsWb4  = sysExecOut.fire
     val mduWinsWb4  = !sysWinsWb4 & mdu.io.resp.valid
     val fpu0WinsInt = !sysWinsWb4 & !mduWinsWb4 & fpu0.io.resp.valid & fpu0.io.resp.bits.writesRd
     val fpu1WinsInt = !sysWinsWb4 & !mduWinsWb4 & !fpu0WinsInt & fpu1.io.resp.valid & fpu1.io.resp.bits.writesRd
 
-    val fpu0NeedInt = fpIq0.io.issue.valid & fpu0.io.req.ready & fpIq0.io.issue.bits.usesIntRs1
-    val fpu1NeedInt = fpIq1.io.issue.valid & fpu1.io.req.ready & fpIq1.io.issue.bits.usesIntRs1
+    val lsuWbValid  = lsq.io.wb.valid | atomic.io.wb.valid
+    val lsuWbPdst   = lsq.io.wb.valid.?(lsq.io.wb.pdst.asBits.bits(pb - 1, 0).asUInt, atomic.io.wb.pdst)
+    val lsuWbWrRd   = lsq.io.wb.valid.?(lsq.io.wb.writesRd, atomic.io.wb.writesRd)
+    val lsuWbWrFrd  = lsq.io.wb.valid & lsq.io.wb.writesFrd
+    val lsuWbValue  = lsq.io.wb.valid.?(lsq.io.wb.value, atomic.io.wb.value)
+    val lsuWbTrap   = lsq.io.wb.valid.?(lsq.io.wb.trap, atomic.io.wb.trap)
+    val lsu1WbValid = lsq.io.wb1.valid
+    val lsu1WbPdst  = lsq.io.wb1.pdst.asBits.bits(pb - 1, 0).asUInt
+    val lsu1FpWr    = lsu1WbValid & lsq.io.wb1.writesFrd & !lsq.io.wb1.trap
 
-    mduIq.io.issue.ready        := mdu.io.req.ready & !fpu0NeedInt & !fpu1NeedInt
-    mdu.io.req.valid            := mduIq.io.issue.valid & !fpu0NeedInt & !fpu1NeedInt
-    mdu.io.req.bits.funct3      := mduIq.io.issue.bits.brOp
-    mdu.io.req.bits.isWord      := mduIq.io.issue.bits.isWord
-    mdu.io.req.bits.op1         := prf.io.readData(10)
-    mdu.io.req.bits.op2         := prf.io.readData(11)
-    mdu.io.req.bits.robPtr      := mduIq.io.issue.bits.robPtr
-    mdu.io.req.bits.pdst        := mduIq.io.issue.bits.pdst
-    mdu.io.req.bits.writesRd    := mduIq.io.issue.bits.writesRd
-    mdu.io.resp.ready           := !sysWinsWb4
-    mdu.io.flush                := coreFlush
-    mdu.io.branchSquash         := branchSquash
-    mdu.io.robHead              := rob.io.headPtr
-    mdu.io.squashRobPtr         := squashRobPtr
-
-    wireFpuPipe(
-      parameter, fpIq0.io, fpu0.io, prf.io.readData(10),
-      fpPrf.io.readData(0), fpPrf.io.readData(1), fpPrf.io.readData(2),
-      rob.io.headPtr, coreFlush, branchSquash, squashRobPtr,
-      !fpu0.io.resp.bits.writesRd | fpu0WinsInt
+    val allIqs   = Seq(iq0.io, iq1.io, iq2.io, brIq0.io, brIq1.io, lsuIq0.io, lsuIq1.io, mduIq.io, stdIq0.io, stdIq1.io)
+    val allFpIqs = Seq(fpIq0.io, fpIq1.io)
+    val rnDpValid = RegInit(false.B)
+    val rnDpBuf   = Reg(new RnDpGroup(parameter))
+    val (rnFire, dpFire) = wireRenameDispatch(
+      parameter, frontend.io, rename.io, fpRename.io, vecRename.map(_.io), rob.io, lsq.io,
+      allIqs, allFpIqs, vecSub.queueCanEnq, rnDpValid, rnDpBuf,
+      br, coreFlush
     )
-    wireFpuPipe(
-      parameter, fpIq1.io, fpu1.io, prf.io.readData(11),
-      fpPrf.io.readData(3), fpPrf.io.readData(4), fpPrf.io.readData(5),
-      rob.io.headPtr, coreFlush, branchSquash, squashRobPtr,
-      !fpu1.io.resp.bits.writesRd | fpu1WinsInt
-    )
-
-    val lsuWbValid = lsq.io.wb.valid | atomic.io.wb.valid
-    val lsuWbPdst  = lsq.io.wb.valid.?(lsq.io.wb.pdst.asBits.bits(pb - 1, 0).asUInt, atomic.io.wb.pdst)
-    val lsuWbWrRd  = lsq.io.wb.valid.?(lsq.io.wb.writesRd, atomic.io.wb.writesRd)
-    val lsuWbWrFrd = lsq.io.wb.valid & lsq.io.wb.writesFrd
-    val lsuWbValue = lsq.io.wb.valid.?(lsq.io.wb.value, atomic.io.wb.value)
-    val lsuWbTrap  = lsq.io.wb.valid.?(lsq.io.wb.trap, atomic.io.wb.trap)
-
-    val fbValid = frontend.io.fbValid
-    val fbCount = frontend.io.fbCount
-    val fbUops  = frontend.io.fbUops
-    val dispHasBranch = (0 until 4).map[Referable[Bool]](i => fbValid & fbUops(i).valid & fbUops(i).isBranch).reduce(_ | _)
-    val dispFire = fbValid & !redirect &
-      rename.io.canAlloc & fpRename.io.canAlloc & vecRename.map(_.io.canAlloc).getOrElse(true.B) &
-      vecSub.queueCanEnq & rob.io.canAlloc & lsq.io.canAlloc &
-      iq0.io.canEnq & iq1.io.canEnq & lsuIq0.io.canEnq & lsuIq1.io.canEnq &
-      mduIq.io.canEnq & fpIq0.io.canEnq & fpIq1.io.canEnq &
-      (!dispHasBranch | (brIq.io.canEnq & rename.io.ckptCanAlloc & fpRename.io.ckptCanAlloc & vecRename.map(_.io.ckptCanAlloc).getOrElse(true.B)))
 
     val lsuFpWr = lsuWbValid & lsuWbWrFrd & !lsuWbTrap
     DitDahA3VectorBridge.wireVectorSubsystem(
-      parameter, vectorTop.map(_.io), rob.io, csr.io, lsq.io, mmu.io, rename.io, fpRename.io, prf.io, fpPrf.io,
-      fbValid, fbUops, dispFire, coreFlush, branchSquash, squashRobPtr, irqTake, atomic.io.busy,
-      sysWantPrf, amoWantPrf, exAgu0Valid, amoTryMmu, amoMissReg, mmu0Ready,
+      parameter, vectorTop.map(_.io), rob.io, csr.io, lsq.io, mmu.io, rnDpBuf, prf.io, fpPrf.io,
+      rnDpValid, dpFire, coreFlush, branchSquash, squashRobPtr, irqTake, atomic.io.busy | amoMmuValid,
+      sysWantPrf, amoWantPrf, amoPrepValid, exAgu0Valid, amoTryMmu, amoMissReg, mmu0Ready,
       sysWinsWb4, mduWinsWb4, fpu0WinsInt, fpu1WinsInt, lsuFpWr,
       vecDcReq, vecDcReady, vecDcResp, vecDcRespReady, vecSub
     )
@@ -2499,82 +3268,101 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
 
     val debugPauseFetch = debugHalted | debugHaltReq | sysExecOut.wfiSleeping
     wireFrontendControl(
-      frontend.io, rob.io, csr.io, exBru, bruRes, bruFire, branchSquash, redirectPc, dispFire,
+      frontend.io, rob.io, csr.io, br, rnFire,
       rnmiTake, csr.io.rnmiTargetPc.getOrElse(0.U(64)), debugResume, csr.io.dpc.getOrElse(0.U(64)), debugPauseFetch
     )
-    wireRenamesAndLsq(
-      parameter, fbValid, fbUops, rename.io, fpRename.io, vecRename.map(_.io), rob.io, lsq.io,
-      dispFire, branchResolve, branchSquash, squashRobPtr, exBru.ckptId, coreFlush, atomic.io.busy
+    wireLsqAlloc(
+      parameter, rnDpValid, rnDpBuf, rob.io, lsq.io, dpFire, branchSquash, squashRobPtr,
+      coreFlush, atomic.io.busy | amoPrepValid | amoMmuValid
     )
     wireRobAlloc(
-      parameter, fbValid, fbCount, fbUops, rename.io, fpRename.io, vecRename.map(_.io), rob.io, lsq.io,
-      dispFire, branchSquash, squashRobPtr, dcache.io.busy, vecSub.idle, fenceIFlushed, robAsyncFlush
+      parameter, rnDpValid, rnDpBuf, rob.io, lsq.io,
+      dpFire, branchSquash, squashRobPtr, dcache.io.busy, vecSub.idle, fenceIFlushed, robAsyncFlush,
+      robMemViol, violRobPtrReg
     )
 
     val dbgGprWr = dbgIsGpr & dbgRegWrite & (dbgArchIdx =/= 0.U(parameter.archRegBits))
     val dbgFprWr = dbgIsFpr & dbgRegWrite
-    val intCdbValids = Seq(
-      dbgGprWr | (alu0Fire & exAlu0.writesRd),
-      alu1Fire & exAlu1.writesRd,
-      bruFire & exBru.writesRd & !bruRes.trap,
+    // A squashed destination is reclaimed before reuse and cannot feed a surviving older consumer.
+    val intPrfWrValids = Seq(
+      dbgGprWr | (exAlu0Valid & exAlu0.writesRd),
+      exAlu1Valid & exAlu1.writesRd,
+      exAlu2Valid & exAlu2.writesRd,
+      exBru0Valid & exBru0.writesRd & !br.bru0.result.trap,
       lsuWbValid & lsuWbWrRd & !lsuWbTrap,
+      lsu1WbValid & lsq.io.wb1.writesRd & !lsq.io.wb1.trap,
       wb4IntValid
     )
     val intCdbPdsts = Seq(
       dbgGprWr.?(rename.io.debugPhysReg.getOrElse(0.U(pb)), exAlu0.pdst),
-      exAlu1.pdst, exBru.pdst, lsuWbPdst, wb4IntPdst
+      exAlu1.pdst, exAlu2.pdst, exBru0.pdst, lsuWbPdst, lsu1WbPdst, wb4IntPdst
+    )
+    DitDahA3Formal.safety(parameter) {
+      val robWrites = Seq(alu0Fire, alu1Fire, alu2Fire, br.bru0.survives)
+      for i <- 0 until 4 do
+        val discarded = branchSquash & intPrfWrValids(i) & !robWrites(i)
+        DitDahA3Formal.assertActive(
+          !discarded | rename.io.restoredFreeMask(intCdbPdsts(i)), s"squashed_prf_write_reclaimed_$i"
+        )
+    }
+    val intWbDatas = Seq(
+      dbgGprWr.?(dbgGprWval, alu0Val), alu1Val, alu2Val, br.bru0.result.value, lsuWbValue, lsq.io.wb1.value, wb4IntData
     )
     val fpCdbValids = Seq(
       dbgFprWr | (fpu0WbFire & fpu0.io.resp.bits.writesFrd),
       fpu1WbFire & fpu1.io.resp.bits.writesFrd,
-      lsuFpWr | vecSub.winsFp
+      lsuFpWr | vecSub.winsFp,
+      lsu1FpWr
     )
     val fpCdbPdsts = Seq(
       dbgFprWr.?(fpRename.io.debugPhysReg.getOrElse(0.U(fpb)), fpu0.io.resp.bits.pdst.asBits.bits(fpb - 1, 0).asUInt),
       fpu1.io.resp.bits.pdst.asBits.bits(fpb - 1, 0).asUInt,
-      lsuFpWr.?(lsq.io.wb.pdst.asBits.bits(fpb - 1, 0).asUInt, vecSub.commitPfd)
+      lsuFpWr.?(lsq.io.wb.pdst.asBits.bits(fpb - 1, 0).asUInt, vecSub.commitPfd),
+      lsq.io.wb1.pdst.asBits.bits(fpb - 1, 0).asUInt
     )
-    val allIqs   = Seq(iq0.io, iq1.io, brIq.io, lsuIq0.io, lsuIq1.io, mduIq.io)
-    val allFpIqs = Seq(fpIq0.io, fpIq1.io)
-
+    val fpWbDatas = Seq(
+      dbgFprWr.?(dbgFprWval, fpu0.io.resp.bits.value),
+      fpu1.io.resp.bits.value,
+      lsuFpWr.?(lsq.io.wb.value, vecSub.commitVal),
+      lsq.io.wb1.value
+    )
+    wirePrfWrites(
+      prf.io, fpPrf.io, rename.io, fpRename.io, frontend.io.fbUops, rnFire, branchSquash, coreFlush,
+      intPrfWrValids, intCdbPdsts, intWbDatas, fpCdbValids, fpCdbPdsts, fpWbDatas
+    )
+    val rfProducers = wireRegisterRead(
+      parameter, allIqs, allFpIqs, prf.io, fpPrf.io, rob.io, lsq.io, mdu.io, Seq(fpu0.io, fpu1.io),
+      Seq(exAlu0Valid, exAlu1Valid, exAlu2Valid, exBru0Valid, exBru1Valid, exAgu0Valid, exAgu1Valid),
+      Seq(exAlu0, exAlu1, exAlu2, exBru0, exBru1, exAgu0, exAgu1),
+      sysWinsWb4, Seq(fpu0WinsInt, fpu1WinsInt), agu0Hold, agu1Hold,
+      amoWantPrf, amoPrepValid, amoMmuValid, sysWantPrf, vecSub, coreFlush, branchSquash, squashRobPtr,
+      intPrfWrValids, intCdbPdsts, intWbDatas, fpCdbValids, fpCdbPdsts, fpWbDatas
+    )
+    // ALUs always advance. Link writes wait for the branch trap check at EX.
+    val specWake = allIqs.take(3).map[Referable[Bool]] { iq =>
+      iq.issue.valid & iq.issue.ready & iq.issue.bits.writesRd
+    }
+    val specPdst = allIqs.take(3).map[Referable[UInt]](_.issue.bits.pdst)
+    val aluProducers = rfProducers ++ intPrfWrValids.take(3).zip(intCdbPdsts.take(3))
     wireIssueQueues(
-      parameter, fbValid, fbUops, dispHasBranch, dispFire, rename.io, fpRename.io, rob.io, lsq.io,
+      parameter, rnDpValid, rnDpBuf, dpFire, aluProducers, rob.io, lsq.io,
       prf.io.readyMask, fpPrf.io.readyMask, allIqs, allFpIqs,
       coreFlush, branchSquash, squashRobPtr,
-      intCdbValids, intCdbPdsts, fpCdbValids, fpCdbPdsts
+      specWake ++ intPrfWrValids.drop(3), specPdst ++ intCdbPdsts.drop(3), fpCdbValids, fpCdbPdsts
     )
     wireRobWritebacks(
       parameter, rob.io,
-      exAlu0, alu0Fire, alu0Val, exAlu1, alu1Fire, alu1Val, exBru, bruFire, bruRes,
+      exAlu0, alu0Fire, alu0Val, exAlu1, alu1Fire, alu1Val, exAlu2, alu2Fire, alu2Val,
+      br,
       lsq.io, atomic.io, sysWinsWb4, sysExecOut, mduWinsWb4, mdu.io,
       vecSub.winsWb4, vecSub.commitRob, vecSub.winsInt | vecSub.winsFp, vecSub.commitVal, vecSub.commitFflg,
       vecSub.commitFault, vecSub.commitCause, vecSub.commitTval, vecSub.commitGaddr,
       fpu0WbFire, fpu0.io, fpu1WbFire, fpu1.io
     )
-    wirePrfPorts(
-      parameter, prf.io, fpPrf.io, allIqs, allFpIqs, rob.io, rename.io, fpRename.io, fbUops,
-      dispFire, sysWantPrf, amoWantPrf, vecSub.wantPrf, vecSub.physRs1, vecSub.physRs2, vecSub.physFrs1,
-      fpu0NeedInt, fpu1NeedInt, branchSquash, coreFlush,
-      intCdbValids, intCdbPdsts, Seq(dbgGprWr.?(dbgGprWval, alu0Val), alu1Val, bruRes.value, lsuWbValue, wb4IntData),
-      fpCdbValids, fpCdbPdsts, Seq(dbgFprWr.?(dbgFprWval, fpu0.io.resp.bits.value), fpu1.io.resp.bits.value, lsuFpWr.?(lsq.io.wb.value, vecSub.commitVal))
-    )
     if parameter.enableDebug then
       when(dbgIsGpr) { prf.io.readAddr(0) := rename.io.debugPhysReg.get }
       when(dbgIsFpr) { fpPrf.io.readAddr(0) := fpRename.io.debugPhysReg.get }
 
-    iq0.io.issue.ready    := true.B
-    iq1.io.issue.ready    := true.B
-    brIq.io.issue.ready   := true.B
-    lsuIq0.io.issue.ready := !agu0Hold & !amoWantPrf & !vecSub.xlatWait & !vecSub.xlatWant
-    lsuIq1.io.issue.ready := !agu1Hold & !amoWantPrf & !sysWantPrf & !vecSub.wantPrf
-    val agu0Op2 = lsuIq0.io.issue.bits.isFpSrc2.?(fpPrf.io.readData(6), prf.io.readData(7))
-    val agu1Op2 = lsuIq1.io.issue.bits.isFpSrc2.?(fpPrf.io.readData(7), prf.io.readData(9))
-    latchEx(exAlu0Valid, exAlu0, iq0.io.issue, prf.io.readData(0), prf.io.readData(1), redirect)
-    latchEx(exAlu1Valid, exAlu1, iq1.io.issue, prf.io.readData(2), prf.io.readData(3), redirect)
-    latchEx(exBruValid, exBru, brIq.io.issue, prf.io.readData(4), prf.io.readData(5), redirect)
-    latchEx(exAgu0Valid, exAgu0, lsuIq0.io.issue, prf.io.readData(6), agu0Op2, redirect, Some(agu0Hold))
-    latchEx(exAgu1Valid, exAgu1, lsuIq1.io.issue, prf.io.readData(8), agu1Op2, redirect, Some(agu1Hold))
-
     io.status.trapped := trapFlush
-    io.status.busy    := !rob.io.empty | frontend.io.busy | lsq.io.busy | dcache.io.busy | atomic.io.busy | mdu.io.busy | fpu0.io.busy | fpu1.io.busy | mmu.io.busy | !vecSub.idle
+    io.status.busy    := rnDpValid | !rob.io.empty | frontend.io.busy | lsq.io.busy | dcache.io.busy | atomic.io.busy | mdu.io.busy | fpu0.io.busy | fpu1.io.busy | mmu.io.busy | !vecSub.idle | aguPipe0Valid | aguPipe1Valid | amoPrepValid | amoMmuValid
     wireDvProbe(parameter, rob.io, csr.io, sysExecOut, irqTake, probe)

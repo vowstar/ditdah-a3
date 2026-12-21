@@ -52,11 +52,11 @@ FORMAL_UNIT_CONFIG = {
     "virtualAddressBits": 48,
     "l1ITlbEntries": 4,
     "l1DTlbEntries": 4,
-    "l2TlbEntries": 8,
+    "l2TlbEntries": 16,
     "asidBits": 4,
     "vmidBits": 4,
     "axiDataBits": 128,
-    "l1IBytes": 0,
+    "l1IBytes": 4096,
     "l1DBytes": 4096,
     "l2CacheBytes": 8192,
     "l3CacheBytes": 0,
@@ -70,6 +70,7 @@ FORMAL_UNIT_CONFIG = {
 }
 
 UNITS = [
+    ("DitDahA3ICache", 10, 32, "exclusive_array_access", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Bpu", 16, 16, "ras_count_in_range", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Ftq", 16, 16, "used_count_in_range", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Prf", 4, 6, "prf_p0_zero", "clock", False, "smtbmc bitwuzla"),

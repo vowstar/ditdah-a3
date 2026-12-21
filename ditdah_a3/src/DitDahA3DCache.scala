@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT
 package com.vowstar.ditdah.a3
 
+import java.lang.foreign.Arena
 import me.jiuyang.zaozi.*
 import me.jiuyang.zaozi.default.{*, given}
 import me.jiuyang.zaozi.reftpe.*
 import me.jiuyang.zaozi.valuetpe.*
-import org.llvm.mlir.scalalib.capi.ir.Block
+import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 /** Byte enables and write data are already positioned within the addressed dword. */
 class DCacheReq(addrBits: Int, reqIdBits: Int) extends Bundle:
@@ -26,12 +27,41 @@ class DCacheResp(reqIdBits: Int) extends Bundle:
   val busError = Aligned(Bool())
   val scFailed = Aligned(Bool())
 
+class DCacheReadReq(addrBits: Int, reqIdBits: Int) extends Bundle:
+  val addr  = Aligned(UInt(addrBits))
+  val reqId = Aligned(UInt(reqIdBits))
+
+class DCacheReadResp(reqIdBits: Int) extends Bundle:
+  val reqId = Aligned(UInt(reqIdBits))
+  val rdata = Aligned(UInt(64))
+  val miss  = Aligned(Bool())
+
+class DCacheSpecLoadReq(parameter: DitDahA3Parameter) extends Bundle:
+  val valid    = Aligned(Bool())
+  val vaddrLow = Aligned(UInt(14))
+
+class DCacheSpecLoadChk(parameter: DitDahA3Parameter) extends Bundle:
+  val valid = Aligned(Bool())
+  val paddr = Aligned(UInt(parameter.physicalAddressBits))
+
+class DCacheSpecLoadResp extends Bundle:
+  val hit   = Aligned(Bool())
+  val rdata = Aligned(UInt(64))
+
 class DitDahA3DCacheIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val clock         = Flipped(Clock())
   val reset         = Flipped(Reset())
   val reqIdBits     = math.max(parameter.lqIdxBits, parameter.sqIdxBits) + 1
   val req           = Flipped(new Decoupled(new DCacheReq(parameter.physicalAddressBits, reqIdBits)))
   val resp          = Aligned(new Decoupled(new DCacheResp(reqIdBits)))
+  val req1          = Flipped(new Decoupled(new DCacheReadReq(parameter.physicalAddressBits, reqIdBits)))
+  val resp1         = Aligned(new Decoupled(new DCacheReadResp(reqIdBits)))
+  val specLd0   = Flipped(new DCacheSpecLoadReq(parameter))
+  val specLd1   = Flipped(new DCacheSpecLoadReq(parameter))
+  val specChk0  = Flipped(new DCacheSpecLoadChk(parameter))
+  val specChk1  = Flipped(new DCacheSpecLoadChk(parameter))
+  val specResp0 = Aligned(new DCacheSpecLoadResp)
+  val specResp1 = Aligned(new DCacheSpecLoadResp)
   val flushReq      = Flipped(Bool())
   val flushDone     = Aligned(Bool())
   val busy          = Aligned(Bool())
@@ -55,6 +85,293 @@ private class DCacheMiss(addrBits: Int, reqIdBits: Int) extends Bundle:
 object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitDahA3DCacheIO, DitDahA3UnitProbe]:
   override def moduleName(parameter: DitDahA3Parameter): String = "DitDahA3DCache"
 
+  private def wireBypassMode(
+    io: Interface[DitDahA3DCacheIO],
+    addrBits: Int,
+    idBits: Int,
+    hasCoherence: Boolean,
+    s1FastRdHit: Wire[Bool],
+    s1FastRdData: Wire[UInt],
+    writeback: Wire[Bool],
+    finishFlush: Wire[Bool],
+    canAccept: Referable[Bool],
+    busy: Referable[Bool],
+    flushing: Referable[Bool],
+    direct: Reg[Bool],
+    respValid: Referable[Bool],
+    accept: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Unit =
+    io.specResp0.hit    := false.B
+    io.specResp0.rdata  := 0.U(64)
+    io.specResp1.hit    := false.B
+    io.specResp1.rdata  := 0.U(64)
+    s1FastRdHit         := false.B
+    s1FastRdData        := 0.U(64)
+    writeback           := false.B
+    io.req.ready        := canAccept
+    io.req1.ready       := false.B
+    io.resp1.valid      := false.B
+    io.resp1.bits.reqId := 0.U(idBits)
+    io.resp1.bits.rdata := 0.U(64)
+    io.resp1.bits.miss  := false.B
+    io.busy             := busy
+    finishFlush         := flushing & !direct & !respValid
+    when(accept) { direct := true.B }
+    if hasCoherence then
+      val snoopPend    = RegInit(false.B)
+      val snoopInvOut  = RegInit(false.B)
+      val snoopAddrOut = RegInit(0.U(addrBits))
+      val invReq       = io.backInvReq.get
+      val invResp      = io.backInvResp.get
+      invReq.ready     := !io.reset.asBool & !snoopPend
+      val takeSnoop    = invReq.valid & invReq.ready
+      val takeInv      = takeSnoop & invReq.bits.invalidate
+      snoopInvOut      := false.B
+      when(takeSnoop) {
+        snoopPend    := true.B
+        snoopInvOut  := invReq.bits.invalidate
+        snoopAddrOut := invReq.bits.addr
+      }.otherwise {
+        when(invResp.ready) { snoopPend := false.B }
+      }
+      invResp.valid      := snoopPend
+      invResp.bits.dirty := false.B
+      for b <- 0 until 4 do invResp.bits.data(b) := 0.U(128)
+      io.snoopInvValid.get := takeInv | snoopInvOut
+      io.snoopInvAddr.get  := takeInv ? (invReq.bits.addr, snoopAddrOut)
+      io.busy              := busy | snoopPend
+
+  private def wireAxiFormal(
+    parameter: DitDahA3Parameter,
+    io: Interface[DitDahA3DCacheIO],
+    axiId: Referable[UInt],
+    hasCoherence: Boolean,
+    req: Reg[DCacheReq],
+    direct: Referable[Bool],
+    respValid: Referable[Bool],
+    readSent: Referable[Bool],
+    writing: Referable[Bool],
+    awSent: Referable[Bool],
+    wDone: Referable[Bool],
+    wBeat: Referable[UInt],
+    arFire: Referable[Bool],
+    rFire: Referable[Bool],
+    awFire: Referable[Bool],
+    wFire: Referable[Bool],
+    bFire: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope, DitDahA3UnitLayers): Unit =
+    val axi = io.axi
+    def stable(valid: Referable[Bool], ready: Referable[Bool], payload: Referable[Bits])(using Block) =
+      val stalled  = RegInit(false.B)
+      val previous = Reg(Bits(payload.width))
+      stalled  := valid & !ready
+      previous := payload
+      !stalled | (valid & (previous === payload))
+
+    DitDahA3Formal.assume(parameter):
+      val rPayload = axi.r.bits.data ## axi.r.bits.id.asBits ## axi.r.bits.resp ## axi.r.bits.last.asBits
+      val bPayload = axi.b.bits.id.asBits ## axi.b.bits.resp
+      DitDahA3Formal.assumeActive(stable(axi.r.valid, axi.r.ready, rPayload), "r_stable")
+      DitDahA3Formal.assumeActive(stable(axi.b.valid, axi.b.ready, bPayload), "b_stable")
+
+      // Outstanding reads share one burst length because bypass drains the ring.
+      val countBits = parameter.mshrIdxBits + 1
+      val reads     = RegInit(0.U(countBits))
+      val lastBeat  = RegInit(0.U(8))
+      val beat      = RegInit(0.U(8))
+      val rLast     = rFire & axi.r.bits.last
+      when(arFire) { lastBeat := axi.ar.bits.len }
+      when(arFire & !rLast) { reads := (reads + 1.U(countBits)).asBits.bits(countBits - 1, 0).asUInt }
+      when(!arFire & rLast) { reads := (reads - 1.U(countBits)).asBits.bits(countBits - 1, 0).asUInt }
+      when(rFire) {
+        beat := axi.r.bits.last ? (0.U(8), (beat + 1.U(8)).asBits.bits(7, 0).asUInt)
+      }
+      DitDahA3Formal.assumeActive(!axi.r.valid | ((reads =/= 0.U(countBits)) &
+        (axi.r.bits.id === axiId) & !(axi.r.bits.last ^ (beat === lastBeat))), "r_matches_burst")
+
+      val addressSeen = RegInit(false.B)
+      val dataSeen    = RegInit(false.B)
+      when(awFire) { addressSeen := true.B }
+      when(wFire & axi.w.bits.last) { dataSeen := true.B }
+      when(bFire) {
+        addressSeen := false.B
+        dataSeen    := false.B
+      }
+      DitDahA3Formal.assumeActive(!axi.b.valid | (addressSeen & dataSeen & (axi.b.bits.id === axiId)),
+        "b_follows_address_and_data")
+      if hasCoherence then
+        val invReq = io.backInvReq.get
+        DitDahA3Formal.assumeActive(
+          stable(invReq.valid, invReq.ready, invReq.bits.addr.asBits ## invReq.bits.invalidate.asBits),
+          "backinv_req_stable"
+        )
+
+    DitDahA3Formal.safety(parameter):
+      val ar = axi.ar.bits
+      val aw = axi.aw.bits
+      val arPayload = ar.addr.asBits ## ar.id.asBits ## ar.len.asBits ## ar.size.asBits ## ar.burst
+      val awPayload = aw.addr.asBits ## aw.id.asBits ## aw.len.asBits ## aw.size.asBits ## aw.burst
+      val wPayload  = axi.w.bits.data ## axi.w.bits.strb ## axi.w.bits.last.asBits
+      val result    = io.resp.bits.isWrite.asBits ## io.resp.bits.reqId.asBits ## io.resp.bits.rdata.asBits ##
+        io.resp.bits.busError.asBits ## io.resp.bits.scFailed.asBits
+      val resp1Pay  = io.resp1.bits.reqId.asBits ## io.resp1.bits.rdata.asBits ## io.resp1.bits.miss.asBits
+      DitDahA3Formal.assertActive(!direct | !respValid, "bypass_reserves_response")
+      DitDahA3Formal.assertActive(!readSent | (direct & !req.isWrite), "single_read_outstanding")
+      DitDahA3Formal.assertActive(writing | (!awSent & !wDone & (wBeat === 0.U(2))), "write_has_owner")
+      DitDahA3Formal.assertActive(stable(axi.ar.valid, axi.ar.ready, arPayload), "ar_stable")
+      DitDahA3Formal.assertActive(stable(axi.aw.valid, axi.aw.ready, awPayload), "aw_stable")
+      DitDahA3Formal.assertActive(stable(axi.w.valid, axi.w.ready, wPayload), "w_stable")
+      DitDahA3Formal.assertActive(stable(io.resp.valid, io.resp.ready, result), "response_stable")
+      DitDahA3Formal.assertActive(stable(io.resp1.valid, io.resp1.ready, resp1Pay), "port1_resp_stable")
+      if hasCoherence then
+        val invResp = io.backInvResp.get
+        val invDat  = (0 until 4).map[Referable[Bits]](b => invResp.bits.data(b).asBits).reduce(_ ## _)
+        DitDahA3Formal.assertActive(
+          stable(invResp.valid, invResp.ready, invResp.bits.dirty.asBits ## invDat),
+          "backinv_resp_stable"
+        )
+
+    DitDahA3Formal.cover(parameter):
+      DitDahA3Formal.coverActive(direct & (rFire | bFire), "uncached_completed")
+
+  private def wireStridePrefetcher(
+    parameter: DitDahA3Parameter,
+    io: Interface[DitDahA3DCacheIO],
+    addrBits: Int,
+    setBits: Int,
+    ways: Range,
+    slots: Range,
+    ptrBits: Int,
+    hasCoherence: Boolean,
+    autonomousFill: Boolean,
+    req: Reg[DCacheReq],
+    lookup: Referable[Bool],
+    accept: Referable[Bool],
+    incoming: Referable[UInt],
+    amoLock: Referable[Bool],
+    flushActive: Referable[Bool],
+    active: Reg[Vec[Bool]],
+    tail: Referable[UInt],
+    misses: Reg[Vec[DCacheMiss]],
+    oldest: Referable[DCacheMiss],
+    install: Referable[Bool],
+    s0Blocked: Referable[Bool],
+    snoopState: Referable[UInt],
+    snoopIdle: Referable[UInt],
+    state: Referable[UInt],
+    idle: Referable[UInt],
+    spec0Accept: Referable[Bool],
+    snoopAccept: Referable[Bool],
+    readOld: Referable[Bool],
+    writeEn: Referable[Bool],
+    conflict: Referable[Bool],
+    valid: Seq[Reg[Vec[Bool]]],
+    tags: Wire[Vec[UInt]],
+    probeSet: Referable[UInt],
+    predictedLine: Wire[UInt],
+    probe: Wire[Bool],
+    prefetchAlloc: Wire[Bool],
+    earlyMiss: Wire[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope, DitDahA3UnitLayers): Unit =
+    def advance(p: Referable[UInt])(using Block) =
+      (p + 1.U(ptrBits)).asBits.bits(ptrBits - 1, 0).asUInt
+    val pageBits     = addrBits - 12
+    val lastPageTag  = Reg(Vec(4, UInt(pageBits)))
+    val lastLineOff  = Reg(Vec(4, UInt(6)))
+    val signedStride = Reg(Vec(4, UInt(4)))
+    val conf         = Reg(Vec(4, UInt(2)))
+    val tracked      = Seq.fill(4)(RegInit(false.B))
+    val replacePage  = RegInit(0.U(2))
+    val page         = req.addr.asBits.bits(addrBits - 1, 12).asUInt
+    val offset       = req.addr.asBits.bits(11, 6).asUInt
+    val pageHits     = (0 until 4).map[Referable[Bool]](i => tracked(i) & (lastPageTag(i) === page))
+    val known        = pageHits.reduce(_ | _)
+    val index        = Wire(UInt(2))
+    index := replacePage
+    for i <- 0 until 4 do
+      when(pageHits(i)) { index := i.U(2) }
+
+    // Seven bits retain both the signed delta and carry out of the page offset.
+    val current    = (0.B(1) ## offset.asBits).asUInt
+    val previous   = (0.B(1) ## lastLineOff(index).asBits).asUInt
+    val delta      = (current - previous).asBits.bits(6, 0).asUInt
+    val inRange    = ((delta >= 1.U(7)) & (delta <= 4.U(7))) | (delta >= 124.U(7))
+    val stride     = delta.asBits.bits(3, 0).asUInt
+    val repeat     = known & inRange & (signedStride(index) === stride)
+    val confidence = conf(index)
+    val increment  = (confidence + 1.U(2)).asBits.bits(1, 0).asUInt
+    val stronger   = (confidence === 3.U(2)) ? (confidence, increment)
+    val nextConf   = (known & inRange) ? (repeat ? (stronger, 1.U(2)), 0.U(2))
+    val nextOffset = (current + delta).asBits.bits(6, 0)
+    val earlyPrev  = RegInit(false.B)
+    earlyPrev := earlyMiss
+    val train = (lookup | earlyPrev) & !req.uncached & !req.isSc & !amoLock & !flushActive
+    val advanceLine = train & (!known | (offset =/= lastLineOff(index)))
+    when(advanceLine) {
+      lastPageTag(index)  := page
+      lastLineOff(index)  := offset
+      signedStride(index) := (known & inRange) ? (stride, 0.U(4))
+      conf(index)         := nextConf
+      when(!known) {
+        for i <- 0 until 4 do
+          when(replacePage === i.U(2)) { tracked(i) := true.B }
+        replacePage := (replacePage + 1.U(2)).asBits.bits(1, 0).asUInt
+      }
+    }
+
+    // A physical memory region can start or end partway through a page.
+    val pages = parameter.memoryRegions.filter(r => r.readable && r.dataCacheable && !r.device).flatMap { r =>
+      val first = (r.base + 4095) >> 12
+      val limit = (r.base + r.size) >> 12
+      Option.when(first < limit)((page >= first.U(pageBits)) & (page <= (limit - 1).U(pageBits)))
+    }
+    val cacheablePage = pages.foldLeft[Referable[Bool]](false.B)(_ | _)
+    val predict = advanceLine & (nextConf >= 2.U(2)) & !nextOffset.bit(6) & cacheablePage
+    val target  = Reg(UInt(addrBits - 6))
+    val waiting = RegInit(false.B)
+    val probed  = RegInit(false.B)
+    predictedLine := target
+    when(advanceLine) {
+      waiting := predict
+      when(predict) { target := (page.asBits ## nextOffset.bits(5, 0)).asUInt }
+    }
+    val spare = !active(tail) & !active(advance(tail))
+    val outstanding = slots.map[Referable[Bool]](i => active(i) & (misses(i).line === target)).reduce(_ | _)
+    val snoopBusy = if hasCoherence then io.backInvReq.get.valid | (snoopState =/= snoopIdle) else false.B
+    val idlePort = !io.req.valid & !s0Blocked & !lookup & !amoLock & !snoopBusy & (state === idle)
+    val available = idlePort & spare & !outstanding
+    probe  := waiting & available & !spec0Accept & !earlyPrev
+    probed := probe
+    when(probe | flushActive) { waiting := false.B }
+    when(flushActive) {
+      replacePage := 0.U(2)
+      for i <- 0 until 4 do tracked(i) := false.B
+    }
+
+    val targetTag = target.asBits.bits(addrBits - 7, setBits).asUInt
+    val resident = ways.map[Referable[Bool]](w => valid(w)(probeSet) & (tags(w) === targetTag)).reduce(_ | _)
+    if autonomousFill then
+      prefetchAlloc := probed & available & !resident
+    else
+      // Cache a negative tag probe until the line is installed or a demand consumes it.
+      val absent = RegInit(false.B)
+      when(probed) { absent := !resident & !outstanding }
+      when(flushActive | predict | (install & (oldest.line === target)) | (accept & (incoming === target))) {
+        absent := false.B
+      }
+      earlyMiss := accept & absent & (incoming === target) & !lookup & !active(tail) & !amoLock &
+        !io.req.bits.isWrite & !io.req.bits.isSc & !io.req.bits.uncached
+
+    DitDahA3Formal.safety(parameter):
+      DitDahA3Formal.assertActive(!probe | !(accept | spec0Accept | snoopAccept | readOld | writeEn),
+        "prefetch_probe_exclusive")
+      DitDahA3Formal.assertActive(!prefetchAlloc | (spare & !outstanding & !resident & idlePort),
+        "prefetch_allocation_safe")
+      DitDahA3Formal.assertActive(!earlyMiss | (accept & !lookup & !active(tail) & !conflict & !io.req.bits.isWrite &
+        !io.req.bits.isSc & !io.req.bits.uncached), "prefetch_demand_authorized")
+      DitDahA3Formal.assertActive(!predict | (cacheablePage & inRange & !nextOffset.bit(6)),
+        "prefetch_within_page")
+
   def architecture(parameter: DitDahA3Parameter) =
     val io = summon[Interface[DitDahA3DCacheIO]]
     given ClockScope = ClockScope.posedge(io.clock)
@@ -71,11 +388,17 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
 
     // A lookup reserves the response slot for the following cycle. Misses release
     // that reservation and compete for the slot again at retirement.
-    val resp      = Reg(new DCacheResp(idBits))
-    val respValid = RegInit(false.B)
-    val space     = !respValid | io.resp.ready
-    io.resp.valid := respValid
-    io.resp.bits :<= resp
+    val resp         = Reg(new DCacheResp(idBits))
+    val respValid    = RegInit(false.B)
+    val s1FastRdHit  = Wire(Bool())
+    val s1FastRdData = Wire(UInt(64))
+    val space        = !respValid | io.resp.ready
+    io.resp.valid         := respValid | s1FastRdHit
+    io.resp.bits.isWrite  := respValid ? (resp.isWrite, req.isWrite)
+    io.resp.bits.reqId    := respValid ? (resp.reqId, req.reqId)
+    io.resp.bits.rdata    := respValid ? (resp.rdata, req.isWrite ? (0.U(64), s1FastRdData))
+    io.resp.bits.busError := respValid ? (resp.busError, false.B)
+    io.resp.bits.scFailed := respValid ? (resp.scFailed, false.B)
     when(io.resp.ready) { respValid := false.B }
 
     def respond(
@@ -171,34 +494,10 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
     val amoLock      = io.amoLock.getOrElse(false.B)
 
     if parameter.l1DBytes == 0 then
-      writeback    := false.B
-      io.req.ready := canAccept
-      io.busy      := busy
-      finishFlush  := flushing & !direct & !respValid
-      when(accept) { direct := true.B }
-      if hasCoherence then
-        val snoopPend    = RegInit(false.B)
-        val snoopInvOut  = RegInit(false.B)
-        val snoopAddrOut = RegInit(0.U(addrBits))
-        val invReq       = io.backInvReq.get
-        val invResp      = io.backInvResp.get
-        invReq.ready     := !io.reset.asBool & !snoopPend
-        val takeSnoop    = invReq.valid & invReq.ready
-        val takeInv      = takeSnoop & invReq.bits.invalidate
-        snoopInvOut      := false.B
-        when(takeSnoop) {
-          snoopPend    := true.B
-          snoopInvOut  := invReq.bits.invalidate
-          snoopAddrOut := invReq.bits.addr
-        }.otherwise {
-          when(invResp.ready) { snoopPend := false.B }
-        }
-        invResp.valid      := snoopPend
-        invResp.bits.dirty := false.B
-        for b <- 0 until 4 do invResp.bits.data(b) := 0.U(128)
-        io.snoopInvValid.get := takeInv | snoopInvOut
-        io.snoopInvAddr.get  := takeInv ? (invReq.bits.addr, snoopAddrOut)
-        io.busy              := busy | snoopPend
+      wireBypassMode(
+        io, addrBits, idBits, hasCoherence, s1FastRdHit, s1FastRdData, writeback, finishFlush,
+        canAccept, busy, flushing, direct, respValid, accept
+      )
     else
       val sets     = parameter.l1DSets
       val setBits  = Integer.numberOfTrailingZeros(sets)
@@ -207,6 +506,9 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       val entries  = parameter.l1DMshrEntries
       val ptrBits  = parameter.mshrIdxBits
       val slots    = 0 until entries
+      val prefetchEnabled = parameter.enableL1DPrefetch && parameter.l1DBytes > 0
+      // PMP can split a physical page. Without target permission, wait for an authorized demand.
+      val autonomousFill = prefetchEnabled && parameter.pmpEntries == 0
 
       // Orthogonal coherence back-invalidation FSM (never deadlocks behind evict/direct/pending).
       val snoopIdle       = 0.U(2)
@@ -244,6 +546,16 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       val conflict = slots.map[Referable[Bool]](i => active(i) & (misses(i).line === incoming)).reduce(_ | _)
       val allocate = Wire(Bool())
       val retire   = Wire(Bool())
+      val prefetchAlloc = Wire(Bool())
+      val earlyMiss     = Wire(Bool())
+      val predictedLine = Wire(UInt(addrBits - 6))
+      val isPrefetch    = Option.when(autonomousFill)(Reg(Vec(entries, Bool())))
+      val headPrefetch  = isPrefetch.map(_(head)).getOrElse(false.B)
+      val killedPrefetch = Option.when(autonomousFill && hasCoherence)(Reg(Vec(entries, Bool())))
+      val headKilled     = killedPrefetch.map(_(head)).getOrElse(false.B)
+      prefetchAlloc := false.B
+      earlyMiss     := false.B
+      predictedLine := 0.U(addrBits - 6)
 
       def advance(ptr: Referable[UInt])(using Block) =
         (ptr + 1.U(ptrBits)).asBits.bits(ptrBits - 1, 0).asUInt
@@ -255,12 +567,15 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       }.otherwise {
         when(allocate) {
           val entry = misses(tail)
-          entry.line    := req.addr.asBits.bits(addrBits - 1, 6).asUInt
-          entry.word    := req.addr.asBits.bits(5, 3).asUInt
-          entry.isWrite := req.isWrite
+          val addr = earlyMiss ? (io.req.bits.addr, req.addr)
+          entry.line    := prefetchAlloc ? (predictedLine, addr.asBits.bits(addrBits - 1, 6).asUInt)
+          entry.word    := addr.asBits.bits(5, 3).asUInt
+          entry.isWrite := req.isWrite & !prefetchAlloc & !earlyMiss
           entry.wmask   := req.wmask
           entry.wdata   := req.wdata
-          entry.reqId   := req.reqId
+          entry.reqId   := earlyMiss ? (io.req.bits.reqId, req.reqId)
+          isPrefetch.foreach(flags => flags(tail) := prefetchAlloc)
+          killedPrefetch.foreach(flags => flags(tail) := false.B)
           active(tail)  := true.B
           tail          := advance(tail)
         }
@@ -315,10 +630,23 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       val victimData  = Reg(Vec(4, UInt(128)))
       val evictError  = RegInit(false.B)
       val scanSet     = RegInit(0.U(setBits))
-      val scanning    = flushing & !pending & !lookup & !deferred & !direct & !respValid & (state === idle) &
-        !snoopHold & (snoopState === snoopIdle)
+      val p1Valid     = RegInit(false.B)
+      val p1Addr      = Reg(UInt(addrBits))
+      val p1ReqId     = Reg(UInt(idBits))
+      val p1HoldValid = RegInit(false.B)
+      val p1HoldBits  = Reg(new DCacheReadResp(idBits))
+      val scanning    = flushing & !pending & !lookup & !deferred & !direct & !respValid &
+        !p1Valid & !p1HoldValid & (state === idle) & !snoopHold & (snoopState === snoopIdle)
       val locked      = (state === evict) & (victimLine === incoming)
       val canLookup   = ((state === idle) & !filled) | (state === evict)
+      val lookupLine  = req.addr.asBits.bits(addrBits - 1, 6).asUInt
+      val sameAsLookup = lookup & (incoming === lookupLine)
+      // Pipelined Port 0 read streaming gated purely on FFs/inputs (zero SRAM-to-SRAM path).
+      val pipeOk = !lookup | (!req.isWrite & !req.uncached & !req.isSc & !io.req.bits.uncached &
+        !sameAsLookup & !active(tail) & io.resp.ready)
+      // Pure-FF write guard ensures Port 1 reads never coincide with Port 0 SRAM writes.
+      val p0MayWrite = (lookup & req.isWrite) |
+        (filled & !lookup & ((state === idle) | (state === evicted)))
 
       if hasCoherence then
         val invReq = io.backInvReq.get
@@ -328,10 +656,21 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         snoopAccept  := invReq.valid & invReq.ready
         snoopReqSet  := invReq.bits.addr.asBits.bits(setBits + 5, 6).asUInt
 
-      io.req.ready := canAccept & canLookup & !lookup & !deferred & !conflict & !locked & !snoopHold &
+      io.req.ready := canAccept & canLookup & pipeOk & !deferred & !conflict & !locked & !snoopHold &
         (!io.req.bits.uncached | !pending)
-      io.busy := busy | pending | lookup | deferred | (state =/= idle) | (snoopState =/= snoopIdle)
-      lookup := accept
+      val flushActive = io.flushReq | flushing
+      val p1Blocked   = io.reset.asBool | flushActive | snoopHold | p1HoldValid | (p1Valid & !io.resp1.ready)
+      io.req1.ready := !p0MayWrite & !p1Blocked
+      val p1Accept = io.req1.valid & io.req1.ready
+      p1Valid := p1Accept
+      when(p1Accept) {
+        p1Addr  := io.req1.bits.addr
+        p1ReqId := io.req1.bits.reqId
+      }
+
+      io.busy := busy | pending | lookup | deferred | (state =/= idle) | (snoopState =/= snoopIdle) |
+        p1Valid | p1HoldValid
+      lookup := accept & !earlyMiss
 
       writeback := (state === evict) | (state === cleanAlias) | (state === cleanFlush)
       when(writeback) {
@@ -367,29 +706,57 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         when(!wayValid(w)) { replace := w.U(2) }
         when(wayDirty(w)) { flushWay := w.U(2) }
       val hasDirty   = ways.map[Referable[Bool]](w => wayDirty(w)).reduce(_ | _)
-      val resolve    = filled & !lookup & space & !snoopHold
-      val needVictim = resolve & (state === idle) & !fillError & !refillInv & wayDirty(replace)
+      val resolve    = filled & !lookup & (space | headPrefetch) & !snoopHold
+      val needVictim = resolve & (state === idle) & !fillError & !refillInv & !headPrefetch & wayDirty(replace)
       val readOld    = needVictim | (scanning & hasDirty)
       val fillWay    = (state === evicted) ? (victimWay, replace)
       val failed     = fillError | ((state === evicted) & evictError)
       retire := resolve & (((state === idle) & !needVictim) | (state === evicted))
-      val install = retire & !failed & !refillInv
+      val install = retire & !failed & !refillInv & !headKilled & !(headPrefetch & wayDirty(replace))
 
-      // Accept, readOld, and snoopAccept are the only SRAM reads. Their results are
-      // used one cycle later. None can coincide with a hit write or installation.
-      val readSet   = snoopAccept ? (snoopReqSet, accept ? (io.req.bits.addr.asBits.bits(setBits + 5, 6).asUInt, set))
-      val readEn    = accept | readOld | snoopAccept
+      // The write guard covers both store hits and installs without using the SRAM outputs.
+      val s0Blocked   = io.reset.asBool | flushActive | direct | deferred | !canLookup | snoopHold |
+        (lookup & req.uncached) | p0MayWrite
+      val spec0Accept = io.specLd0.valid & !io.req.valid & !s0Blocked & !snoopAccept & !readOld
+      val spec1Accept = io.specLd1.valid & !io.req1.valid & !p0MayWrite & !p1Blocked
+      val spec0Set    = io.specLd0.vaddrLow.asBits.bits(setBits + 5, 6).asUInt
+      val spec1Set    = io.specLd1.vaddrLow.asBits.bits(setBits + 5, 6).asUInt
+      val spec0S1Set   = Reg(UInt(setBits))
+      val spec1S1Set   = Reg(UInt(setBits))
+      val spec0S1Valid = RegInit(false.B)
+      val spec1S1Valid = RegInit(false.B)
+      val aliasProbe   = (lookup & req.uncached) | (state === cleanAlias)
+      spec0S1Valid := spec0Accept
+      spec1S1Valid := spec1Accept
+      when(spec0Accept) { spec0S1Set := spec0Set }
+      when(spec1Accept) { spec1S1Set := spec1Set }
+
+      val probe     = Wire(Bool())
+      probe := false.B
+      val demandSet = io.req.bits.addr.asBits.bits(setBits + 5, 6).asUInt
+      val probeSet  = predictedLine.asBits.bits(setBits - 1, 0).asUInt
+      val idleSet   = spec0Accept ? (spec0Set, probe ? (probeSet, set))
+      val readSet   = snoopAccept ? (snoopReqSet, accept ? (demandSet, idleSet))
+      val readEn    = (accept & !earlyMiss) | readOld | snoopAccept | spec0Accept | probe
+      val read1Set  = io.req1.valid ? (io.req1.bits.addr.asBits.bits(setBits + 5, 6).asUInt, spec1Set)
+      val read1En   = p1Accept | spec1Accept
       val writeEn   = Wire(Bool())
       val writeWay  = Wire(UInt(2))
       val writeLine = Wire(UInt(512))
       val tags      = Wire(Vec(4, UInt(tagBits)))
       val lines     = Wire(Vec(4, UInt(512)))
+      val tags1     = Wire(Vec(4, UInt(tagBits)))
+      val lines1    = Wire(Vec(4, UInt(512)))
       for w <- ways do
         val selected = writeWay === w.U(2)
         tags(w) := StorageArray(s"l1dTag_w$w", sets, tagBits, readSet, set, fillTag,
           install & selected, readEn, io.clock)
         lines(w) := StorageArray(s"l1dData_w$w", sets, 512, readSet, set, writeLine,
-          writeEn & selected, readEn, io.clock)
+          writeEn & selected, readEn & !probe, io.clock)
+        tags1(w) := StorageArray(s"l1dTag1_w$w", sets, tagBits, read1Set, set, fillTag,
+          install & selected, read1En, io.clock)
+        lines1(w) := StorageArray(s"l1dData1_w$w", sets, 512, read1Set, set, writeLine,
+          writeEn & selected, read1En, io.clock)
 
       val matches = ways.map[Referable[Bool]](w => wayValid(w) & (tags(w) === lookupTag))
       val hit     = matches.reduce(_ | _)
@@ -401,9 +768,17 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       val scMiss    = lookup & !req.uncached & req.isSc & !hit
       val cacheMiss = lookup & !req.uncached & !req.isSc & !hit
 
+      if prefetchEnabled then
+        wireStridePrefetcher(
+          parameter, io, addrBits, setBits, ways, slots, ptrBits, hasCoherence, autonomousFill,
+          req, lookup, accept, incoming, amoLock, flushActive, active, tail, misses, oldest, install,
+          s0Blocked, snoopState, snoopIdle, state, idle, spec0Accept, snoopAccept, readOld, writeEn,
+          conflict, valid, tags, probeSet, predictedLine, probe, prefetchAlloc, earlyMiss
+        )
+
       // A miss discovered with a full ring stays in the lookup register until
       // the head retires. A hit needs no free entry, even with every AR issued.
-      allocate := (cacheMiss | deferred) & !active(tail)
+      allocate := ((cacheMiss | deferred) & !active(tail)) | prefetchAlloc | earlyMiss
       deferred := (cacheMiss | deferred) & active(tail)
 
       val aliasLookup = lookup & req.uncached
@@ -471,10 +846,12 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
       writeEn  := install | (cacheHit & req.isWrite)
       writeWay := install ? (fillWay, hitWay)
 
-      when(cacheHit) { respond(req.isWrite, req.reqId, rdata, false.B, false.B) }
+      s1FastRdHit  := cacheHit & !respValid
+      s1FastRdData := rdata
+      when(cacheHit & (respValid | !io.resp.ready)) { respond(req.isWrite, req.reqId, rdata, false.B, false.B) }
       when(scMiss) { respond(req.isWrite, req.reqId, 0.U(64), false.B, true.B) }
       when(retire) {
-        respond(oldest.isWrite, oldest.reqId, rdata, failed, false.B)
+        when(!headPrefetch) { respond(oldest.isWrite, oldest.reqId, rdata, failed, false.B) }
         state := idle
       }
 
@@ -502,8 +879,16 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         val invReq    = io.backInvReq.get
         val invResp   = io.backInvResp.get
         val acceptInv = snoopAccept & invReq.bits.invalidate
-        val retireInv = retire & refillInv & !oldest.isWrite
+        val retireInv = retire & refillInv & !oldest.isWrite & !headPrefetch
         val retireAdr = (oldest.line.asBits ## 0.B(6)).asUInt
+        // An invalidation may precede even the first beat. Drain the burst without installing it.
+        killedPrefetch.foreach { killed =>
+          val invLine = invReq.bits.addr.asBits.bits(addrBits - 1, 6).asUInt
+          for i <- slots do
+            when(acceptInv & active(i) & isPrefetch.get(i) & (misses(i).line === invLine)) {
+              killed(i) := true.B
+            }
+        }
         snoopInvPulse := false.B
         when(snoopAccept) {
           snoopAddr       := invReq.bits.addr
@@ -533,6 +918,84 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         for b <- 0 until 4 do invResp.bits.data(b) := snoopData(b)
         io.snoopInvValid.get := acceptInv | retireInv | snoopInvPulse
         io.snoopInvAddr.get  := acceptInv ? (invReq.bits.addr, retireInv ? (retireAdr, snoopInvAddrReg))
+
+      // Port 1 read-only S1 lookup on mirror arrays (miss returns immediately without MSHR).
+      val p1Line     = p1Addr.asBits.bits(addrBits - 1, 6).asUInt
+      val p1Set      = p1Addr.asBits.bits(setBits + 5, 6).asUInt
+      val p1Tag      = p1Addr.asBits.bits(addrBits - 1, setBits + 6).asUInt
+      val p1Word     = p1Addr.asBits.bits(5, 3).asUInt
+      val p1Matches  = ways.map[Referable[Bool]](w => valid(w)(p1Set) & (tags1(w) === p1Tag))
+      val p1AnyHit   = p1Matches.reduce(_ | _)
+      val p1HitWay   = Wire(UInt(2))
+      p1HitWay := 0.U(2)
+      for w <- ways do
+        when(p1Matches(w)) { p1HitWay := w.U(2) }
+      val p1LineBits = lines1(p1HitWay).asBits
+      val p1Words    = Wire(Vec(8, UInt(64)))
+      for i <- 0 until 8 do
+        p1Words(i) := p1LineBits.bits(i * 64 + 63, i * 64).asUInt
+      val p1Rdata = p1Words(p1Word)
+      def invalidating(index: Referable[UInt])(using Block): Referable[Bool] =
+        if hasCoherence then
+          ((snoopState === snoopCompare) & snoopInv & (snoopSet === index)) |
+            (snoopAccept & io.backInvReq.get.bits.invalidate & (snoopReqSet === index))
+        else false.B
+      val snoopInvP1 = invalidating(p1Set)
+      val p1Dw          = p1Addr.asBits.bits(addrBits - 1, 3).asUInt
+      val lookupDw      = req.addr.asBits.bits(addrBits - 1, 3).asUInt
+      val p0StoreHazard = (cacheHit & req.isWrite & (lookupDw === p1Dw)) |
+        (dropAlias & (lookupLine === p1Line)) |
+        (install & (oldest.line === p1Line))
+      val p1Hit  = p1Valid & p1AnyHit & !snoopInvP1 & !p0StoreHazard
+      val p1Miss = p1Valid & !p1Hit
+
+      // Snapshot validity alongside the virtual read. Select a dword in parallel with tag comparison.
+      for p <- 0 until 2 do
+        val chk      = if p == 0 then io.specChk0 else io.specChk1
+        val result   = if p == 0 then io.specResp0 else io.specResp1
+        val s1Valid  = if p == 0 then spec0S1Valid else spec1S1Valid
+        val s1Set    = if p == 0 then spec0S1Set else spec1S1Set
+        val rdSet    = if p == 0 then spec0Set else spec1Set
+        val tagQ     = if p == 0 then tags else tags1
+        val dataQ    = if p == 0 then lines else lines1
+        val pa       = chk.paddr.asBits
+        val chkSet   = pa.bits(setBits + 5, 6).asUInt
+        val chkTag   = pa.bits(addrBits - 1, setBits + 6).asUInt
+        val chkWord  = pa.bits(5, 3).asUInt
+        val aliasAtRead = aliasProbe & (rdSet === lookupSet)
+        val wayHits  = ways.map[Referable[Bool]] { w =>
+          val wasValid = Reg(Bool())
+          wasValid := valid(w)(rdSet) & !aliasAtRead
+          wasValid & (tagQ(w) === chkTag)
+        }
+        val selected = ways.map[Referable[Bits]] { w =>
+          val dwords = Wire(Vec(8, UInt(64)))
+          for i <- 0 until 8 do
+            dwords(i) := dataQ(w).asBits.bits(i * 64 + 63, i * 64).asUInt
+          wayHits(w) ? (dwords(chkWord).asBits, 0.B(64))
+        }
+        val storeSameDw = lookup & req.isWrite & (lookupDw === pa.bits(addrBits - 1, 3).asUInt)
+        val aliasSame   = aliasProbe & (lookupLine === pa.bits(addrBits - 1, 6).asUInt)
+        val replaceSet  = p0MayWrite & !lookup & (fillSet === s1Set)
+        val coherent    = !invalidating(s1Set) & !storeSameDw & !aliasSame & !replaceSet
+        result.hit   := s1Valid & chk.valid & !flushActive & !io.reset.asBool & (chkSet === s1Set) &
+          coherent & wayHits.reduce(_ | _)
+        result.rdata := ((selected(0) | selected(1)) | (selected(2) | selected(3))).asUInt
+
+      io.resp1.valid      := p1HoldValid | p1Valid
+      io.resp1.bits.reqId := p1HoldValid ? (p1HoldBits.reqId, p1ReqId)
+      io.resp1.bits.rdata := p1HoldValid ? (p1HoldBits.rdata, p1Hit ? (p1Rdata, 0.U(64)))
+      io.resp1.bits.miss  := p1HoldValid ? (p1HoldBits.miss, p1Miss)
+
+      when(p1HoldValid & io.resp1.ready) {
+        p1HoldValid := false.B
+      }
+      when(p1Valid & !io.resp1.ready) {
+        p1HoldValid      := true.B
+        p1HoldBits.reqId := p1ReqId
+        p1HoldBits.rdata := p1Hit ? (p1Rdata, 0.U(64))
+        p1HoldBits.miss  := p1Miss
+      }
 
       val right = writeWay.asBits.bit(1)
       val other = !writeWay.asBits.bit(0)
@@ -568,7 +1031,6 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         // When pointers coincide, the head bit distinguishes full from empty.
         val allocatedCount = (tail - head).asBits.bits(ptrBits - 1, 0).asUInt
         val issuedCount    = (issue - head).asBits.bits(ptrBits - 1, 0).asUInt
-        val lookupLine     = req.addr.asBits.bits(addrBits - 1, 6).asUInt
         for i <- slots do
           val distance = (i.U(ptrBits) - head).asBits.bits(ptrBits - 1, 0).asUInt
           val allocatedSlot = (distance < allocatedCount) | ((head === tail) & pending)
@@ -596,7 +1058,30 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
           val invalidDirty = (0 until sets).map[Referable[Bool]](s => dirty(w)(s) & !valid(w)(s)).reduce(_ | _)
           DitDahA3Formal.assertActive(!invalidDirty, s"dirty_implies_valid_$w")
         DitDahA3Formal.assertActive(!readEn | !writeEn, "exclusive_array_access")
+        DitDahA3Formal.assertActive(!(read1En & (writeEn | install)), "port1_rw_mutex")
+        DitDahA3Formal.assertActive(!spec0Accept | !(io.req.valid | readOld | snoopAccept | writeEn),
+          "spec0_read_exclusive")
+        DitDahA3Formal.assertActive(!spec1Accept | !(io.req1.valid | writeEn), "spec1_read_exclusive")
+        DitDahA3Formal.assertActive(!spec0S1Valid | !lookup, "spec0_lookup_exclusive")
+        DitDahA3Formal.assertActive(!spec1S1Valid | !p1Valid, "spec1_lookup_exclusive")
+        DitDahA3Formal.assertActive(!io.specResp0.hit | (spec0S1Valid & io.specChk0.valid & !flushActive &
+          (io.specChk0.paddr.asBits.bits(setBits + 5, 6).asUInt === spec0S1Set) &
+          !invalidating(spec0S1Set) & !(writeEn & (set === spec0S1Set))), "spec0_checked_hit")
+        DitDahA3Formal.assertActive(!io.specResp1.hit | (spec1S1Valid & io.specChk1.valid & !flushActive &
+          (io.specChk1.paddr.asBits.bits(setBits + 5, 6).asUInt === spec1S1Set) &
+          !invalidating(spec1S1Set) & !(install & (fillSet === spec1S1Set)) &
+          !(dropAlias & (lookupLine === io.specChk1.paddr.asBits.bits(addrBits - 1, 6).asUInt)) &
+          !(cacheHit & req.isWrite & (lookupDw === io.specChk1.paddr.asBits.bits(addrBits - 1, 3).asUInt))),
+          "spec1_checked_hit")
+        DitDahA3Formal.assertActive(!(p1Valid & p1HoldValid), "port1_hold_exclusive")
+        DitDahA3Formal.assertActive(!(cacheHit & req.isWrite & p1Hit & (lookupDw === p1Dw)), "port1_no_same_dw_store_hit")
         DitDahA3Formal.assertActive(!install | !fillError, "refill_integrity")
+        if autonomousFill then
+          DitDahA3Formal.assertActive(!pending | !headPrefetch | !oldest.isWrite, "prefetch_read_only")
+          DitDahA3Formal.assertActive(!install | !headKilled, "prefetch_invalidation_drops_fill")
+          val silentRetire = RegInit(false.B)
+          silentRetire := retire & headPrefetch & space
+          DitDahA3Formal.assertActive(!silentRetire | !respValid, "prefetch_no_response")
         DitDahA3Formal.assertActive(!scMiss | (!allocate & !writeEn), "sc_miss_no_alloc")
         if hasCoherence then
           DitDahA3Formal.assertActive((snoopState =/= snoopCompare) | (!lookup & !readEn & !writeEn), "snoop_compare_exclusive")
@@ -604,7 +1089,17 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
           DitDahA3Formal.assertActive(!refillInv | !install, "refill_inv_suppresses_install")
 
       DitDahA3Formal.cover(parameter):
+        val prevFastRdHit = RegInit(false.B)
+        prevFastRdHit := s1FastRdHit
         DitDahA3Formal.coverActive(cacheHit, "cache_hit")
+        DitDahA3Formal.coverActive(s1FastRdHit & prevFastRdHit, "port0_b2b_read_hit")
+        DitDahA3Formal.coverActive(p1Hit, "port1_hit")
+        DitDahA3Formal.coverActive(io.specResp0.hit & io.specResp1.hit, "dual_spec_hit")
+        DitDahA3Formal.coverActive(s1FastRdHit & p1Hit, "dual_port_hit")
+        DitDahA3Formal.coverActive(
+          cacheHit & req.isWrite & p1Hit & (lookupLine === p1Line) & (lookupDw =/= p1Dw),
+          "port1_hit_same_line_diff_dw"
+        )
         DitDahA3Formal.coverActive(cacheHit & pending, "hit_under_miss")
         DitDahA3Formal.coverActive(allocate & pending, "miss_under_miss")
         DitDahA3Formal.coverActive(install, "miss_refilled")
@@ -612,72 +1107,7 @@ object DitDahA3DCache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         if hasCoherence then
           DitDahA3Formal.coverActive((snoopState === snoopCompare) & snoopHitDirty, "snoop_hit_dirty")
 
-    def stable(valid: Referable[Bool], ready: Referable[Bool], payload: Referable[Bits])(using Block) =
-      val stalled  = RegInit(false.B)
-      val previous = Reg(Bits(payload.width))
-      stalled  := valid & !ready
-      previous := payload
-      !stalled | (valid & (previous === payload))
-
-    DitDahA3Formal.assume(parameter):
-      val rPayload = axi.r.bits.data ## axi.r.bits.id.asBits ## axi.r.bits.resp ## axi.r.bits.last.asBits
-      val bPayload = axi.b.bits.id.asBits ## axi.b.bits.resp
-      DitDahA3Formal.assumeActive(stable(axi.r.valid, axi.r.ready, rPayload), "r_stable")
-      DitDahA3Formal.assumeActive(stable(axi.b.valid, axi.b.ready, bPayload), "b_stable")
-
-      // Outstanding reads share one burst length because bypass drains the ring.
-      val countBits = parameter.mshrIdxBits + 1
-      val reads     = RegInit(0.U(countBits))
-      val lastBeat  = RegInit(0.U(8))
-      val beat      = RegInit(0.U(8))
-      val rLast     = rFire & axi.r.bits.last
-      when(arFire) { lastBeat := axi.ar.bits.len }
-      when(arFire & !rLast) { reads := (reads + 1.U(countBits)).asBits.bits(countBits - 1, 0).asUInt }
-      when(!arFire & rLast) { reads := (reads - 1.U(countBits)).asBits.bits(countBits - 1, 0).asUInt }
-      when(rFire) {
-        beat := axi.r.bits.last ? (0.U(8), (beat + 1.U(8)).asBits.bits(7, 0).asUInt)
-      }
-      DitDahA3Formal.assumeActive(!axi.r.valid | ((reads =/= 0.U(countBits)) &
-        (axi.r.bits.id === axiId) & !(axi.r.bits.last ^ (beat === lastBeat))), "r_matches_burst")
-
-      val addressSeen = RegInit(false.B)
-      val dataSeen    = RegInit(false.B)
-      when(awFire) { addressSeen := true.B }
-      when(wFire & axi.w.bits.last) { dataSeen := true.B }
-      when(bFire) {
-        addressSeen := false.B
-        dataSeen    := false.B
-      }
-      DitDahA3Formal.assumeActive(!axi.b.valid | (addressSeen & dataSeen & (axi.b.bits.id === axiId)),
-        "b_follows_address_and_data")
-      if hasCoherence then
-        val invReq = io.backInvReq.get
-        DitDahA3Formal.assumeActive(
-          stable(invReq.valid, invReq.ready, invReq.bits.addr.asBits ## invReq.bits.invalidate.asBits),
-          "backinv_req_stable"
-        )
-
-    DitDahA3Formal.safety(parameter):
-      val ar = axi.ar.bits
-      val aw = axi.aw.bits
-      val arPayload = ar.addr.asBits ## ar.id.asBits ## ar.len.asBits ## ar.size.asBits ## ar.burst
-      val awPayload = aw.addr.asBits ## aw.id.asBits ## aw.len.asBits ## aw.size.asBits ## aw.burst
-      val wPayload  = axi.w.bits.data ## axi.w.bits.strb ## axi.w.bits.last.asBits
-      val result    = resp.isWrite.asBits ## resp.reqId.asBits ## resp.rdata.asBits ## resp.busError.asBits ## resp.scFailed.asBits
-      DitDahA3Formal.assertActive(!direct | !respValid, "bypass_reserves_response")
-      DitDahA3Formal.assertActive(!readSent | (direct & !req.isWrite), "single_read_outstanding")
-      DitDahA3Formal.assertActive(writing | (!awSent & !wDone & (wBeat === 0.U(2))), "write_has_owner")
-      DitDahA3Formal.assertActive(stable(axi.ar.valid, axi.ar.ready, arPayload), "ar_stable")
-      DitDahA3Formal.assertActive(stable(axi.aw.valid, axi.aw.ready, awPayload), "aw_stable")
-      DitDahA3Formal.assertActive(stable(axi.w.valid, axi.w.ready, wPayload), "w_stable")
-      DitDahA3Formal.assertActive(stable(io.resp.valid, io.resp.ready, result), "response_stable")
-      if hasCoherence then
-        val invResp = io.backInvResp.get
-        val invDat  = (0 until 4).map[Referable[Bits]](b => invResp.bits.data(b).asBits).reduce(_ ## _)
-        DitDahA3Formal.assertActive(
-          stable(invResp.valid, invResp.ready, invResp.bits.dirty.asBits ## invDat),
-          "backinv_resp_stable"
-        )
-
-    DitDahA3Formal.cover(parameter):
-      DitDahA3Formal.coverActive(direct & (rFire | bFire), "uncached_completed")
+    wireAxiFormal(
+      parameter, io, axiId, hasCoherence, req, direct, respValid, readSent,
+      writing, awSent, wDone, wBeat, arFire, rFire, awFire, wFire, bFire
+    )

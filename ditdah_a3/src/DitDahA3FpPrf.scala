@@ -17,8 +17,8 @@ class DitDahA3FpPrfIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val readAddr = Flipped(Vec(8, UInt(parameter.fpPhysRegBits)))
   val readData = Aligned(Vec(8, UInt(64)))
 
-  // The two execution units have dedicated ports. Loads and conversions share port 2.
-  val write = Flipped(Vec(3, new PrfWritePort(parameter.fpPhysRegBits)))
+  // Two FP execution units + dual LSU load ports (port 2 also shared with vector scalar FP writes).
+  val write = Flipped(Vec(4, new PrfWritePort(parameter.fpPhysRegBits)))
 
   val allocValid = Flipped(Vec(4, Bool()))
   val allocPdst  = Flipped(Vec(4, UInt(parameter.fpPhysRegBits)))
@@ -55,8 +55,8 @@ object DitDahA3FpPrf extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, Di
       io.readData(port) := orTree(terms).asUInt
 
     val written = Seq.tabulate(n) { p =>
-      val hits = (0 until 3).map[Referable[Bool]](w => io.write(w).valid & (io.write(w).pdst === p.U(pb)))
-      for w <- 0 until 3 do
+      val hits = (0 until 4).map[Referable[Bool]](w => io.write(w).valid & (io.write(w).pdst === p.U(pb)))
+      for w <- 0 until 4 do
         when(hits(w)) { regs(p) := io.write(w).data }
       hits.reduce(_ | _)
     }
@@ -72,13 +72,13 @@ object DitDahA3FpPrf extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, Di
 
     DitDahA3Formal.assume(parameter) {
       // A live physical destination has one producer.
-      for w <- 0 until 3; v <- w + 1 until 3 do
+      for w <- 0 until 4; v <- w + 1 until 4 do
         val conflict = io.write(w).valid & io.write(v).valid & (io.write(w).pdst === io.write(v).pdst)
         DitDahA3Formal.assumeActive(!conflict, s"assume_unique_write_${w}_$v")
     }
 
     DitDahA3Formal.safety(parameter) {
-      for w <- 0 until 3 do
+      for w <- 0 until 4 do
         val wroteZero = RegInit(false.B)
         val data = RegInit(0.U(64))
         wroteZero := io.write(w).valid & (io.write(w).pdst === 0.U(pb))

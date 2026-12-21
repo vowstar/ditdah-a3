@@ -57,12 +57,12 @@ case class DitDahA3Parameter(
   renameWidth: Int = 4,
   retireWidth: Int = 4,
   archRegs: Int = 32,
-  intPrfEntries: Int = 64,
-  fpPrfEntries: Int = 64,
-  robEntries: Int = 32,
-  intIqEntries: Int = 8,
-  fpIqEntries: Int = 8,
-  branchCheckpoints: Int = 4,
+  intPrfEntries: Int = 160,
+  fpPrfEntries: Int = 128,
+  robEntries: Int = 128,
+  intIqEntries: Int = 24,
+  fpIqEntries: Int = 12,
+  branchCheckpoints: Int = 32,
   enableM: Boolean = true,
   enableA: Boolean = true,
   enableF: Boolean = true,
@@ -89,18 +89,18 @@ case class DitDahA3Parameter(
   enableSupervisor: Boolean = true,
   enableHypervisor: Boolean = true,
   pmpEntries: Int = 16,
-  btbEntries: Int = 64,
-  tageEntries: Int = 64,
-  rasEntries: Int = 8,
-  ftqEntries: Int = 16,
-  lqEntries: Int = 16,
-  sqEntries: Int = 16,
-  l1DMshrEntries: Int = 4,
+  btbEntries: Int = 1024,
+  tageEntries: Int = 1024,
+  rasEntries: Int = 16,
+  ftqEntries: Int = 64,
+  lqEntries: Int = 64,
+  sqEntries: Int = 32,
+  l1DMshrEntries: Int = 8,
   physicalAddressBits: Int = 48,
   virtualAddressBits: Int = 48,
   l1ITlbEntries: Int = 48,
   l1DTlbEntries: Int = 48,
-  l2TlbEntries: Int = 128,
+  l2TlbEntries: Int = 512,
   asidBits: Int = 16,
   vmidBits: Int = 14,
   enableSvinval: Boolean = true,
@@ -108,8 +108,9 @@ case class DitDahA3Parameter(
   enableSvnapot: Boolean = true,
   enableSsnpm: Boolean = true,
   axiDataBits: Int = 128,
-  l1IBytes: Int = 0,
+  l1IBytes: Int = 32768,
   l1DBytes: Int = 32768,
+  enableL1DPrefetch: Boolean = true,
   l2CacheBytes: Int = 0,
   l3CacheBytes: Int = 0,
   chiInterconnect: Boolean = false,
@@ -151,7 +152,7 @@ case class DitDahA3Parameter(
   require(Set(16, 64, 96, 128).contains(fpPrfEntries),
     "fpPrfEntries must be 16 (formal), 64, 96, or 128")
   require(fpPrfEntries >= archRegs + 8, "fpPrfEntries must exceed archRegs by at least 8")
-  require(Set(8, 32, 64, 128).contains(robEntries), "robEntries must be 8 (formal), 32, 64, or 128")
+  require(Set(8, 16, 32, 64, 128).contains(robEntries), "robEntries must be 8 (formal), 16, 32, 64, or 128")
   require(Set(4, 8, 12, 16, 24).contains(intIqEntries), "intIqEntries must be 4, 8, 12, 16, or 24")
   require(Set(4, 8, 12, 16, 24).contains(fpIqEntries), "fpIqEntries must be 4, 8, 12, 16, or 24")
   require(!enableD || enableF, "enableD requires enableF")
@@ -177,11 +178,13 @@ case class DitDahA3Parameter(
   require(!enableZvkt || enableVector, "enableZvkt requires enableVector")
   require(!enableHypervisor || enableSupervisor, "enableHypervisor requires enableSupervisor")
   require(Set(0, 4, 16, 32).contains(pmpEntries), "pmpEntries must be 0, 4 (formal), 16, or 32")
-  require(Set(1, 2, 4, 8).contains(branchCheckpoints), "branchCheckpoints must be 1, 2, 4, or 8")
-  require(Set(8, 16, 32, 64, 128, 256).contains(btbEntries), "btbEntries must be a power of two between 8 and 256")
-  require(Set(8, 16, 32, 64, 128, 256).contains(tageEntries), "tageEntries must be a power of two between 8 and 256")
+  require(Set(1, 2, 4, 8, 16, 32).contains(branchCheckpoints), "branchCheckpoints must be 1, 2, 4, 8, 16, or 32")
+  require(Set(8, 16, 32, 64, 128, 256, 512, 1024).contains(btbEntries),
+    "btbEntries must be a power of two between 8 and 1024")
+  require(Set(8, 16, 32, 64, 128, 256, 512, 1024).contains(tageEntries),
+    "tageEntries must be a power of two between 8 and 1024")
   require(Set(4, 8, 16).contains(rasEntries), "rasEntries must be 4, 8, or 16")
-  require(Set(4, 8, 16, 32).contains(ftqEntries), "ftqEntries must be 4, 8, 16, or 32")
+  require(Set(4, 8, 16, 32, 64).contains(ftqEntries), "ftqEntries must be 4, 8, 16, 32, or 64")
   require(Set(4, 8, 16, 32, 64).contains(lqEntries), "lqEntries must be 4, 8, 16, 32, or 64")
   require(Set(4, 8, 16, 32).contains(sqEntries), "sqEntries must be 4, 8, 16, or 32")
   require(Set(2, 4, 8).contains(l1DMshrEntries), "l1DMshrEntries must be 2, 4, or 8")
@@ -190,11 +193,13 @@ case class DitDahA3Parameter(
   require(virtualAddressBits == 0 || enableSupervisor, "Paged translation requires enableSupervisor")
   require(Set(0, 4, 16, 32, 48).contains(l1ITlbEntries), "l1ITlbEntries must be 0, 4, 16, 32, or 48")
   require(Set(0, 4, 16, 32, 48).contains(l1DTlbEntries), "l1DTlbEntries must be 0, 4, 16, 32, or 48")
-  require(Set(0, 8, 64, 128, 256).contains(l2TlbEntries), "l2TlbEntries must be 0, 8, 64, 128, or 256")
+  require(Set(0, 8, 16, 64, 128, 256, 512, 1024).contains(l2TlbEntries),
+    "l2TlbEntries must be 0, 8, 16, 64, 128, 256, 512, or 1024")
   require(Set(0, 4, 9, 16).contains(asidBits), "asidBits must be 0, 4, 9, or 16")
   require(Set(0, 4, 7, 14).contains(vmidBits), "vmidBits must be 0, 4, 7, or 14")
   require(Set(64, 128, 256).contains(axiDataBits), "axiDataBits must be 64, 128, or 256")
-  require(l1IBytes == 0 || Set(32768, 65536).contains(l1IBytes), "l1IBytes must be 0, 32768, or 65536")
+  require(Set(0, 4096, 16384, 32768, 65536).contains(l1IBytes),
+    "l1IBytes must be 0, 4096, 16384, 32768, or 65536")
   require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes), "l1DBytes must be 0, 4096, 32768, or 65536")
   require(l2CacheBytes == 0 || Set(8192, 65536, 131072, 262144, 524288).contains(l2CacheBytes),
     "l2CacheBytes must be 0, 8192, 65536, 131072, 262144, or 524288")
@@ -278,10 +283,14 @@ case class DitDahA3Parameter(
   def sqIdxBits: Int   = 32 - Integer.numberOfLeadingZeros(sqEntries - 1)
   def sqPtrBits: Int   = sqIdxBits + 1
   def mshrIdxBits: Int = 32 - Integer.numberOfLeadingZeros(l1DMshrEntries - 1)
+  val l1IWays: Int     = 4
   val l1DWays: Int     = 4
   val cacheLineBytes: Int = 64
+  def l1ISets: Int     = if l1IBytes == 0 then 0 else l1IBytes / (l1IWays * cacheLineBytes)
   def l1DSets: Int     = if l1DBytes == 0 then 0 else l1DBytes / (l1DWays * cacheLineBytes)
-  val ghrBits: Int     = 12
+  def ghrBits: Int     = if tageEntries <= 16 then 12 else 128
+  def lsuIqEntries: Int = if intIqEntries >= 16 then 24 else intIqEntries
+  def brIqEntries: Int  = if intIqEntries >= 16 then 48 else intIqEntries
   def axiIdBits: Int   = 2
   def isExternalChiRnf: Boolean  = chiInterconnect && (externalChiMode == "ExposeRnf" || externalChiMode == "Rnf")
   def isExternalChiPeer: Boolean = chiInterconnect && (externalChiMode == "ExposeCoherentPeer" || externalChiMode == "Peer")
@@ -309,9 +318,18 @@ case class DitDahA3Parameter(
 
   def validateRtl(): Unit =
     require(hartCount >= 1 && hartCount <= 16, "hartCount must be between 1 and 16")
+    require(robEntries <= 128, "robEntries must not exceed 128")
+    require(intPrfEntries <= 160, "intPrfEntries must not exceed 160")
+    require(fpPrfEntries <= 128, "fpPrfEntries must not exceed 128")
+    require(branchCheckpoints <= 32, "branchCheckpoints must not exceed 32")
+    require(btbEntries <= 1024 && tageEntries <= 1024, "btbEntries and tageEntries must not exceed 1024")
+    require(sqEntries <= 32, "sqEntries must not exceed 32")
+    require(l1DMshrEntries <= 8, "l1DMshrEntries must not exceed 8")
     require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must be 0, 39, or 48")
-    require(l1IBytes == 0 && l3CacheBytes == 0,
-      "Current RTL baseline supports uncached L1I/L3 only")
+    require(Set(0, 4096, 16384, 32768, 65536).contains(l1IBytes),
+      "l1IBytes must be 0, 4096, 16384, 32768, or 65536")
+    require(l3CacheBytes == 0,
+      "Current RTL baseline supports uncached L3 only")
     require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes),
       "l1DBytes must be 0, 4096, 32768, or 65536")
     require(!chiInterconnect || l1DBytes > 0, "chiInterconnect requires l1DBytes > 0")
@@ -346,11 +364,13 @@ object DitDahA3Parameter:
     lqEntries = 4,
     sqEntries = 4,
     l1DMshrEntries = 2,
+    l1IBytes = 4096,
     l1DBytes = 4096,
+    enableL1DPrefetch = false,
     virtualAddressBits = 48,
     l1ITlbEntries = 4,
     l1DTlbEntries = 4,
-    l2TlbEntries = 8,
+    l2TlbEntries = 16,
     asidBits = 4,
     vmidBits = 4,
     enableFormalLayers = true
@@ -421,6 +441,7 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "axiDataBits" -> writeJs(p.axiDataBits),
       "l1IBytes" -> writeJs(p.l1IBytes),
       "l1DBytes" -> writeJs(p.l1DBytes),
+      "enableL1DPrefetch" -> writeJs(p.enableL1DPrefetch),
       "l2CacheBytes" -> writeJs(p.l2CacheBytes),
       "l3CacheBytes" -> writeJs(p.l3CacheBytes),
       "chiInterconnect" -> writeJs(p.chiInterconnect),
@@ -513,6 +534,7 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         axiDataBits = get("axiDataBits", d.axiDataBits),
         l1IBytes = get("l1IBytes", d.l1IBytes),
         l1DBytes = get("l1DBytes", d.l1DBytes),
+        enableL1DPrefetch = get("enableL1DPrefetch", d.enableL1DPrefetch),
         l2CacheBytes = get("l2CacheBytes", d.l2CacheBytes),
         l3CacheBytes = get("l3CacheBytes", d.l3CacheBytes),
         chiInterconnect = get("chiInterconnect", d.chiInterconnect),

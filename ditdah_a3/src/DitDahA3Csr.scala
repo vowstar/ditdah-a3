@@ -465,8 +465,14 @@ object DitDahA3Csr
     }
 
     // Unprivileged read-only shadows: cycle (0xc00), time (0xc01), instret (0xc02).
-    val guestTime = (io.timeValue + htimedelta.getOrElse(0.U(64))).asBits.bits(63, 0).asUInt
-    val effTime   = virtualMode.?(guestTime, io.timeValue)
+    // Register timeValue, guestTime, and Sstc expiries to isolate external mtime and 64-bit arithmetic.
+    val timeValueReg = RegInit(0.U(64))
+    timeValueReg := io.timeValue
+    val guestTimeReg = Option.when(parameter.enableHypervisor)(RegInit(0.U(64)))
+    guestTimeReg.foreach { gt =>
+      gt := (timeValueReg + htimedelta.get).asBits.bits(63, 0).asUInt
+    }
+    val effTime = virtualMode.?(guestTimeReg.getOrElse(timeValueReg), timeValueReg)
     val shadowEn = (0 until 3).map { k =>
       val mAllow = (privilege === 3.U(2)) | mcounteren.asBits.bit(k)
       val sAllow = (privilege =/= 0.U(2)) | scounteren.map(_.asBits.bit(k)).getOrElse(true.B)
@@ -478,16 +484,14 @@ object DitDahA3Csr
     when(readAddr === 0xc02.U(12)) { readData := minstret; implementedLegal := shadowEn(2) }
 
     // Sstc: stimecmp (0x14d) and vstimecmp (0x24d).
-    val stimeExpired  = Wire(Bool())
-    val vstimeExpired = Wire(Bool())
-    stimeExpired  := false.B
-    vstimeExpired := false.B
+    val stimeExpiredReg  = Option.when(parameter.enableSupervisor)(RegInit(false.B))
+    val vstimeExpiredReg = Option.when(parameter.enableHypervisor)(RegInit(false.B))
 
     stimecmp.foreach { stc =>
       val stcAllow = (privilege === 3.U(2)) | ((privilege === 1.U(2)) & stce & mcounteren.asBits.bit(1))
       when(readAddr === 0x14d.U(12)) { readData := stc; implementedLegal := stcAllow }
       when(csrWriteEn & (writeAddr === 0x14d.U(12)) & stcAllow) { stc := io.writeData }
-      stimeExpired := stce & (io.timeValue >= stc)
+      stimeExpiredReg.get := stce & (timeValueReg >= stc)
     }
     vstimecmp.foreach { vstc =>
       val hostQual  = stce & mcounteren.asBits.bit(1)
@@ -495,8 +499,11 @@ object DitDahA3Csr
       val vstcAllow = virtualMode.?(guestQual, (privilege === 3.U(2)) | hostQual)
       when(readAddr === 0x24d.U(12)) { readData := vstc; implementedLegal := vstcAllow }
       when(csrWriteEn & (writeAddr === 0x24d.U(12)) & vstcAllow) { vstc := io.writeData }
-      vstimeExpired := stce & hstce.get & (guestTime >= vstc)
+      vstimeExpiredReg.get := stce & hstce.get & (guestTimeReg.get >= vstc)
     }
+
+    val stimeExpired: Referable[Bool]  = stimeExpiredReg.getOrElse(false.B)
+    val vstimeExpired: Referable[Bool] = vstimeExpiredReg.getOrElse(false.B)
 
     CounterBundle(stimeExpired, vstimeExpired, stce, hstce, effPbmte, effHpbmte, effMPmm, effSPmm, effHPmm, menvcfgFiom, senvcfgFiom, henvcfgFiom)
 

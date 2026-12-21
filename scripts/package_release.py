@@ -278,12 +278,14 @@ def validate_parameters(
         if params.get(width_key, 4) != 4:
             raise ValueError(f"Preset {preset} requires {width_key} == 4")
 
-    l1i = params.get("l1IBytes", 0)
+    l1i = params.get("l1IBytes", 32768)
     l1d = params.get("l1DBytes", 32768)
     l2 = params.get("l2CacheBytes", 0)
     l3 = params.get("l3CacheBytes", 0)
-    if l1i != 0 or l3 != 0:
-        raise ValueError(f"Preset {preset} requires l1IBytes == 0 and l3CacheBytes == 0")
+    if l1i not in (0, 4096, 16384, 32768, 65536):
+        raise ValueError(f"Preset {preset} l1IBytes must be 0, 4096, 16384, 32768, or 65536 (got {l1i})")
+    if l3 != 0:
+        raise ValueError(f"Preset {preset} requires l3CacheBytes == 0")
     if l1d not in (0, 4096, 32768, 65536):
         raise ValueError(f"Preset {preset} l1DBytes must be 0, 4096, 32768, or 65536 (got {l1d})")
     if l2 not in (0, 8192, 65536, 131072, 262144, 524288):
