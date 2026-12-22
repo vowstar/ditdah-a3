@@ -215,20 +215,25 @@ object DitDahA3ICache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, D
         wayValid(w) := valid(w)(s1Set) & !io.invalidate
       val matches  = ways.map[Referable[Bool]](w => wayValid(w) & (tags(w) === s1Tag))
       val anyMatch = matches.reduce(_ | _)
-      val hitWay   = Wire(UInt(2))
-      hitWay := 0.U(2)
-      for w <- ways do
-        when(matches(w)) { hitWay := w.U(2) }
+
+      // Tags of the ways in one set are unique, so matches is one-hot; encode it with one OR level.
+      val hitWay = Wire(UInt(2))
+      hitWay := ((matches(2) | matches(3)).asBits ## (matches(1) | matches(3)).asBits).asUInt
 
       val s1Hit  = s1Valid & !io.flush & !s1Uncached & anyMatch
       val s1Miss = s1Valid & !io.flush & (s1Uncached | !anyMatch)
 
-      val hitLine  = lines(hitWay).asBits
-      val hitChunk = Wire(Bits(128))
-      hitChunk := hitLine.bits(127, 0)
-      when(s1Chunk === 1.U(2)) { hitChunk := hitLine.bits(255, 128) }
-      when(s1Chunk === 2.U(2)) { hitChunk := hitLine.bits(383, 256) }
-      when(s1Chunk === 3.U(2)) { hitChunk := hitLine.bits(511, 384) }
+      // Each way's 128-bit chunk is pre-selected from the s1Chunk register in parallel with tag
+      // compare, then folded by the one-hot matches, so the tag SRAM only drives one OR-AND level.
+      val chunkLow  = s1Chunk.asBits.bit(0)
+      val chunkHigh = s1Chunk.asBits.bit(1)
+      val wayChunks = ways.map[Referable[Bits]] { w =>
+        val line = lines(w).asBits
+        val lo   = chunkLow.?(line.bits(255, 128), line.bits(127, 0))
+        val hi   = chunkLow.?(line.bits(511, 384), line.bits(383, 256))
+        chunkHigh.?(hi, lo)
+      }
+      val hitChunk = ways.map[Referable[Bits]](w => matches(w).?(wayChunks(w), 0.B(128))).reduce(_ | _)
 
       val metaSet    = inInstall ? (missSet, s1Set)
       val tree       = plru(metaSet).asBits

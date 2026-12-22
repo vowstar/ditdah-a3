@@ -291,22 +291,59 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     val store = Seq.tabulate(2)(i => replace(i, ftqRes(bruIdx(i))) & !(io.ftqCommitValid & hitsHead(i)))
     val fwd = Seq.tabulate(2)(i => replace(i, headRes) & hitsHead(i))
     val train = fwd(0).?(res0, fwd(1).?(res1, headRes))
-    bpu.io.updValid      := io.ftqCommitValid & !coreFlush & train.valid
-    bpu.io.updPc         := train.pc
-    bpu.io.updTaken      := train.taken
-    bpu.io.updTarget     := train.target
-    bpu.io.updIsCond     := train.isCond
-    bpu.io.updIsCall     := train.isCall
-    bpu.io.updIsRet      := train.isRet
-    bpu.io.updInsnLen2   := train.insnLen2
-    bpu.io.updMispred    := train.mispred
-    bpu.io.updMeta       :<= ftq.io.headEntry.meta
-    bpu.io.updPredOffset := ftq.io.headEntry.predOffset
-    bpu.io.updPredTarget := ftq.io.headEntry.predTarget
-    bpu.io.updGhr        := branchHistory(
-      ftq.io.headEntry.predGhr, ftq.io.headEntry.meta.priorNT,
-      train.pc.asBits.bits(3, 0).asUInt === ftq.io.headEntry.predOffset
-    )
+
+    // Register FTQ commit training to sever the ftq/head -> BPU combinational path.
+    val bpuUpdValidReg      = RegInit(false.B)
+    val bpuUpdPcReg         = RegInit(0.U(64))
+    val bpuUpdTakenReg      = RegInit(false.B)
+    val bpuUpdTargetReg     = RegInit(0.U(64))
+    val bpuUpdIsCondReg     = RegInit(false.B)
+    val bpuUpdIsCallReg     = RegInit(false.B)
+    val bpuUpdIsRetReg      = RegInit(false.B)
+    val bpuUpdInsnLen2Reg   = RegInit(false.B)
+    val bpuUpdMispredReg    = RegInit(false.B)
+    val bpuUpdMetaReg       = Reg(new DitDahA3BpuMeta)
+    val bpuUpdPredOffsetReg = RegInit(0.U(4))
+    val bpuUpdPredTargetReg = RegInit(0.U(64))
+    val bpuUpdGhrReg        = RegInit(0.U(parameter.ghrBits))
+
+    bpu.io.updValid      := bpuUpdValidReg & !coreFlush
+    bpu.io.updPc         := bpuUpdPcReg
+    bpu.io.updTaken      := bpuUpdTakenReg
+    bpu.io.updTarget     := bpuUpdTargetReg
+    bpu.io.updIsCond     := bpuUpdIsCondReg
+    bpu.io.updIsCall     := bpuUpdIsCallReg
+    bpu.io.updIsRet      := bpuUpdIsRetReg
+    bpu.io.updInsnLen2   := bpuUpdInsnLen2Reg
+    bpu.io.updMispred    := bpuUpdMispredReg
+    bpu.io.updMeta       :<= bpuUpdMetaReg
+    bpu.io.updPredOffset := bpuUpdPredOffsetReg
+    bpu.io.updPredTarget := bpuUpdPredTargetReg
+    bpu.io.updGhr        := bpuUpdGhrReg
+
+    val bpuUpdFire = io.ftqCommitValid & !coreFlush & train.valid
+    when(io.reset.asBool | coreFlush) {
+      bpuUpdValidReg := false.B
+    }.otherwise {
+      bpuUpdValidReg := bpuUpdFire
+      when(bpuUpdFire) {
+        bpuUpdPcReg         := train.pc
+        bpuUpdTakenReg      := train.taken
+        bpuUpdTargetReg     := train.target
+        bpuUpdIsCondReg     := train.isCond
+        bpuUpdIsCallReg     := train.isCall
+        bpuUpdIsRetReg      := train.isRet
+        bpuUpdInsnLen2Reg   := train.insnLen2
+        bpuUpdMispredReg    := train.mispred
+        bpuUpdMetaReg       :<= ftq.io.headEntry.meta
+        bpuUpdPredOffsetReg := ftq.io.headEntry.predOffset
+        bpuUpdPredTargetReg := ftq.io.headEntry.predTarget
+        bpuUpdGhrReg        := branchHistory(
+          ftq.io.headEntry.predGhr, ftq.io.headEntry.meta.priorNT,
+          train.pc.asBits.bits(3, 0).asUInt === ftq.io.headEntry.predOffset
+        )
+      }
+    }
 
     // Fast 1-cycle speculative GHR/RAS/loop recovery on branch misprediction.
     bpu.io.brRestore         := io.branchSquash
@@ -332,16 +369,22 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     when(io.reset.asBool | coreFlush) {
       for i <- 0 until parameter.ftqEntries do ftqRes(i).valid := false.B
     }.otherwise {
-      for i <- 0 until 2 do
-        when(store(i)) {
-          ftqRes(bruIdx(i)) :<= io.bruRes(i)
+      for row <- 0 until parameter.ftqEntries do
+        val rowIdx = row.U(ftqIdxB)
+        val wr0    = store(0) & (bruIdx(0) === rowIdx)
+        val wr1    = store(1) & (bruIdx(1) === rowIdx)
+        val clear  = (io.ftqCommitValid & (rowIdx === headIdx)) | (ftq.io.enqFire & (rowIdx === enqIdx))
+        when(clear) {
+          ftqRes(row).valid := false.B
+        }.otherwise {
+          when(wr0) {
+            ftqRes(row) :<= io.bruRes(0)
+          }.otherwise {
+            when(wr1) {
+              ftqRes(row) :<= io.bruRes(1)
+            }
+          }
         }
-      when(io.ftqCommitValid) {
-        ftqRes(headIdx).valid := false.B
-      }
-      when(ftq.io.enqFire) {
-        ftqRes(enqIdx).valid := false.B
-      }
     }
 
     // The scanner consumes at most two adjacent lines per cycle.
@@ -641,10 +684,12 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     val fifoFree        = (8.U(4) - fifoCount).asBits.bits(3, 0).asUInt
     val preDecCount4    = (0.B(1) ## preDecCount.asBits).asUInt
     val fifoCanAccept   = fifoFree >= preDecCount4
-    val preDecFire      = preDecValid & fifoCanAccept & !redirect
-    val preDecCanAccept = !preDecValid | fifoCanAccept
-    val flbScanFire     = flbHasWork & preDecCanAccept & !redirect & !feRedirectReg & !straddleUnblockReg &
+    val preDecReady      = preDecValid & fifoCanAccept
+    val preDecFire       = preDecReady & !redirect
+    val preDecCanAccept  = !preDecValid | fifoCanAccept
+    val flbScanPayloadEn = flbHasWork & preDecCanAccept & !feRedirectReg & !straddleUnblockReg &
       (headEntry.itlbFault | (scanCount =/= 0.U(3)))
+    val flbScanFire      = flbScanPayloadEn & !redirect
     val flbPop1         = flbScanFire & (headEntry.itlbFault | (scanHeadDone & !scanNextDone))
     val flbPop2         = flbScanFire & !headEntry.itlbFault & scanNextDone
     val flbPopAny       = flbPop1 | flbPop2
@@ -787,7 +832,7 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     // F4 -> 8-entry compacting Decoded Uop FIFO updates.
     val popCnt4       = io.dispFire.?((0.B(1) ## outDispCount.asBits).asUInt, 0.U(4))
     val remain        = (fifoCount - popCnt4).asBits.bits(3, 0).asUInt
-    val pushCnt4      = preDecFire.?(preDecCount4, 0.U(4))
+    val pushCnt4      = preDecReady.?(preDecCount4, 0.U(4))
     val nextFifoCount = (remain + pushCnt4).asBits.bits(3, 0).asUInt
 
     def pickF4(idx: Referable[UInt])(using Block): Referable[DecodedUop] =
@@ -798,29 +843,32 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
 
     when(!redirect) {
       fifoCount := nextFifoCount
-      for k <- 0 until 8 do
-        val inPush  = preDecFire & (k.U(4) >= remain) & (k.U(4) < nextFifoCount)
-        val wrOff   = (k.U(4) - remain).asBits.bits(1, 0).asUInt
-        val shifted = Wire(new DecodedUop(ftqPtrB))
-        shifted :<= fifo(k)
-        if k + 1 < 8 then when(outDispCount === 1.U(3)) { shifted :<= fifo(k + 1) }
-        if k + 2 < 8 then when(outDispCount === 2.U(3)) { shifted :<= fifo(k + 2) }
-        if k + 3 < 8 then when(outDispCount === 3.U(3)) { shifted :<= fifo(k + 3) }
-        if k + 4 < 8 then when(outDispCount === 4.U(3)) { shifted :<= fifo(k + 4) }
-        when(inPush) {
-          fifo(k) :<= pickF4(wrOff)
-        }.otherwise {
-          when(io.dispFire) {
-            fifo(k) :<= shifted
-          }
-        }
     }
+    // Payload FFs update without redirect gating; redirect clears fifoCount to 0 so stale slots are never read.
+    for k <- 0 until 8 do
+      val inPush  = preDecReady & (k.U(4) >= remain) & (k.U(4) < nextFifoCount)
+      val wrOff   = (k.U(4) - remain).asBits.bits(1, 0).asUInt
+      val shifted = Wire(new DecodedUop(ftqPtrB))
+      shifted :<= fifo(k)
+      if k + 1 < 8 then when(outDispCount === 1.U(3)) { shifted :<= fifo(k + 1) }
+      if k + 2 < 8 then when(outDispCount === 2.U(3)) { shifted :<= fifo(k + 2) }
+      if k + 3 < 8 then when(outDispCount === 3.U(3)) { shifted :<= fifo(k + 3) }
+      if k + 4 < 8 then when(outDispCount === 4.U(3)) { shifted :<= fifo(k + 4) }
+      when(inPush) {
+        fifo(k) :<= pickF4(wrOff)
+      }.otherwise {
+        when(io.dispFire) {
+          fifo(k) :<= shifted
+        }
+      }
 
-    // F3 -> F4 pre-decode pipeline register updates.
+    // F3 -> F4 pre-decode pipeline register updates (redirect clears preDecValid only, keeping payload CEs fanout-free).
     when(preDecFire) { preDecValid := false.B }
     when(flbScanFire) {
       preDecValid := true.B
       preDecCount := outCount
+    }
+    when(flbScanPayloadEn) {
       for s <- 0 until 4 do preDecSlots(s) :<= outPreDec(s)
     }
 

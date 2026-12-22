@@ -142,9 +142,9 @@ object DitDahA3Bpu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val uValid       = Reg(Vec(microEntries, Bool()))
     val uTags        = Reg(Vec(microEntries, UInt(16)))
     val uBtb         = Seq.fill(2)(Reg(Vec(microEntries, new DitDahA3MicroBranch)))
-    val uFarHigh     = Seq.fill(2)(Reg(Vec(4, UInt(48))))
+    val uFarHigh     = Seq.fill(2)(Reg(Vec(8, UInt(48))))
     val uVictim      = RegInit(0.U(microIdxBits))
-    val uPhtRows     = if parameter.btbEntries >= 64 then 256 else 4
+    val uPhtRows     = if parameter.btbEntries >= 64 then 512 else 4
     val uPhtRowBits  = Integer.numberOfTrailingZeros(uPhtRows)
     val uPht         = Seq.fill(2)(Reg(Vec(uPhtRows, UInt(2))))
     val btbValid0    = Reg(Vec(btbSets, Bool()))
@@ -308,7 +308,7 @@ object DitDahA3Bpu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val s1Set     = pc.bits(btbSetBits + 3, 4).asUInt
     val s1Off     = pc.bits(3, 0).asUInt
 
-    // The first branch uses PC[10:2] XOR GHR[8:0]. The second uses the other bank of the same row.
+    // The first branch indexes via PC XOR GHR; the second uses the opposite bank of the same row.
     val uPhtIdx   = reqPc.bits(uPhtRowBits + 2, 2) ^ ghr.asBits.bits(uPhtRowBits, 0)
     val uPhtRow   = uPhtIdx.bits(uPhtRowBits - 1, 0).asUInt
     val uPhtBank  = uPhtIdx.bit(uPhtRowBits)
@@ -345,7 +345,7 @@ object DitDahA3Bpu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val uTaken   = uHit & uPick1.?(uDir1, uDir0)
 
     // Nearby targets reuse the fetch region. S1 checks the full address on a far-region alias.
-    val uRegionIdx = reqTag.asBits.bits(1, 0).asUInt
+    val uRegionIdx = reqTag.asBits.bits(2, 0).asUInt
     val uFar       = uPick1 ? (uFarHigh(1)(uRegionIdx), uFarHigh(0)(uRegionIdx))
     val uHigh      = uEntry.far ? (uFar.asBits, reqPc.bits(63, 16))
     val uBtbTarget = (uHigh ## uEntry.targetLo.asBits).asUInt
@@ -450,7 +450,19 @@ object DitDahA3Bpu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val predAlt    = firstMatch ? (meta.firstAltPred, meta.altPred)
     val diffAlt    = firstMatch.?(meta.firstProvPred, meta.provPred) ^ predAlt
     val initCtr    = io.updTaken ? (4.U(3), 3.U(3))
-    val doDecay    = trainCond & (uDecayCnt === 2047.U(11))
+    // Walking 1-row scrubber: decays one row per table per step while preserving the 1/2048 rate.
+    require(taggedIdxB <= 11, s"uDecayCnt scrubber requires taggedIdxB <= 11, got $taggedIdxB")
+    val decayScrub = taggedIdxB > 0 && taggedIdxB < 11
+    val (doDecay, decayRow): (Referable[Bool], Referable[UInt]) =
+      if decayScrub then
+        val decaySubBits = 11 - taggedIdxB
+        val rowSel  = uDecayCnt.asBits.bits(10, decaySubBits).asUInt
+        val rowStep = uDecayCnt.asBits.bits(decaySubBits - 1, 0).asUInt === ((1 << decaySubBits) - 1).U(decaySubBits)
+        (trainCond & rowStep, rowSel)
+      else if taggedIdxB == 11 then
+        (trainCond, uDecayCnt)
+      else
+        (trainCond & (uDecayCnt === 2047.U(11)), 0.U(1))
     val updKeys    = tageKeys(updTag, io.updGhr)
     val updIdx     = updKeys.map(_.idx)
     val updCtr     = tables.map(i => updSecond.?(tageCtr(1)(i)(updIdx(i)), tageCtr(0)(i)(updIdx(i))))
@@ -472,17 +484,53 @@ object DitDahA3Bpu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       wantAlloc & eligible(i) & !shorterFree
     }
 
+    // Latch the TAGE array write command; the arrays update one cycle after the decision.
+    val t1bDoDecay   = RegInit(false.B)
+    val t1bDecayRow  = RegInit(0.U(math.max(1, taggedIdxB)))
+    val t1bSecond    = RegInit(false.B)
+    val t1bTaken     = RegInit(false.B)
+    val t1bDiffAlt   = RegInit(false.B)
+    val t1bProvWrong = RegInit(false.B)
+    val t1bInitCtr   = RegInit(3.U(3))
+    val t1bIdx       = tables.map(_ => RegInit(0.U(math.max(1, taggedIdxB))))
+    val t1bTagOff    = tables.map(_ => RegInit(0.U(tageTagBits)))
+    val t1bAlloc     = tables.map(_ => RegInit(false.B))
+    val t1bUpdate    = tables.map(_ => RegInit(false.B))
+    val t1bDecUseful = tables.map(_ => RegInit(false.B))
+    t1bDecayRow := decayRow
+    t1bSecond   := updSecond
+    t1bTaken    := io.updTaken
+    t1bDiffAlt  := diffAlt
+    t1bProvWrong := provWrong
+    t1bInitCtr  := initCtr
+    for i <- tables do
+      t1bIdx(i)    := updIdx(i)
+      t1bTagOff(i) := offsetTag(updKeys(i).tag, updOff3)
+    when(io.reset.asBool) {
+      t1bDoDecay := false.B
+      for i <- tables do
+        t1bAlloc(i)     := false.B
+        t1bUpdate(i)    := false.B
+        t1bDecUseful(i) := false.B
+    }.otherwise {
+      t1bDoDecay := doDecay
+      for i <- tables do
+        t1bAlloc(i)     := allocate(i)
+        t1bUpdate(i)    := trainCond & isProvider(i)
+        t1bDecUseful(i) := wantAlloc & longer(i) & !anyFree
+    }
+
     // Independent tag banks let each history read and allocate without a masked write.
     val tageData = banks.map { slot =>
-      val selected = if slot == 0 then !updSecond else updSecond
+      val selected = if slot == 0 then !t1bSecond else t1bSecond
       tables.map { i =>
-        val idx    = updIdx(i)
+        val idx    = t1bIdx(i)
         val valid  = tageValid(slot)(i)
         val useful = tageUseful(slot)(i)
         val ctr    = tageCtr(slot)(i)
-        val alloc     = selected & allocate(i)
-        val update    = trainCond & selected & isProvider(i)
-        val decUseful = selected & wantAlloc & longer(i) & !anyFree
+        val alloc     = selected & t1bAlloc(i)
+        val update    = selected & t1bUpdate(i)
+        val decUseful = selected & t1bDecUseful(i)
         when(io.reset.asBool) {
           for row <- 0 until taggedEntries do
             valid(row)  := false.B
@@ -490,21 +538,22 @@ object DitDahA3Bpu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         }.otherwise {
           for row <- 0 until taggedEntries do
             val hitRow = idx === row.U(taggedIdxB)
+            val decayCond = if taggedIdxB > 0 then (t1bDoDecay & (t1bDecayRow === row.U(taggedIdxB))) else t1bDoDecay
             when(alloc & hitRow) {
               valid(row)  := true.B
               useful(row) := 0.U(2)
-              ctr(row)    := initCtr
+              ctr(row)    := t1bInitCtr
             }.otherwise {
               when(update & hitRow) {
-                ctr(row) := satStep(ctr(row), io.updTaken, 3)
+                ctr(row) := satStep(ctr(row), t1bTaken, 3)
               }
               when(decUseful & hitRow) {
                 useful(row) := satStep(useful(row), false.B, 2)
               }.otherwise {
-                when(update & diffAlt & hitRow) {
-                  useful(row) := satStep(useful(row), !provWrong, 2)
+                when(update & t1bDiffAlt & hitRow) {
+                  useful(row) := satStep(useful(row), !t1bProvWrong, 2)
                 }.otherwise {
-                  when(doDecay) {
+                  when(decayCond) {
                     useful(row) := (0.B(1) ## useful(row).asBits.bit(1).asBits).asUInt
                   }
                 }
@@ -513,7 +562,7 @@ object DitDahA3Bpu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         }
         readPayload(
           s"bpuTage_t${slot * numTables + i}", taggedEntries, tageTagBits, useDeepTage,
-          s0Keys(slot)(i).idx, idx, offsetTag(updKeys(i).tag, updOff3), alloc
+          s0Keys(slot)(i).idx, idx, t1bTagOff(i), alloc
         )
       }
     }
@@ -758,7 +807,7 @@ object DitDahA3Bpu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       val far       = tgt.bits(63, 16) =/= pc.bits(63, 16)
       val install   = valid & (src.tag === s1Tag)
       when(btbHit) {
-        when(install & far) { uFarHigh(way)(s1Tag.asBits.bits(1, 0).asUInt) := tgt.bits(63, 16).asUInt }
+        when(install & far) { uFarHigh(way)(s1Tag.asBits.bits(2, 0).asUInt) := tgt.bits(63, 16).asUInt }
         for row <- 0 until microEntries do
           val b    = uBtb(way)(row)
           val same = uPresent & b.valid & (b.off3 === off3) & (b.isCond === src.isCond)

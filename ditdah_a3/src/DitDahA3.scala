@@ -1286,6 +1286,15 @@ private object DitDahA3CoreWiring:
     val pendingReg        = RegInit(false.B)
     val wroteMinstretReg  = RegInit(false.B)
     val execPrivReg       = RegInit(3.U(2))
+    // Two-cycle CSR execute stage: latch read/legal/writeData so CSR write ports are flop-driven.
+    val csrStageValidReg  = RegInit(false.B)
+    val csrStageAddrReg   = RegInit(0.U(12))
+    val csrStageOldReg    = RegInit(0.U(64))
+    val csrStageNewReg    = RegInit(0.U(64))
+    val csrStageWrReg     = RegInit(false.B)
+    val csrStageTrapReg   = RegInit(false.B)
+    val csrStageVirtReg   = RegInit(false.B)
+    val csrStagePrivReg   = RegInit(3.U(2))
     val rdy1              = !headSys.usesRs1 | prfReady(headSys.prs1)
     val rdy2              = !headSys.usesRs2 | prfReady(headSys.prs2)
     val wfiOkEarly        = (csrIo.privilege === 3.U(2)) | (!csrIo.tw & !(csrIo.virtualMode & csrIo.vtw))
@@ -1327,13 +1336,13 @@ private object DitDahA3CoreWiring:
     csrIo.retireFflags  := retFflags
 
     csrIo.readAddress  := debugCsrEn.?(debugCsrAddr, csrAddr)
-    csrIo.writeAddress := debugCsrEn.?(debugCsrAddr, csrAddr)
+    csrIo.writeAddress := debugCsrEn.?(debugCsrAddr, csrStageAddrReg)
     val oldCsrData = csrIo.readData
     val newCsrData = Wire(UInt(64))
     newCsrData := csrSrc
     when(csrOp === 2.B(2)) { newCsrData := (oldCsrData.asBits | csrSrc.asBits).asUInt }
     when(csrOp === 3.B(2)) { newCsrData := (oldCsrData.asBits & (csrSrc.asBits ^ BigInt("ffffffffffffffff", 16).B(64))).asUInt }
-    csrIo.writeData := debugCsrEn.?(debugCsrWdata, newCsrData)
+    csrIo.writeData := debugCsrEn.?(debugCsrWdata, csrStageNewReg)
 
     val csrOk   = csrWrIntent.?(csrIo.writeLegal, csrIo.legal)
     val mretOk  = csrIo.mretLegal
@@ -1370,6 +1379,27 @@ private object DitDahA3CoreWiring:
       ))
     )
 
+    val csrStageAbort = coreFlush | irqTake | rnmiTake | debugHalted
+    val csrStageStart = canExec & headSys.isCsr & !csrStageValidReg
+    val csrStageFire  = csrStageValidReg & !csrStageAbort
+    val nonCsrExec    = canExec & !headSys.isCsr & !csrStageValidReg
+    val sysFire       = nonCsrExec | csrStageFire
+
+    when(csrStageAbort) {
+      csrStageValidReg := false.B
+    }.otherwise {
+      csrStageValidReg := csrStageStart
+      when(csrStageStart) {
+        csrStageAddrReg := csrAddr
+        csrStageOldReg  := oldCsrData
+        csrStageNewReg  := newCsrData
+        csrStageWrReg   := csrWrIntent & csrOk
+        csrStageTrapReg := !csrOk
+        csrStageVirtReg := csrIo.virtualMode & csrIo.guestTvmTrap
+        csrStagePrivReg := csrIo.privilege
+      }
+    }
+
     // Register TLB maintenance one cycle so ROB/CSR -> MMU maintenance is never combinational;
     // the SFENCE retires with sysFlush on the same cycle mmuMaintReg fires.
     val maintValidReg    = RegInit(false.B)
@@ -1380,7 +1410,7 @@ private object DitDahA3CoreWiring:
     val maintVaddrReg    = RegInit(0.U(64))
     val maintAsidReg     = RegInit(0.U(16))
     val maintVmidReg     = RegInit(0.U(14))
-    val fireMaint        = canExec & headSys.isSfence & sfenceOk & !isSvinvalBar
+    val fireMaint        = nonCsrExec & headSys.isSfence & sfenceOk & !isSvinvalBar
     maintValidReg := fireMaint
     when(fireMaint) {
       maintIsGuestReg  := isHfenceG
@@ -1400,12 +1430,12 @@ private object DitDahA3CoreWiring:
     mmuMaint.asid     := maintAsidReg
     mmuMaint.vmid     := maintVmidReg
 
-    val doCsrWrite = canExec & headSys.isCsr & csrWrIntent & csrOk
+    val doCsrWrite = csrStageFire & csrStageWrReg
     csrIo.write := debugCsrEn.?(debugCsrWr & csrIo.writeLegal, doCsrWrite)
-    csrIo.mret  := canExec & headSys.isMret & mretOk
-    csrIo.sret  := canExec & headSys.isSret & sretOk
-    csrIo.mnret.foreach(_ := canExec & headSys.isMnret & mnretOk)
-    csrIo.dret.foreach(_ := debugResume | (canExec & headSys.isDret & dretOk))
+    csrIo.mret  := nonCsrExec & headSys.isMret & mretOk
+    csrIo.sret  := nonCsrExec & headSys.isSret & sretOk
+    csrIo.mnret.foreach(_ := nonCsrExec & headSys.isMnret & mnretOk)
+    csrIo.dret.foreach(_ := debugResume | (nonCsrExec & headSys.isDret & dretOk))
     csrIo.rnmiTrap.foreach(_ := rnmiTake)
 
     // Trap / asynchronous interrupt entry into CSR on retire.
@@ -1419,20 +1449,23 @@ private object DitDahA3CoreWiring:
       pendingReg       := false.B
       wroteMinstretReg := false.B
     }.otherwise {
-      when(canExec) {
+      when(sysFire) {
         pendingReg       := true.B
-        wroteMinstretReg := doCsrWrite & (csrAddr === 0xb02.U(12))
-        execPrivReg      := csrIo.privilege
+        wroteMinstretReg := doCsrWrite & (csrStageAddrReg === 0xb02.U(12))
+        execPrivReg      := csrStageFire.?(csrStagePrivReg, csrIo.privilege)
       }
     }
 
     val out = Wire(new SysExecOut)
-    out.fire        := canExec
-    out.trap        := sysTrap
-    out.cause       := isVirtTrap.?(DitDahA3Op.CauseVirtualInsn.U(6), DitDahA3Op.CauseIllegalInsn.U(6))
+    out.fire        := sysFire
+    out.trap        := csrStageFire.?(csrStageTrapReg, sysTrap)
+    out.cause       := csrStageFire.?(
+      csrStageVirtReg.?(DitDahA3Op.CauseVirtualInsn.U(6), DitDahA3Op.CauseIllegalInsn.U(6)),
+      isVirtTrap.?(DitDahA3Op.CauseVirtualInsn.U(6), DitDahA3Op.CauseIllegalInsn.U(6))
+    )
     out.tval        := (0.B(32) ## headSys.insn.asBits).asUInt
-    out.rdVal       := oldCsrData
-    out.hasNpc      := !sysTrap & (headSys.isMret | headSys.isSret | headSys.isMnret | headSys.isDret)
+    out.rdVal       := csrStageFire.?(csrStageOldReg, oldCsrData)
+    out.hasNpc      := !csrStageFire & !sysTrap & (headSys.isMret | headSys.isSret | headSys.isMnret | headSys.isDret)
     out.nextPc      := headSys.isMnret.?(csrIo.mnretTargetPc.getOrElse(0.U(64)),
       headSys.isDret.?(csrIo.dpc.getOrElse(0.U(64)), csrIo.retTargetPc))
     out.pending     := pendingReg
