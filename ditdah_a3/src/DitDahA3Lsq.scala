@@ -175,22 +175,30 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     res
 
   // Read the four possible heads in parallel, then match the longest in-order retire subsequence.
+  // Returns (headNext, retireGe(0..3), headTags(0..3)) so callers reuse prefix bits and head tags
+  // without reconstructing delta or waiting on headNext before scanning the queue tail.
   private def retireQueue(
     io: Interface[DitDahA3LsqIO],
     head: Referable[UInt],
     used: Referable[UInt],
     tags: Seq[Referable[UInt]],
-    idxBits: Int
-  )(using Arena, Context, Block, InstanceContext): Referable[UInt] =
+    idxBits: Int,
+    rpb: Int
+  )(using Arena, Context, Block, InstanceContext): (Referable[UInt], Seq[Referable[Bool]], Seq[Referable[UInt]]) =
     val ptrBits = idxBits + 1
-    val retire = (0 until 4).map { i =>
-      tags.map[Referable[Bool]](tag => io.retireValid(i) & (tag === io.retireRobPtr(i)))
+    def orBits(xs: Seq[Referable[Bits]])(using Block): Referable[Bits] =
+      if xs.size == 1 then xs.head
+      else
+        val mid = xs.size / 2
+        orBits(xs.take(mid)) | orBits(xs.drop(mid))
+    val headTags = Seq.tabulate(4) { offset =>
+      val idx = (head + offset.U(ptrBits)).asBits.bits(idxBits - 1, 0).asUInt
+      orBits(tags.zipWithIndex.map((t, e) => (idx === e.U(idxBits)).?(t.asBits, 0.B(rpb)))).asUInt
     }
     val matches = Seq.tabulate(4) { offset =>
-      val idx = (head + offset.U(ptrBits)).asBits.bits(idxBits - 1, 0).asUInt
       Seq.tabulate(4) { lane =>
         if lane < offset then (false.B: Referable[Bool])
-        else DitDahA3Rename.balancedOr(tags.indices.map(e => (idx === e.U(idxBits)) & retire(lane)(e)))
+        else io.retireValid(lane) & (headTags(offset) === io.retireRobPtr(lane))
       }
     }
     val prefix = (1 to 4).map { n =>
@@ -199,10 +207,12 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       }.toSeq
       (used >= n.U(ptrBits)) & DitDahA3Rename.balancedOr(paths)
     }
+    val noRet    = io.trapFlush | io.retireTrap
+    val retireGe = prefix.map(p => !noRet & p)
     val odd = (prefix(0) & !prefix(1)) | (prefix(2) & !prefix(3))
     val delta = prefix(3).asBits ## (prefix(1) & !prefix(3)).asBits ## odd.asBits
     val advanced = (head + zeroExt(delta.asUInt, 3, ptrBits)).asBits.bits(ptrBits - 1, 0).asUInt
-    (io.trapFlush | io.retireTrap).?(head, advanced)
+    (noRet.?(head, advanced), retireGe, headTags)
 
   def architecture(parameter: DitDahA3Parameter) =
     val io = summon[Interface[DitDahA3LsqIO]]
@@ -246,6 +256,18 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val lqInFlight  = Seq.fill(lqN)(RegInit(false.B))
     val lqKilled    = Seq.fill(lqN)(RegInit(false.B))
     val lqForceP0   = Seq.fill(lqN)(RegInit(false.B))
+    // Pure-FF live bitmap: replaces the per-entry subtract/compare from lqHead_reg.
+    // Maintained to be bit-identical to ((e - lqHeadIdx) mod lqN) < lqUsed (formally proven).
+    val lqValidReg  = Seq.fill(lqN)(RegInit(false.B))
+    // Pure-FF committed/speculative store live bitmaps.
+    // Maintained to be bit-identical to the pointer-derived ranges (formally proven).
+    val sqCommValidReg = Seq.fill(sqN)(RegInit(false.B))
+    val sqSpecValidReg = Seq.fill(sqN)(RegInit(false.B))
+    // Incremental per-load dependency on the youngest live older overlapping SQ entry.
+    // Replaces the lqN x sqN combinational CAM with O(1) register lookup (exact: SQ drains oldest-first).
+    val lqDepValid  = Seq.fill(lqN)(RegInit(false.B))
+    val lqDepSqIdx  = Seq.fill(lqN)(RegInit(0.U(sqIdxB)))
+    val lqDepFull   = Seq.fill(lqN)(RegInit(false.B))
 
     // Store Queue state (sqHead <= sqCommit <= sqTail modulo 2*sqN).
     val sqHead   = RegInit(0.U(sqPtrB))
@@ -300,21 +322,6 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         val (rv, r) = pickFirst(xs.drop(mid))(mux)
         (lv | rv, mux(lv, l, r))
 
-    def pickFirstTwo[T](
-      xs: Seq[(Referable[Bool], T)],
-      zero: T
-    )(mux: (Referable[Bool], T, T) => T)(using Block): (Referable[Bool], T, Referable[Bool], T) =
-      if xs.size == 1 then (xs.head._1, xs.head._2, false.B, zero)
-      else
-        val mid = xs.size / 2
-        val (lv1, l1, lv2, l2) = pickFirstTwo(xs.take(mid), zero)(mux)
-        val (rv1, r1, rv2, r2) = pickFirstTwo(xs.drop(mid), zero)(mux)
-        val v1 = lv1 | rv1
-        val d1 = mux(lv1, l1, r1)
-        val v2 = lv2 | rv2 | (lv1 & rv1)
-        val d2 = mux(lv2, l2, mux(lv1, r1, r2))
-        (v1, d1, v2, d2)
-
     def pickLast[T](xs: Seq[(Referable[Bool], T)])(mux: (Referable[Bool], T, T) => T)(using Block): (Referable[Bool], T) =
       if xs.size == 1 then xs.head
       else
@@ -323,41 +330,21 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         val (rv, r) = pickLast(xs.drop(mid))(mux)
         (lv | rv, mux(rv, r, l))
 
-    def circPickFirst[T](
-      headIdx: Referable[UInt],
-      idxW: Int,
+    def circPickFirstByMask[T](
+      geMask: Seq[Referable[Bool]],
       xs: Seq[(Referable[Bool], T)]
     )(mux: (Referable[Bool], T, T) => T)(using Block): (Referable[Bool], T) =
-      val (hiV, hiD) = pickFirst(xs.zipWithIndex.map { case ((v, d), i) => (v & (i.U(idxW) >= headIdx), d) })(mux)
-      val (loV, loD) = pickFirst(xs.zipWithIndex.map { case ((v, d), i) => (v & (i.U(idxW) < headIdx), d) })(mux)
+      val (hiV, hiD) = pickFirst(xs.zipWithIndex.map { case ((v, d), i) => (v & geMask(i), d) })(mux)
+      val (loV, loD) = pickFirst(xs.zipWithIndex.map { case ((v, d), i) => (v & !geMask(i), d) })(mux)
       (hiV | loV, mux(hiV, hiD, loD))
 
-    def circPickLast[T](
-      headIdx: Referable[UInt],
-      idxW: Int,
+    def circPickLastByMask[T](
+      geMask: Seq[Referable[Bool]],
       xs: Seq[(Referable[Bool], T)]
     )(mux: (Referable[Bool], T, T) => T)(using Block): (Referable[Bool], T) =
-      val (loV, loD) = pickLast(xs.zipWithIndex.map { case ((v, d), i) => (v & (i.U(idxW) < headIdx), d) })(mux)
-      val (hiV, hiD) = pickLast(xs.zipWithIndex.map { case ((v, d), i) => (v & (i.U(idxW) >= headIdx), d) })(mux)
+      val (loV, loD) = pickLast(xs.zipWithIndex.map { case ((v, d), i) => (v & !geMask(i), d) })(mux)
+      val (hiV, hiD) = pickLast(xs.zipWithIndex.map { case ((v, d), i) => (v & geMask(i), d) })(mux)
       (loV | hiV, mux(loV, loD, hiD))
-
-    def circPickFirstTwo[T](
-      headIdx: Referable[UInt],
-      idxW: Int,
-      xs: Seq[(Referable[Bool], T)],
-      zero: T
-    )(mux: (Referable[Bool], T, T) => T)(using Block): (Referable[Bool], T, Referable[Bool], T) =
-      val (hiV0, hiD0, hiV1, hiD1) = pickFirstTwo(
-        xs.zipWithIndex.map { case ((v, d), i) => (v & (i.U(idxW) >= headIdx), d) }, zero
-      )(mux)
-      val (loV0, loD0, loV1, loD1) = pickFirstTwo(
-        xs.zipWithIndex.map { case ((v, d), i) => (v & (i.U(idxW) < headIdx), d) }, zero
-      )(mux)
-      val v0 = hiV0 | loV0
-      val d0 = mux(hiV0, hiD0, loD0)
-      val v1 = hiV1 | loV1 | (hiV0 & loV0)
-      val d1 = mux(hiV1, hiD1, mux(hiV0, loD0, loD1))
-      (v0, d0, v1, d1)
 
     def robAge(ptr: Referable[UInt])(using Block): Referable[UInt] =
       (ptr - io.robHead).asBits.bits(rpb - 1, 0).asUInt
@@ -368,41 +355,45 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val lqHeadIdx = lqHead.asBits.bits(lqIdxB - 1, 0).asUInt
 
     val sqUsed      = (sqTail - sqHead).asBits.bits(sqPtrB - 1, 0).asUInt
-    val sqCommitted = (sqCommit - sqHead).asBits.bits(sqPtrB - 1, 0).asUInt
     val sqSpecCount = (sqTail - sqCommit).asBits.bits(sqPtrB - 1, 0).asUInt
     val sqFree      = (sqN.U(sqPtrB) - sqUsed).asBits.bits(sqPtrB - 1, 0).asUInt
     val sqHeadIdx   = sqHead.asBits.bits(sqIdxB - 1, 0).asUInt
     val sqCommitIdx = sqCommit.asBits.bits(sqIdxB - 1, 0).asUInt
+    // Shared circular split masks computed once per head pointer instead of per tree.
+    val lqGeHead = Seq.tabulate(lqN)(e => e.U(lqIdxB) >= lqHeadIdx)
+    val sqGeHead = Seq.tabulate(sqN)(s => s.U(sqIdxB) >= sqHeadIdx)
+    // FIFO rank of a live SQ entry: oldest (== sqHead) is 0, youngest (== sqTail - 1) is sqUsed - 1.
+    def sqPos(idx: Referable[UInt])(using Block): Referable[UInt] =
+      (idx - sqHeadIdx).asBits.bits(sqIdxB - 1, 0).asUInt
 
-    val lqLive = Seq.tabulate(lqN) { e =>
-      val dist = (e.U(lqIdxB) - lqHeadIdx).asBits.bits(lqIdxB - 1, 0).asUInt
-      (0.B(1) ## dist.asBits).asUInt < lqUsed
-    }
-    val sqSpecLive = Seq.tabulate(sqN) { s =>
-      val dist = (s.U(sqIdxB) - sqCommitIdx).asBits.bits(sqIdxB - 1, 0).asUInt
-      (0.B(1) ## dist.asBits).asUInt < sqSpecCount
-    }
+    // Live masks now read 0-level pure FF bitmaps (maintained in the LQ/SQ update loops).
+    val lqLive = lqValidReg.map[Referable[Bool]](v => v)
+    val sqSpecLive = sqSpecValidReg.map[Referable[Bool]](v => v)
+    val sqCommS    = sqCommValidReg.map[Referable[Bool]](v => v)
+    val sqLiveS    = Seq.tabulate(sqN)(s => sqCommValidReg(s) | sqSpecValidReg(s))
 
     val lqAddrOff = lqAddr.map(_.asBits.bits(2, 0).asUInt)
     val lqAddrPa  = lqAddr.map(_.asBits.bits(paB - 1, 0).asUInt)
     val sqAddrOff = sqAddr.map(_.asBits.bits(2, 0).asUInt)
     val sqAddrPa  = sqAddr.map(_.asBits.bits(paB - 1, 0).asUInt)
     val sqAddrDw  = sqAddr.map(_.asBits.bits(63, 3).asUInt)
-    val sqLiveS   = Seq.tabulate(sqN) { s =>
-      val dist = (s.U(sqIdxB) - sqHeadIdx).asBits.bits(sqIdxB - 1, 0).asUInt
-      (0.B(1) ## dist.asBits).asUInt < sqUsed
-    }
-    val sqCommS   = Seq.tabulate(sqN) { s =>
-      val dist = (s.U(sqIdxB) - sqHeadIdx).asBits.bits(sqIdxB - 1, 0).asUInt
-      (0.B(1) ## dist.asBits).asUInt < sqCommitted
-    }
     val sqAddrValid = Seq.tabulate(sqN)(s => sqLiveS(s) & sqAddrReady(s))
+    val lqAge     = lqRobPtr.map(ptr => robAge(ptr))
     val sqAgeS    = Seq.tabulate(sqN)(s => robAge(sqRobPtr(s)))
+
+    // Committed store drain completion (declared early: load dependency tracking depends on it).
+    val sqHeadIdExt = zeroExt(sqHeadIdx, sqIdxB, reqIdB)
+    val sqDrainDone = (sqDrainState === 2.U(2)) & (sqHead =/= sqCommit) &
+      io.memResp.valid & io.memResp.bits.isWrite & (io.memResp.bits.reqId === sqHeadIdExt)
 
     val lqEmpty          = lqHead === lqTail
     val sqEmpty          = sqHead === sqTail
     val sqCommittedEmpty = (sqHead === sqCommit) & (sqDrainState === 0.U(2))
     val anyLqInFlight    = orTreeBool(lqInFlight)
+
+    val stlfPipeValid = RegInit(false.B)
+    val stlfPipeLqIdx = RegInit(0.U(lqIdxB))
+    val stlfPipeSqIdx = RegInit(0.U(sqIdxB))
 
     io.lqEmpty            := lqEmpty
     io.sqEmpty            := sqEmpty
@@ -410,7 +401,7 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.memIdle            := sqCommittedEmpty & !reqValidReg & !req1ValidReg & !anyLqInFlight
     io.headUncachedActive := !lqEmpty & readBoolSeq(lqUncached, lqHeadIdx, lqIdxB) &
       (readBoolSeq(lqIssued, lqHeadIdx, lqIdxB) | readBoolSeq(lqDone, lqHeadIdx, lqIdxB))
-    io.busy               := !lqEmpty | !sqEmpty | reqValidReg | req1ValidReg | (sqDrainState =/= 0.U(2)) | anyLqInFlight
+    io.busy               := !lqEmpty | !sqEmpty | reqValidReg | req1ValidReg | (sqDrainState =/= 0.U(2)) | anyLqInFlight | stlfPipeValid
 
     // -------------------------------------------------------------------------
     // 4-wide Dispatch allocation counting and index assignment.
@@ -443,40 +434,84 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     // -------------------------------------------------------------------------
     // Retire (in-order LQ deallocation + SQ commit advance) and Branch Squash.
     // -------------------------------------------------------------------------
-    val lqHeadNext   = retireQueue(io, lqHead, lqUsed, lqRobPtr, lqIdxB)
-    val sqCommitNext = retireQueue(io, sqCommit, sqSpecCount, sqRobPtr, sqIdxB)
+    val (lqHeadNext, lqRetireGe, lqHeadTags) = retireQueue(io, lqHead, lqUsed, lqRobPtr, lqIdxB, rpb)
+    val (sqCommitNext, sqCommitGe, sqCommitTags) = retireQueue(io, sqCommit, sqSpecCount, sqRobPtr, sqIdxB, rpb)
+
+    val lqHeadPtrs = Seq.tabulate(4)(k => (lqHead + k.U(lqPtrB)).asBits.bits(lqPtrB - 1, 0).asUInt)
+    val lqHeadPlus = lqHeadPtrs.map(_.asBits.bits(lqIdxB - 1, 0).asUInt)
+    val lqIsHead4  = Seq.tabulate(lqN) { e =>
+      val eU = e.U(lqIdxB)
+      orTreeBool((0 until 4).map(k => eU === lqHeadPlus(k)))
+    }
+    val lqRetireHit = Seq.tabulate(lqN) { e =>
+      val eU = e.U(lqIdxB)
+      orTreeBool((0 until 4).map(k => lqRetireGe(k) & (eU === lqHeadPlus(k))))
+    }
+    val sqCommitPtrs = Seq.tabulate(4)(k => (sqCommit + k.U(sqPtrB)).asBits.bits(sqPtrB - 1, 0).asUInt)
+    val sqCommitPlus = sqCommitPtrs.map(_.asBits.bits(sqIdxB - 1, 0).asUInt)
+    val sqIsCommit4  = Seq.tabulate(sqN) { s =>
+      val sU = s.U(sqIdxB)
+      orTreeBool((0 until 4).map(k => sU === sqCommitPlus(k)))
+    }
+    val sqCommitHit = Seq.tabulate(sqN) { s =>
+      val sU = s.U(sqIdxB)
+      orTreeBool((0 until 4).map(k => sqCommitGe(k) & (sU === sqCommitPlus(k))))
+    }
 
     val squashAge = robAge(io.squashRobPtr)
 
-    val lqRem        = (lqTail - lqHeadNext).asBits.bits(lqPtrB - 1, 0).asUInt
-    val lqHeadNextIdx = lqHeadNext.asBits.bits(lqIdxB - 1, 0).asUInt
-    val (lqKillFound, lqFirstKillPtr) = circPickFirst(lqHeadNextIdx, lqIdxB, (0 until lqN).map { e =>
-      val dist  = (e.U(lqIdxB) - lqHeadNextIdx).asBits.bits(lqIdxB - 1, 0).asUInt
-      val dExt  = (0.B(1) ## dist.asBits).asUInt
-      val inRem = dExt < lqRem
-      val pE    = (lqHeadNext + dExt).asBits.bits(lqPtrB - 1, 0).asUInt
-      val keepE = robAge(lqRobPtr(e)) <= squashAge
-      (inRem & !keepE, pE)
+    // Parallelize the LQ tail scan with retireQueue: the 4 head entries are resolved
+    // directly from lqHeadTags/lqRetireGe while the remaining entries scan from pure FFs.
+    val lqHeadWrap = lqHead.asBits.bit(lqIdxB)
+    val lqInRem    = Seq.tabulate(lqN)(e => lqValidReg(e) & !lqRetireHit(e))
+    val (lqTailKillFound, lqTailKillPtr) = circPickFirstByMask(lqGeHead, (0 until lqN).map { e =>
+      val pEWrap = lqHeadWrap ^ !lqGeHead(e)
+      val pE     = (pEWrap.asBits ## e.U(lqIdxB).asBits).asUInt
+      val keepE  = lqAge(e) <= squashAge
+      (lqValidReg(e) & !lqIsHead4(e) & !keepE, pE)
     })((sel, a, b) => sel.?(a, b))
+    val lqHeadKill = Seq.tabulate(4) { k =>
+      (lqUsed > k.U(lqPtrB)) & !lqRetireGe(k) & (robAge(lqHeadTags(k)) > squashAge)
+    }
+    val lqKillFound = lqHeadKill(0) | lqHeadKill(1) | lqHeadKill(2) | lqHeadKill(3) | lqTailKillFound
+    val lqFirstKillPtr = lqHeadKill(0).?(lqHeadPtrs(0),
+      lqHeadKill(1).?(lqHeadPtrs(1),
+        lqHeadKill(2).?(lqHeadPtrs(2),
+          lqHeadKill(3).?(lqHeadPtrs(3), lqTailKillPtr))))
     val lqSurvTail = lqKillFound.?(lqFirstKillPtr, lqTail)
 
-    val sqSpecRem       = (sqTail - sqCommitNext).asBits.bits(sqPtrB - 1, 0).asUInt
-    val sqCommitNextIdx = sqCommitNext.asBits.bits(sqIdxB - 1, 0).asUInt
-    val (sqKillFound, sqFirstKillPtr) = circPickFirst(sqCommitNextIdx, sqIdxB, (0 until sqN).map { s =>
-      val dist  = (s.U(sqIdxB) - sqCommitNextIdx).asBits.bits(sqIdxB - 1, 0).asUInt
-      val dExt  = (0.B(1) ## dist.asBits).asUInt
-      val inRem = dExt < sqSpecRem
-      val pS    = (sqCommitNext + dExt).asBits.bits(sqPtrB - 1, 0).asUInt
-      val keepS = sqAgeS(s) <= squashAge
-      (inRem & !keepS, pS)
+    val sqCommitWrap = sqCommit.asBits.bit(sqIdxB)
+    val sqGeCommit   = Seq.tabulate(sqN)(s => s.U(sqIdxB) >= sqCommitIdx)
+    val sqInRem      = Seq.tabulate(sqN)(s => sqSpecValidReg(s) & !sqCommitHit(s))
+    val (sqTailKillFound, sqTailKillPtr) = circPickFirstByMask(sqGeCommit, (0 until sqN).map { s =>
+      val pSWrap = sqCommitWrap ^ !sqGeCommit(s)
+      val pS     = (pSWrap.asBits ## s.U(sqIdxB).asBits).asUInt
+      val keepS  = sqAgeS(s) <= squashAge
+      (sqSpecValidReg(s) & !sqIsCommit4(s) & !keepS, pS)
     })((sel, a, b) => sel.?(a, b))
+    val sqHeadKill = Seq.tabulate(4) { k =>
+      (sqSpecCount > k.U(sqPtrB)) & !sqCommitGe(k) & (robAge(sqCommitTags(k)) > squashAge)
+    }
+    val sqKillFound = sqHeadKill(0) | sqHeadKill(1) | sqHeadKill(2) | sqHeadKill(3) | sqTailKillFound
+    val sqFirstKillPtr = sqHeadKill(0).?(sqCommitPtrs(0),
+      sqHeadKill(1).?(sqCommitPtrs(1),
+        sqHeadKill(2).?(sqCommitPtrs(2),
+          sqHeadKill(3).?(sqCommitPtrs(3), sqTailKillPtr))))
     val sqSurvTail = sqKillFound.?(sqFirstKillPtr, sqTail)
 
-    val lqKillCnt   = (lqTail - lqSurvTail).asBits.bits(lqPtrB - 1, 0).asUInt
-    val lqSurvIdx   = lqSurvTail.asBits.bits(lqIdxB - 1, 0).asUInt
-    val lqSquashHit = Seq.tabulate(lqN) { e =>
-      val dist = (e.U(lqIdxB) - lqSurvIdx).asBits.bits(lqIdxB - 1, 0).asUInt
-      io.trapFlush | (io.branchSquash & ((0.B(1) ## dist.asBits).asUInt < lqKillCnt))
+    val lqSurvIdx    = lqSurvTail.asBits.bits(lqIdxB - 1, 0).asUInt
+    val lqSurvGeHead = lqSurvIdx >= lqHeadIdx
+    val lqSquashHit  = Seq.tabulate(lqN) { e =>
+      val geSurv     = e.U(lqIdxB) >= lqSurvIdx
+      val atOrAfter  = lqSurvGeHead.?(!lqGeHead(e) | geSurv, !lqGeHead(e) & geSurv)
+      io.trapFlush | (io.branchSquash & lqKillFound & lqInRem(e) & atOrAfter)
+    }
+    val sqSurvIdx      = sqSurvTail.asBits.bits(sqIdxB - 1, 0).asUInt
+    val sqSurvGeCommit = sqSurvIdx >= sqCommitIdx
+    val sqSquashHit    = Seq.tabulate(sqN) { s =>
+      val geSurv    = s.U(sqIdxB) >= sqSurvIdx
+      val atOrAfter = sqSurvGeCommit.?(!sqGeCommit(s) | geSurv, !sqGeCommit(s) & geSurv)
+      io.branchSquash & sqKillFound & sqInRem(s) & atOrAfter
     }
 
     // -------------------------------------------------------------------------
@@ -493,10 +528,17 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val aguStAddrNew = Seq.tabulate(2) { p =>
       io.agu(p).valid & io.agu(p).isStore & readBoolSeq(sqWaitingAddr, aguSqIdx(p), sqIdxB)
     }
-    val aguStRobPtr = Seq.tabulate(2)(p => readUIntSeq(sqRobPtr, aguSqIdx(p), sqIdxB, rpb))
-    val aguStAge    = aguStRobPtr.map(ptr => robAge(ptr))
+    val aguStAge    = Seq.tabulate(2)(p => readUIntSeq(sqAgeS, aguSqIdx(p), sqIdxB, rpb))
     val aguStSize   = Seq.tabulate(2)(p => readUIntSeq(sqSize, aguSqIdx(p), sqIdxB, 2))
     val aguStWmask  = Seq.tabulate(2)(p => shiftMask8(aguStSize(p), io.agu(p).addr.asBits.bits(2, 0).asUInt))
+    // AGU store address resolutions that really commit to the SQ this cycle (matches sqAddrHit).
+    val aguStAlive = Seq.tabulate(2) { p =>
+      aguStAddrNew(p) & !io.trapFlush & !(io.branchSquash & (aguStAge(p) > squashAge))
+    }
+    val aguStEff = Seq(
+      aguStAlive(0),
+      aguStAlive(1) & !(aguStAlive(0) & (aguSqIdx(0) === aguSqIdx(1)))
+    )
 
     def incomingStoreOverlap(
       s: Int, age: Referable[UInt], dw: Referable[Bits], mask: Referable[UInt]
@@ -505,11 +547,12 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         ((aguStWmask(s).asBits & mask.asBits) =/= 0.B(8))
 
     // A newly resolved store blocks an unissued load and replays an already executed one.
-    val lqAge = lqRobPtr.map(ptr => robAge(ptr))
     val lqStOverlap = Seq.tabulate(lqN, 2) { (e, s) =>
       incomingStoreOverlap(s, lqAge(e), lqAddr(e).asBits.bits(63, 3), lqRmask(e))
     }
     val lqStBlocked = lqStOverlap.map(row => orTreeBool(row))
+    // Only stores that actually take their address this cycle enter the per-load dependency state.
+    val lqStOvEff = Seq.tabulate(lqN, 2)((e, s) => lqStOverlap(e)(s) & aguStEff(s))
     val lqViol = Seq.tabulate(lqN) { e =>
       val execDone = lqLive(e) & !lqSquashHit(e) & lqAddrReady(e) & (lqIssued(e) | lqDone(e)) & !lqTrap(e)
       execDone & orTreeBool((0 until 2).map { s =>
@@ -517,7 +560,7 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       })
     }
 
-    val (violValid, violRobPtr) = circPickFirst(lqHeadIdx, lqIdxB, (0 until lqN).map { e =>
+    val (violValid, violRobPtr) = circPickFirstByMask(lqGeHead, (0 until lqN).map { e =>
       (lqViol(e), lqRobPtr(e): Referable[UInt])
     })((sel, a, b) => sel.?(a, b))
     io.memViolation := violValid
@@ -526,76 +569,93 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     // -------------------------------------------------------------------------
     // Speculative Out-of-Order Load Execution & Store-to-Load Forwarding (STLF).
     // -------------------------------------------------------------------------
-    val lqStlfHit   = new Array[Referable[Bool]](lqN)
-    val lqStlfSqIdx = new Array[Referable[UInt]](lqN)
-    val lqStoreMatch = new Array[Referable[Bool]](lqN)
-    val lqMemCand   = new Array[Referable[Bool]](lqN)
-    val lqMem1Cand  = new Array[Referable[Bool]](lqN)
+    val lqStlfPreHit  = new Array[Referable[Bool]](lqN)
+    val lqStlfHit     = new Array[Referable[Bool]](lqN)
+    val lqStlfSqIdx   = new Array[Referable[UInt]](lqN)
+    val lqStoreMatch  = new Array[Referable[Bool]](lqN)
+    val lqMemPreCand  = new Array[Referable[Bool]](lqN)
+    val lqMem1PreCand = new Array[Referable[Bool]](lqN)
+    val lqMemCand     = new Array[Referable[Bool]](lqN)
+    val lqMem1Cand    = new Array[Referable[Bool]](lqN)
 
     val barAge = robAge(io.barrierRobPtr)
+    val sqCanFwd = Seq.tabulate(sqN)(s => sqAddrValid(s) & sqDataReady(s) & !sqTrap(s))
     for e <- 0 until lqN do
       val lqAgeE  = lqAge(e)
       val blockedByBarrier = io.fenceWait & (lqAgeE > barAge)
       val orderOk = !blockedByBarrier & (!lqUncached(e) | ((lqRobPtr(e) === io.robHead) & sqCommittedEmpty))
-      val cand    = lqLive(e) & lqAddrReady(e) & !lqIssued(e) & !lqDone(e) & !lqTrap(e) & orderOk & !lqStBlocked(e)
-      val lqDwE   = lqAddr(e).asBits.bits(63, 3)
+      val baseCand = lqLive(e) & lqAddrReady(e) & !lqIssued(e) & !lqDone(e) & !lqTrap(e) & orderOk
+      val cand    = baseCand & !lqStBlocked(e)
 
-      // Rotation-free split-range tree picking the youngest older overlapping store in SQ order.
-      val sqCands = (0 until sqN).map { s =>
-        val isOlder = sqAddrValid(s) & (sqCommS(s) | (sqAgeS(s) < lqAgeE))
-        val sameDw  = sqAddrDw(s).asBits === lqDwE
-        val ovMask  = sqWmask(s).asBits & lqRmask(e).asBits
-        val hitS    = isOlder & sameDw & (ovMask =/= 0.B(8))
-        val packed  = ((ovMask === lqRmask(e).asBits).asBits ## (sqDataReady(s) & !sqTrap(s)).asBits ## s.U(sqIdxB).asBits)
-        (hitS, packed)
-      }
-      val (mValid, mPacked) = circPickLast(sqHeadIdx, sqIdxB, sqCands)((sel, a, b) => sel.?(a, b))
-      val mFull   = mValid & mPacked.bit(sqIdxB + 1)
-      val mDataOk = mValid & mPacked.bit(sqIdxB)
-      val mSqIdx  = mValid.?(mPacked.bits(sqIdxB - 1, 0).asUInt, 0.U(sqIdxB))
+      // O(1) pure-FF lookup of the youngest live older overlapping SQ entry tracked per load.
+      val mSqIdx  = lqDepSqIdx(e)
+      val mValid  = lqDepValid(e) & readBoolSeq(sqAddrValid, mSqIdx, sqIdxB)
+      val mFull   = mValid & lqDepFull(e)
+      val mDataOk = mValid & readBoolSeq(sqCanFwd, mSqIdx, sqIdxB)
 
-      lqStlfHit(e)   = cand & mValid & mFull & mDataOk
-      lqStlfSqIdx(e) = mSqIdx
-      lqStoreMatch(e) = mValid
-      lqMemCand(e)   = cand & !mValid & !lqInFlight(e)
-      lqMem1Cand(e)  = lqMemCand(e) & !lqUncached(e) & !lqForceP0(e)
+      // Pick STLF and memory-launch candidates from pure-FF readiness before applying the late
+      // AGU-store overlap veto at the root (doStlfHit/queuedP0/queuedP1), keeping aguStAge off
+      // the sqData/extractLoad and lqAddrPa mux datapaths.
+      val inStlfPipe   = stlfPipeValid & (stlfPipeLqIdx === e.U(lqIdxB))
+      lqStlfPreHit(e)  = baseCand & !inStlfPipe & mValid & mFull & mDataOk
+      lqStlfHit(e)     = cand & !inStlfPipe & mValid & mFull & mDataOk
+      lqStlfSqIdx(e)   = mSqIdx
+      lqStoreMatch(e)  = mValid
+      lqMemPreCand(e)  = baseCand & !inStlfPipe & !mValid & !lqInFlight(e)
+      lqMem1PreCand(e) = lqMemPreCand(e) & !lqUncached(e) & !lqForceP0(e)
+      lqMemCand(e)     = cand & !inStlfPipe & !mValid & !lqInFlight(e)
+      lqMem1Cand(e)    = lqMemCand(e) & !lqUncached(e) & !lqForceP0(e)
 
-    // Pick oldest STLF-ready load, oldest Port 0 load, and oldest two Port 1 loads via rotation-free trees.
-    val (selStlfValid, selStlfPacked) = circPickFirst(lqHeadIdx, lqIdxB, (0 until lqN).map { e =>
-      (lqStlfHit(e), e.U(lqIdxB).asBits ## lqStlfSqIdx(e).asBits)
+    // Rotation-free pick-first for STLF and parity-split pick-first for dual-port memory launch:
+    // opposite parity banks keep Port 0 and Port 1 strictly distinct without a 2-way circular tree.
+    val (selStlfValid, selStlfPacked) = pickFirst((0 until lqN).map { e =>
+      (lqStlfPreHit(e), e.U(lqIdxB).asBits ## lqStlfSqIdx(e).asBits)
     })((sel, a, b) => sel.?(a, b))
     val selStlfIdx   = selStlfValid.?(selStlfPacked.bits(lqIdxB + sqIdxB - 1, sqIdxB).asUInt, 0.U(lqIdxB))
     val selStlfSqIdx = selStlfValid.?(selStlfPacked.bits(sqIdxB - 1, 0).asUInt, 0.U(sqIdxB))
 
-    val (selMemLdValid, selMemLdRaw) = circPickFirst(lqHeadIdx, lqIdxB, (0 until lqN).map { e =>
-      (lqMemCand(e), e.U(lqIdxB): Referable[UInt])
-    })((sel, a, b) => sel.?(a, b))
-    val selMemLdIdx = selMemLdValid.?(selMemLdRaw, 0.U(lqIdxB))
-
-    val (p1FirstValid, p1FirstRaw, p1SecondValid, p1SecondRaw) = circPickFirstTwo[Referable[UInt]](
-      lqHeadIdx, lqIdxB, (0 until lqN).map(e => (lqMem1Cand(e), e.U(lqIdxB): Referable[UInt])), 0.U(lqIdxB)
+    val (evM0V, evM0Idx) = pickFirst[Referable[UInt]](
+      (0 until lqN by 2).map(e => (lqMemPreCand(e), e.U(lqIdxB): Referable[UInt]))
     )((sel, a, b) => sel.?(a, b))
-    val p1FirstIdx  = p1FirstValid.?(p1FirstRaw, 0.U(lqIdxB))
-    val p1SecondIdx = p1SecondValid.?(p1SecondRaw, 0.U(lqIdxB))
+    val (odM0V, odM0Idx) = pickFirst[Referable[UInt]](
+      (1 until lqN by 2).map(e => (lqMemPreCand(e), e.U(lqIdxB): Referable[UInt]))
+    )((sel, a, b) => sel.?(a, b))
+    val selMemLdValid = evM0V | odM0V
+    val selMemLdIdx   = evM0V.?(evM0Idx, odM0Idx)
+
+    val (evM1V, evM1Idx) = pickFirst[Referable[UInt]](
+      (0 until lqN by 2).map(e => (lqMem1PreCand(e), e.U(lqIdxB): Referable[UInt]))
+    )((sel, a, b) => sel.?(a, b))
+    val (odM1V, odM1Idx) = pickFirst[Referable[UInt]](
+      (1 until lqN by 2).map(e => (lqMem1PreCand(e), e.U(lqIdxB): Referable[UInt]))
+    )((sel, a, b) => sel.?(a, b))
 
     val loadExecGate = !io.trapFlush & !io.branchSquash
-    val doStlfHit    = loadExecGate & selStlfValid
+    val selStlfBlocked = readBoolSeq(lqStBlocked, selStlfIdx, lqIdxB)
+    val selStlfDraining = sqDrainDone & (selStlfSqIdx === sqHeadIdx)
+    val doStlfLaunch = loadExecGate & selStlfValid & !selStlfBlocked & !selStlfDraining
 
-    // Same-cycle AGU STLF and zero-bubble direct-AGU L1D bypass candidate trees.
+    val stlfPipeLive    = readBoolSeq(lqLive, stlfPipeLqIdx, lqIdxB)
+    val stlfPipeBlocked = readBoolSeq(lqStBlocked, stlfPipeLqIdx, lqIdxB)
+    val doStlfHit       = loadExecGate & stlfPipeValid & stlfPipeLive & !stlfPipeBlocked
+
+    // Zero-bubble direct-AGU L1D bypass candidate trees and per-load store dependency tracking.
+    // Store-to-load forwarding completes on the next cycle via the pure-FF queued STLF path.
     val aguLdRob        = Seq.tabulate(2)(p => readUIntSeq(lqRobPtr, aguLqIdx(p), lqIdxB, rpb))
     val aguLdSz         = Seq.tabulate(2)(p => readUIntSeq(lqSize, aguLqIdx(p), lqIdxB, 2))
     val aguLdAddrPa     = Seq.tabulate(2)(p => io.agu(p).addr.asBits.bits(paB - 1, 0).asUInt)
     val aguDirectCand   = new Array[Referable[Bool]](2)
-    val aguStlfHit      = new Array[Referable[Bool]](2)
-    val aguStlfVal      = new Array[Referable[UInt]](2)
     val aguStoreMatch   = new Array[Referable[Bool]](2)
-    val aguStlfSqIdx    = new Array[Referable[UInt]](2)
     val aguSpecComplete = new Array[Referable[Bool]](2)
     val aguSpecValue    = new Array[Referable[UInt]](2)
     val stAguBlocksLoad = new Array[Referable[Bool]](2)
+    val aguDepValid     = new Array[Referable[Bool]](2)
+    val aguDepSqIdx     = new Array[Referable[UInt]](2)
+    val aguDepFull      = new Array[Referable[Bool]](2)
+    val aguStlfCand     = new Array[Referable[Bool]](2)
     for p <- 0 until 2 do
       val idxP    = aguLqIdx(p)
-      val ageP    = robAge(aguLdRob(p))
+      val ageP    = readUIntSeq(lqAge, idxP, lqIdxB, rpb)
       val ldOffP  = io.agu(p).addr.asBits.bits(2, 0).asUInt
       val rmaskP  = shiftMask8(aguLdSz(p), ldOffP)
       val dwP     = io.agu(p).addr.asBits.bits(63, 3)
@@ -609,43 +669,66 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         freshP & !barBlkP & !dupIdx & !stAguBlocksLoad(p) & !io.agu(p).uncached
 
       val hitS    = new Array[Referable[Bool]](sqN)
-      val packedS = new Array[Referable[Bits]](sqN)
+      val fullS   = new Array[Referable[Bool]](sqN)
       for s <- 0 until sqN do
         val isOlder = sqAddrValid(s) & (sqCommS(s) | (sqAgeS(s) < ageP))
         val sameDw  = sqAddrDw(s).asBits === dwP
         val ovMask  = sqWmask(s).asBits & rmaskP.asBits
         hitS(s)    = isOlder & sameDw & (ovMask =/= 0.B(8))
-        packedS(s) = (ovMask === rmaskP.asBits).asBits ## (sqDataReady(s) & !sqTrap(s)).asBits ## s.U(sqIdxB).asBits
+        fullS(s)   = ovMask === rmaskP.asBits
+
+      // Select the youngest live dependency (current hits plus the sibling AGU store) directly
+      // before circular pick, avoiding a post-pick sqPos compare in the critical path.
+      val otherOvP   = stAguBlocksLoad(p) & aguStEff(1 - p) &
+        !(sqDrainDone & (aguSqIdx(1 - p) === sqHeadIdx))
+      val otherFullP = (aguStWmask(1 - p).asBits & rmaskP.asBits) === rmaskP.asBits
+      val depHitS    = new Array[Referable[Bool]](sqN)
+      val depPackedS = new Array[Referable[Bits]](sqN)
+      for s <- 0 until sqN do
+        val sIsDraining = sqDrainDone & (s.U(sqIdxB) === sqHeadIdx)
+        val sIsOther    = otherOvP & (aguSqIdx(1 - p) === s.U(sqIdxB))
+        val sHitAlive   = hitS(s) & !sIsDraining
+        depHitS(s)    = sHitAlive | sIsOther
+        val sFull     = sIsOther.?(otherFullP, fullS(s))
+        val sFastFwd  = sHitAlive & !sIsOther & sqCanFwd(s) & fullS(s)
+        depPackedS(s) = sFastFwd.asBits ## sFull.asBits ## s.U(sqIdxB).asBits
+      val (depValidP, depPackedP) = circPickLastByMask(sqGeHead,
+        (0 until sqN).map(s => (depHitS(s), depPackedS(s))))((sel, a, b) => sel.?(a, b))
 
       val sqAnyOvP   = orTreeBool(hitS.toSeq)
-      val (mValidP, mPackedP) = circPickLast(sqHeadIdx, sqIdxB,
-        (0 until sqN).map(s => (hitS(s), packedS(s))))((sel, a, b) => sel.?(a, b))
-      val mFullP     = mValidP & mPackedP.bit(sqIdxB + 1)
-      val mDataOkP   = mValidP & mPackedP.bit(sqIdxB)
-      val mSqIdxP    = mValidP.?(mPackedP.bits(sqIdxB - 1, 0).asUInt, 0.U(sqIdxB))
+      val aguUnsP    = readBoolSeq(lqUnsigned, idxP, lqIdxB)
+      val aguFpP     = readBoolSeq(lqWritesFrd, idxP, lqIdxB)
 
-      val stlfRawP = readUIntSeq(sqData, mSqIdxP, sqIdxB, 64)
-      val stlfOffP = readUIntSeq(sqAddrOff, mSqIdxP, sqIdxB, 3)
-      val stlfDwP  = shiftDwordData(stlfRawP, stlfOffP)
-      val stlfUnsP = readBoolSeq(lqUnsigned, idxP, lqIdxB)
-      val stlfFpP  = readBoolSeq(lqWritesFrd, idxP, lqIdxB)
-
-      aguStoreMatch(p)   = mValidP
-      aguStlfSqIdx(p)    = mSqIdxP
-      aguStlfHit(p)      = loadExecGate & baseOkP & mValidP & mFullP & mDataOkP
-      aguStlfVal(p)      = extractLoad(stlfDwP, ldOffP, aguLdSz(p), stlfUnsP, stlfFpP)
+      aguStoreMatch(p)   = sqAnyOvP
       aguDirectCand(p)   = baseOkP & !sqAnyOvP
       aguSpecComplete(p) = (parameter.l1DBytes > 0).B & loadExecGate & aguDirectCand(p) & io.aguSpecHit(p)
-      aguSpecValue(p)    = extractLoad(io.aguSpecData(p), ldOffP, aguLdSz(p), stlfUnsP, stlfFpP)
+      aguSpecValue(p)    = extractLoad(io.aguSpecData(p), ldOffP, aguLdSz(p), aguUnsP, aguFpP)
 
-    val stlfRawData  = readUIntSeq(sqData, selStlfSqIdx, sqIdxB, 64)
-    val stlfStOff    = readUIntSeq(sqAddrOff, selStlfSqIdx, sqIdxB, 3)
-    val stlfDword    = shiftDwordData(stlfRawData, stlfStOff)
-    val stlfLdOff    = readUIntSeq(lqAddrOff, selStlfIdx, lqIdxB, 3)
-    val stlfLdSz     = readUIntSeq(lqSize, selStlfIdx, lqIdxB, 2)
-    val stlfLdUns    = readBoolSeq(lqUnsigned, selStlfIdx, lqIdxB)
-    val stlfLdFp     = readBoolSeq(lqWritesFrd, selStlfIdx, lqIdxB)
-    val stlfValue    = extractLoad(stlfDword, stlfLdOff, stlfLdSz, stlfLdUns, stlfLdFp)
+      // Next-cycle dependency state for a load whose address resolves on this AGU now.
+      aguDepValid(p) = depValidP
+      aguDepSqIdx(p) = depValidP.?(depPackedP.bits(sqIdxB - 1, 0).asUInt, 0.U(sqIdxB))
+      aguDepFull(p)  = depValidP & depPackedP.bit(sqIdxB)
+      aguStlfCand(p) = loadExecGate & baseOkP & depValidP & depPackedP.bit(sqIdxB + 1)
+
+    // Register the selected STLF load/store indices so store-data read and byte shift run next cycle.
+    val aguStlfAny   = aguStlfCand(0) | aguStlfCand(1)
+    val aguStlfLqIdx = aguStlfCand(0).?(aguLqIdx(0), aguLqIdx(1))
+    val aguStlfSqIdx = aguStlfCand(0).?(aguDepSqIdx(0), aguDepSqIdx(1))
+    val stlfPipePush = doStlfLaunch | aguStlfAny
+    stlfPipeValid := stlfPipePush
+    when(stlfPipePush) {
+      stlfPipeLqIdx := doStlfLaunch.?(selStlfIdx, aguStlfLqIdx)
+      stlfPipeSqIdx := doStlfLaunch.?(selStlfSqIdx, aguStlfSqIdx)
+    }
+
+    val stlfRawData  = readUIntSeq(sqData, stlfPipeSqIdx, sqIdxB, 64)
+    val stlfStOff    = readUIntSeq(sqAddrOff, stlfPipeSqIdx, sqIdxB, 3)
+    val stlfLdOff    = readUIntSeq(lqAddrOff, stlfPipeLqIdx, lqIdxB, 3)
+    val stlfRelOff   = (stlfLdOff - stlfStOff).asBits.bits(2, 0).asUInt
+    val stlfLdSz     = readUIntSeq(lqSize, stlfPipeLqIdx, lqIdxB, 2)
+    val stlfLdUns    = readBoolSeq(lqUnsigned, stlfPipeLqIdx, lqIdxB)
+    val stlfLdFp     = readBoolSeq(lqWritesFrd, stlfPipeLqIdx, lqIdxB)
+    val stlfValue    = extractLoad(stlfRawData, stlfRelOff, stlfLdSz, stlfLdUns, stlfLdFp)
 
     // -------------------------------------------------------------------------
     // Dual-Port Memory Request Arbitration (Port 0: Store > Load; Port 1: Read-Only Hit).
@@ -665,8 +748,9 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     // while rare spec misses launch from pure-FF queuedP0/P1 on C2 (avoiding SRAM-to-SRAM paths).
     val aguNeedsReq    = Seq.tabulate(2)(p => aguDirectCand(p) & !aguSpecComplete(p))
     val p0Avail        = !reqValidReg & !sqCanLaunch & loadExecGate
-    val queuedP0       = p0Avail & selMemLdValid
-    val directP0Valid  = (parameter.l1DBytes == 0).B & p0Avail & !selMemLdValid & (aguNeedsReq(0) | aguNeedsReq(1))
+    val selMemLdBlocked = readBoolSeq(lqStBlocked, selMemLdIdx, lqIdxB)
+    val queuedP0       = p0Avail & selMemLdValid & !selMemLdBlocked
+    val directP0Valid  = (parameter.l1DBytes == 0).B & p0Avail & !queuedP0 & (aguNeedsReq(0) | aguNeedsReq(1))
     val p0LoadFire     = queuedP0 | directP0Valid
     val p0LoadIdx      = queuedP0.?(selMemLdIdx, aguNeedsReq(0).?(aguLqIdx(0), aguLqIdx(1)))
     val p0LoadAddr     = queuedP0.?(readUIntSeq(lqAddrPa, selMemLdIdx, lqIdxB, paB),
@@ -675,11 +759,15 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       aguNeedsReq(0).?(aguLdSz(0), aguLdSz(1)))
     val p0LoadUncached = queuedP0 & readBoolSeq(lqUncached, selMemLdIdx, lqIdxB)
 
-    val p1UseSecond = queuedP0 & p1FirstValid & (p1FirstIdx === selMemLdIdx)
-    val p1CandValid = p1UseSecond.?(p1SecondValid, p1FirstValid)
-    val p1CandIdx   = p1UseSecond.?(p1SecondIdx, p1FirstIdx)
+    // Parity-disjoint Port 1 selection: when Port 0 targets one parity bank, Port 1 draws from
+    // the opposite bank without depending on the late lqStBlocked veto.
+    val p0TakesEven = p0Avail & evM0V
+    val p0TakesOdd  = p0Avail & !evM0V & odM0V
+    val p1CandValid = p0TakesEven.?(odM1V, p0TakesOdd.?(evM1V, evM1V | odM1V))
+    val p1CandIdx   = p0TakesEven.?(odM1Idx, p0TakesOdd.?(evM1Idx, evM1V.?(evM1Idx, odM1Idx)))
     val p1Avail     = (parameter.l1DBytes > 0).B & !req1ValidReg & loadExecGate
-    val queuedP1       = p1Avail & p1CandValid
+    val p1CandBlocked = readBoolSeq(lqStBlocked, p1CandIdx, lqIdxB)
+    val queuedP1       = p1Avail & p1CandValid & !p1CandBlocked
     val directP1Valid  = false.B
     val p1LoadFire     = queuedP1
     val p1LoadIdx      = p1CandIdx
@@ -688,7 +776,6 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
 
     val doStoreDirect = !reqValidReg & sqCanLaunch
     val sqHeadWdata   = shiftDwordData(sqHeadData, sqHeadAddrPa.asBits.bits(2, 0).asUInt)
-    val sqHeadIdExt   = zeroExt(sqHeadIdx, sqIdxB, reqIdB)
 
     io.memReq.valid         := reqValidReg | doStoreDirect | p0LoadFire
     io.memReq.bits.isWrite  := reqValidReg.?(reqBitsReg.isWrite, doStoreDirect)
@@ -706,8 +793,6 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.memResp1.ready       := true.B
 
     val memReqFire    = reqValidReg & io.memReq.ready
-    val sqDrainDone = (sqDrainState === 2.U(2)) & (sqHead =/= sqCommit) &
-      io.memResp.valid & io.memResp.bits.isWrite & (io.memResp.bits.reqId === sqHeadIdExt)
 
     val memRespLoadFire = io.memResp.valid & !io.memResp.bits.isWrite
     val memRespLqIdx    = io.memResp.bits.reqId.asBits.bits(lqIdxB - 1, 0).asUInt
@@ -754,16 +839,20 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     // A queued forward can complete alongside both AGUs. A squash can also defer writeback.
     // Reserve both advertised slots until the first cycle in which surviving loads can write.
     val wbLdPending = Seq.tabulate(lqN)(e => lqLive(e) & lqDone(e) & !lqWbSent(e))
-    val (wbLd0Valid, wbLd0Raw, wbLd1Valid, wbLd1Raw) = circPickFirstTwo[Referable[UInt]](
-      lqHeadIdx, lqIdxB, (0 until lqN).map(e => (wbLdPending(e), e.U(lqIdxB): Referable[UInt])), 0.U(lqIdxB)
-    )((sel, a, b) => sel.?(a, b))
+    // Rotation-free arbitration: parity-split pick-first trees keep one candidate per bank, so
+    // the arbitration depth halves. Reservations still take absolute priority (below) and ROB
+    // retirement/commit stays strictly in order.
+    val evenLdItems = (0 until lqN by 2).map(e => (wbLdPending(e), e.U(lqIdxB): Referable[UInt]))
+    val oddLdItems  = (1 until lqN by 2).map(e => (wbLdPending(e), e.U(lqIdxB): Referable[UInt]))
+    val (evLdV, evLdIdx) = pickFirst[Referable[UInt]](evenLdItems)((s, a, b) => s.?(a, b))
+    val (odLdV, odLdIdx) = pickFirst[Referable[UInt]](oddLdItems)((s, a, b) => s.?(a, b))
     val intPb = parameter.physRegBits
     val earlyGate = loadExecGate
     val earlyPdst = Seq.tabulate(2) { p =>
       readUIntSeq(lqPdst, aguLqIdx(p), lqIdxB, pb).asBits.bits(intPb - 1, 0).asUInt
     }
     val earlyCand = Seq.tabulate(2) { p =>
-      earlyGate & (aguSpecComplete(p) | aguStlfHit(p)) &
+      earlyGate & aguSpecComplete(p) &
         readBoolSeq(lqWritesRd, aguLqIdx(p), lqIdxB) & !readBoolSeq(lqWritesFrd, aguLqIdx(p), lqIdxB) &
         (earlyPdst(p) =/= 0.U(intPb))
     }
@@ -785,17 +874,28 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val anyReserved  = reserved(0) | reserved(1)
     val bothReserved = reserved(0) & reserved(1)
     val firstEarly   = reserved(0).?(reservedIdx(0), reservedIdx(1))
-    val displaced    = anyReserved & (firstEarly =/= wbLd0Raw)
-    val wbLd0Idx     = anyReserved.?(firstEarly, wbLd0Raw)
-    val wbLd1Idx     = bothReserved.?(reservedIdx(1), displaced.?(wbLd0Raw, wbLd1Raw))
+    val firstEarlyIsOdd = firstEarly.asBits.bit(0)
+    val otherBankV   = firstEarlyIsOdd.?(evLdV, odLdV)
+    val otherBankIdx = firstEarlyIsOdd.?(evLdIdx, odLdIdx)
+    // Slot 1 never outranks slot 0, and the two slots always target distinct indices: distinct
+    // reservations, opposite parity banks, or the even and odd bank heads.
+    val wbLd0Valid   = anyReserved | evLdV | odLdV
+    val wbLd0Idx     = anyReserved.?(firstEarly, evLdV.?(evLdIdx, odLdIdx))
+    val wbLd1Valid   = bothReserved | (anyReserved & otherBankV) | (!anyReserved & evLdV & odLdV)
+    val wbLd1Idx     = bothReserved.?(reservedIdx(1), anyReserved.?(otherBankIdx, odLdIdx))
 
-    val (wbSt0Valid, wbSt0Raw, wbSt1Valid, wbSt1Raw) = circPickFirstTwo[Referable[UInt]](
-      sqCommitIdx, sqIdxB, (0 until sqN).map { s =>
-        (sqSpecLive(s) & sqAddrReady(s) & (sqDataReady(s) | sqTrap(s)) & !sqWbSent(s), s.U(sqIdxB): Referable[UInt])
-      }, 0.U(sqIdxB)
-    )((sel, a, b) => sel.?(a, b))
-    val wbSt0Idx = wbSt0Valid.?(wbSt0Raw, 0.U(sqIdxB))
-    val wbSt1Idx = wbSt1Valid.?(wbSt1Raw, 0.U(sqIdxB))
+    // Rotation-free store writeback arbitration (stores drain/commit in order via sqCommit).
+    val wbStPending = Seq.tabulate(sqN)(s => sqSpecLive(s) & sqAddrReady(s) & (sqDataReady(s) | sqTrap(s)) & !sqWbSent(s))
+    val (evStV, evStIdx) = pickFirst[Referable[UInt]](
+      (0 until sqN by 2).map(s => (wbStPending(s), s.U(sqIdxB): Referable[UInt]))
+    )((s, a, b) => s.?(a, b))
+    val (odStV, odStIdx) = pickFirst[Referable[UInt]](
+      (1 until sqN by 2).map(s => (wbStPending(s), s.U(sqIdxB): Referable[UInt]))
+    )((s, a, b) => s.?(a, b))
+    val wbSt0Valid = evStV | odStV
+    val wbSt0Idx   = evStV.?(evStIdx, odStIdx)
+    val wbSt1Valid = evStV & odStV
+    val wbSt1Idx   = odStIdx
 
     val wbLd0Rob    = readUIntSeq(lqRobPtr, wbLd0Idx, lqIdxB, rpb)
     val wbSt0Rob    = readUIntSeq(sqRobPtr, wbSt0Idx, sqIdxB, rpb)
@@ -851,8 +951,19 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     // -------------------------------------------------------------------------
     // LQ Entry Updates and Pointer Transitions.
     // -------------------------------------------------------------------------
+    // Hoist AGU store FIFO rank comparison outside the lqN loop (invariant across entries).
+    val aguSqPos          = Seq.tabulate(2)(p => sqPos(aguSqIdx(p)))
+    val aguSt1YoungerThan0 = aguSqPos(1) > aguSqPos(0)
     for e <- 0 until lqN do
       val eU = e.U(lqIdxB)
+
+      // Live-bitmap maintenance: valid next cycle iff not flushed and either it survives
+      // (live, not retired, not squashed) or it is the target of a dispatch allocation now.
+      val lqAllocAnyE  = orTreeBool((0 until 4).map { i =>
+        doAlloc & allocIsLd(i) & (allocLqPtrs(i).asBits.bits(lqIdxB - 1, 0).asUInt === eU)
+      })
+      lqValidReg(e) := !io.trapFlush &
+        ((lqValidReg(e) & !lqRetireHit(e) & !lqSquashHit(e)) | lqAllocAnyE)
 
       // Only accepted requests can return data, including after the ID has been squashed.
       val idE         = e.U(reqIdB)
@@ -879,6 +990,31 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         }
       }
 
+      // Incremental store-dependency tracking for address-ready live loads (next-cycle state).
+      val depCurIdx   = lqDepSqIdx(e)
+      val depCurAlive = lqDepValid(e) & !(sqDrainDone & (depCurIdx === sqHeadIdx))
+      val depOv0      = lqStOvEff(e)(0)
+      val depOv1      = lqStOvEff(e)(1)
+      val depFull0    = (aguStWmask(0).asBits & lqRmask(e).asBits) === lqRmask(e).asBits
+      val depFull1    = (aguStWmask(1).asBits & lqRmask(e).asBits) === lqRmask(e).asBits
+      val depUse1     = depOv1 & (!depOv0 | aguSt1YoungerThan0)
+      val depIncV     = depOv0 | depOv1
+      val depIncIdx   = depUse1.?(aguSqIdx(1), aguSqIdx(0))
+      val depIncPos   = depUse1.?(aguSqPos(1), aguSqPos(0))
+      val depIncFull  = depUse1.?(depFull1, depFull0)
+      val depIncWin   = depIncV & (!depCurAlive | (depIncPos > sqPos(depCurIdx)))
+      when(lqLive(e) & lqAddrReady(e)) {
+        when(depIncWin) {
+          lqDepValid(e) := true.B
+          lqDepSqIdx(e) := depIncIdx
+          lqDepFull(e)  := depIncFull
+        }.otherwise {
+          when(lqDepValid(e) & !depCurAlive) {
+            lqDepValid(e) := false.B
+          }
+        }
+      }
+
       // Allocation (4-wide).
       for i <- 0 until 4 do
         val allocHit = doAlloc & allocIsLd(i) & (allocLqPtrs(i).asBits.bits(lqIdxB - 1, 0).asUInt === eU)
@@ -890,18 +1026,12 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           lqSize(e)      := io.alloc(i).memSize
           lqUnsigned(e)  := io.alloc(i).memUnsigned
           lqAddrReady(e) := false.B
-          lqAddr(e)      := 0.U(64)
-          lqRmask(e)     := 0.U(8)
-          lqUncached(e)  := false.B
           lqIssued(e)    := false.B
           lqForceP0(e)   := false.B
           lqDone(e)      := false.B
-          lqValue(e)     := 0.U(64)
           lqTrap(e)      := false.B
-          lqTrapCause(e) := 0.U(6)
-          lqTrapTval(e)  := 0.U(64)
-          lqTrapGaddr(e) := 0.U(64)
           lqWbSent(e)    := false.B
+          lqDepValid(e)  := false.B
         }
 
       // Dual AGU load resolution.
@@ -915,6 +1045,9 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           lqTrapTval(e)  := io.agu(p).vaddr
           lqRmask(e)     := shiftMask8(lqSize(e), io.agu(p).addr.asBits.bits(2, 0).asUInt)
           lqUncached(e)  := io.agu(p).uncached
+          lqDepValid(e)  := aguDepValid(p)
+          lqDepSqIdx(e)  := aguDepSqIdx(p)
+          lqDepFull(e)   := aguDepFull(p)
           when(io.agu(p).misaligned | io.agu(p).accessFault) {
             val effCause = (io.agu(p).faultCause =/= 0.U(6)).?(
               io.agu(p).faultCause,
@@ -930,33 +1063,29 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           }
         }
 
-      // STLF completion (queued and same-cycle AGU).
-      when(doStlfHit & (selStlfIdx === eU)) {
+      // Registered STLF completion.
+      when(doStlfHit & (stlfPipeLqIdx === eU)) {
         lqDone(e)  := true.B
         lqValue(e) := stlfValue
         lqTrap(e)  := false.B
       }
-      for p <- 0 until 2 do
-        when(aguStlfHit(p) & (aguLqIdx(p) === eU)) {
-          lqDone(e)  := true.B
-          lqValue(e) := aguStlfVal(p)
-          lqTrap(e)  := false.B
-        }
 
       // Speculative memory launch.
       when(launchHitE) {
         lqIssued(e) := true.B
       }
 
-      // Memory load responses (Port 0 and Port 1; ignore stale responses from squashed loads).
-      when(resp0HitE & lqLive(e) & lqIssued(e) & !lqKilled(e) & !lqSquashHit(e)) {
+      // Memory load responses (Port 0 and Port 1; ignore stale responses from previously killed
+      // loads. Same-cycle squashed entries become dead immediately and are reinitialized on alloc,
+      // keeping lqSquashHit off the lqValue payload FF cones).
+      when(resp0HitE & lqLive(e) & lqIssued(e) & !lqKilled(e)) {
         lqDone(e)      := true.B
         lqValue(e)     := memRespLdVal
         lqTrap(e)      := io.memResp.bits.busError
         lqTrapCause(e) := DitDahA3Op.CauseLoadAccessFault.U(6)
         lqTrapGaddr(e) := 0.U(64)
       }.otherwise {
-        when(resp1HitE & lqLive(e) & lqIssued(e) & !lqDone(e) & !lqKilled(e) & !lqSquashHit(e)) {
+        when(resp1HitE & lqLive(e) & lqIssued(e) & !lqDone(e) & !lqKilled(e)) {
           when(io.memResp1.bits.miss) {
             lqIssued(e)  := false.B
             lqForceP0(e) := true.B
@@ -1015,20 +1144,18 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     for s <- 0 until sqN do
       val sU = s.U(sqIdxB)
 
+      // Pure-FF committed/speculative live bitmap maintenance.
+      val sqAllocAnyS   = orTreeBool(sqAllocHit(s))
+      sqCommValidReg(s) := (sqCommValidReg(s) & !(sqDrainDone & (sU === sqHeadIdx))) | (!io.trapFlush & sqCommitHit(s))
+      sqSpecValidReg(s) := !io.trapFlush & ((sqSpecValidReg(s) & !sqCommitHit(s) & !sqSquashHit(s)) | sqAllocAnyS)
+
       for i <- 0 until 4 do
         when(sqAllocHit(s)(i)) {
           sqRobPtr(s)    := io.alloc(i).robPtr
           sqSize(s)      := io.alloc(i).memSize
           sqAddrReady(s) := false.B
           sqDataReady(s) := false.B
-          sqAddr(s)      := 0.U(64)
-          sqWmask(s)     := 0.U(8)
-          sqData(s)      := 0.U(64)
-          sqUncached(s)  := false.B
           sqTrap(s)      := false.B
-          sqTrapCause(s) := 0.U(6)
-          sqTrapTval(s)  := 0.U(64)
-          sqTrapGaddr(s) := 0.U(64)
           sqWbSent(s)    := false.B
         }
 
@@ -1091,6 +1218,7 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     }
 
     DitDahA3Formal.safety(parameter) {
+      val sqCommitted     = (sqCommit - sqHead).asBits.bits(sqPtrB - 1, 0).asUInt
       val fPastValid      = RegInit(false.B)
       val prevSqCommit    = RegInit(0.U(sqPtrB))
       val prevSqHead      = RegInit(0.U(sqPtrB))
@@ -1197,22 +1325,37 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         val id = zeroExt(aguLqIdx(p), lqIdxB, reqIdB)
         val issue0 = io.memReq.valid & !io.memReq.bits.isWrite & (io.memReq.bits.reqId === id)
         val issue1 = io.memReq1.valid & (io.memReq1.bits.reqId === id)
-        DitDahA3Formal.assertActive(!aguSpecComplete(p) | !(issue0 | issue1 | aguStlfHit(p)),
+        DitDahA3Formal.assertActive(!aguSpecComplete(p) | !(issue0 | issue1),
           s"agu_spec_no_double_issue_$p")
         DitDahA3Formal.assertActive(!aguStoreMatch(p) | !(aguDirectCand(p) | aguSpecComplete(p)),
           s"agu_store_match_blocks_memory_$p")
-        DitDahA3Formal.assertActive(!aguStlfHit(p) | (aguStoreMatch(p) & readBoolSeq(canForward, aguStlfSqIdx(p), sqIdxB)),
-          s"agu_forward_ready_$p")
-        DitDahA3Formal.assertActive(!stAguBlocksLoad(p) | !(aguDirectCand(p) | aguStlfHit(p) | aguSpecComplete(p)),
+        DitDahA3Formal.assertActive(!stAguBlocksLoad(p) | !(aguDirectCand(p) | aguSpecComplete(p)),
           s"agu_store_overlap_blocks_$p")
       for e <- 0 until lqN do
         val held = (reqValidReg & !reqBitsReg.isWrite & (reqBitsReg.reqId === e.U(reqIdB))) |
           (req1ValidReg & (req1BitsReg.reqId === e.U(reqIdB)))
         DitDahA3Formal.assertActive(!held | lqInFlight(e), s"held_load_in_flight_$e")
+        // The pure-FF live bitmap must be bit-identical to the pointer-derived live mask.
+        val lqLiveRef = {
+          val distRef = (e.U(lqIdxB) - lqHeadIdx).asBits.bits(lqIdxB - 1, 0).asUInt
+          (0.B(1) ## distRef.asBits).asUInt < lqUsed
+        }
+        DitDahA3Formal.assertActive(lqValidReg(e) === lqLiveRef, s"lq_valid_reg_matches_live_$e")
         DitDahA3Formal.assertActive(!(lqLive(e) & !lqDone(e)) | !lqWbSent(e), s"lq_wb_requires_done_$e")
-        DitDahA3Formal.assertActive(!lqStBlocked(e) | !(lqStlfHit(e) | lqMemCand(e)), s"lq_store_overlap_blocks_$e")
-        DitDahA3Formal.assertActive(!lqStoreMatch(e) | !(lqMemCand(e) | lqMem1Cand(e)),
-          s"lq_store_match_blocks_memory_$e")
+        DitDahA3Formal.assertActive(
+          !lqStBlocked(e) | !(lqStlfHit(e) | lqMemCand(e) |
+            (doStlfLaunch & (selStlfIdx === e.U(lqIdxB))) |
+            (doStlfHit & (stlfPipeLqIdx === e.U(lqIdxB))) |
+            (queuedP0 & (selMemLdIdx === e.U(lqIdxB))) |
+            (queuedP1 & (p1CandIdx === e.U(lqIdxB)))),
+          s"lq_store_overlap_blocks_$e"
+        )
+        DitDahA3Formal.assertActive(
+          !lqStoreMatch(e) | !(lqMemCand(e) | lqMem1Cand(e) |
+            (queuedP0 & (selMemLdIdx === e.U(lqIdxB))) |
+            (queuedP1 & (p1CandIdx === e.U(lqIdxB)))),
+          s"lq_store_match_blocks_memory_$e"
+        )
         DitDahA3Formal.assertActive(!lqStlfHit(e) | (lqStoreMatch(e) & readBoolSeq(canForward, lqStlfSqIdx(e), sqIdxB)),
           s"lq_forward_ready_$e")
         val prevSpec = RegInit(false.B)
@@ -1220,6 +1363,24 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           (aguSpecComplete(1) & (aguLqIdx(1) === e.U(lqIdxB)))
         DitDahA3Formal.assertActive(!prevSpec | (lqDone(e) & lqIssued(e) & !lqTrap(e) & !lqInFlight(e)),
           s"agu_spec_completed_$e")
+      DitDahA3Formal.assertActive(
+        !doStlfLaunch | (readBoolSeq(lqStoreMatch, selStlfIdx, lqIdxB) & readBoolSeq(canForward, selStlfSqIdx, sqIdxB)),
+        "do_stlf_launch_forward_ready"
+      )
+      DitDahA3Formal.assertActive(
+        !doStlfHit | (readBoolSeq(lqStoreMatch, stlfPipeLqIdx, lqIdxB) & readBoolSeq(canForward, stlfPipeSqIdx, sqIdxB)),
+        "do_stlf_forward_ready"
+      )
+
+      // The pure-FF committed/speculative store live bitmaps must be bit-identical to the
+      // pointer-derived range masks.
+      for s <- 0 until sqN do
+        val sqCommDistRef = (s.U(sqIdxB) - sqHeadIdx).asBits.bits(sqIdxB - 1, 0).asUInt
+        val sqCommRef     = (0.B(1) ## sqCommDistRef.asBits).asUInt < sqCommitted
+        val sqSpecDistRef = (s.U(sqIdxB) - sqCommitIdx).asBits.bits(sqIdxB - 1, 0).asUInt
+        val sqSpecRef     = (0.B(1) ## sqSpecDistRef.asBits).asUInt < sqSpecCount
+        DitDahA3Formal.assertActive(sqCommValidReg(s) === sqCommRef, s"sq_comm_valid_reg_matches_$s")
+        DitDahA3Formal.assertActive(sqSpecValidReg(s) === sqSpecRef, s"sq_spec_valid_reg_matches_$s")
 
       // 5. Valid wb/wb1 target live entries with distinct ROB pointers; memViolation implies matching live younger LQ.
       val wbTargetsLive = wbLd0Valid.?(readBoolSeq(lqLive, wbLd0Idx, lqIdxB), readBoolSeq(sqSpecLive, wbSt0Idx, sqIdxB))
@@ -1263,6 +1424,7 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     }
 
     DitDahA3Formal.cover(parameter) {
+      val sqCommitted = (sqCommit - sqHead).asBits.bits(sqPtrB - 1, 0).asUInt
       DitDahA3Formal.coverActive(io.memReq.valid & !io.memReq.bits.isWrite & io.memReq.ready, "cover_load_issue")
       DitDahA3Formal.coverActive(io.memReq1.valid & io.memReq1.ready, "cover_load1_issue")
       DitDahA3Formal.coverActive(p0LoadFire & p1LoadFire, "cover_dual_load_launch")
@@ -1276,7 +1438,6 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       DitDahA3Formal.coverActive(queuedP0 & !io.memReq.ready, "cover_queued_p0_stall")
       if parameter.l1DBytes == 0 then
         DitDahA3Formal.coverActive(directP0Valid & io.memReq.ready, "cover_direct_agu_p0")
-      DitDahA3Formal.coverActive(aguStlfHit(0) | aguStlfHit(1), "cover_direct_stlf")
       DitDahA3Formal.coverActive(doStlfHit, "cover_stlf_hit")
       val addrArrives = sqAddrHit.map(hits => orTreeBool(hits))
       val dataArrives = sqDataHit.map(hits => orTreeBool(hits))
@@ -1296,7 +1457,7 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           lqStoreMatch(e) & readBoolSeq(dataArrives, lqStlfSqIdx(e), sqIdxB)
         waited & (selStlfIdx === e.U(lqIdxB)) & (selStlfSqIdx === store)
       }
-      DitDahA3Formal.coverActive(doStlfHit & orTreeBool(waitedForData), "cover_stlf_after_store_data")
+      DitDahA3Formal.coverActive(doStlfLaunch & orTreeBool(waitedForData), "cover_stlf_after_store_data")
       DitDahA3Formal.coverActive(sqDrainDone, "cover_store_commit_drain")
       DitDahA3Formal.coverActive(io.memViolation, "cover_mem_violation")
       DitDahA3Formal.coverActive(
