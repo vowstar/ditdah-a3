@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 # SPDX-License-Identifier: MIT
 
-.PHONY: config check rtl verify-sim verify-spike verify-vector verify-platform verify-coherence verify-smp verify-debug verify-formal verify-production verify-signoff clean
+.PHONY: config check rtl verify-sim verify-spike verify-arch verify-vector verify-platform verify-zephyr verify-coherence verify-smp verify-debug verify-jtag verify-formal verify-production verify-signoff clean
 
 config:
 	configure-ditdah-a3 --output result/ditdah_a3_config.json
@@ -18,11 +18,17 @@ verify-sim:
 verify-spike:
 	python3 -B test/verify_spike.py --output result/verify-spike
 
+verify-arch:
+	python3 -B test/verify_arch_sail.py --output result/verify-arch
+
 verify-vector:
 	python3 -B test/verify_vector.py --output result/verify-vector
 
 verify-platform:
 	python3 -B test/verify_platform_boot.py --output result/verify-platform
+
+verify-zephyr:
+	python3 -B test/verify_zephyr.py --output result/verify-zephyr
 
 verify-coherence:
 	python3 -B test/coherence_bus/tla_trace_replay.py --output result/verify-coherence/tla
@@ -33,6 +39,9 @@ verify-smp:
 
 verify-debug:
 	python3 -B test/verify_debug.py --output result/verify-debug
+
+verify-jtag:
+	python3 -B test/verify_jtag_openocd.py --output result/verify-jtag
 
 verify-formal:
 	python3 -B test/formal_slang.py --output result/verify-formal
