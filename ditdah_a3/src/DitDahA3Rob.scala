@@ -258,6 +258,12 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         val mid = xs.size / 2
         orTreeBool(xs.take(mid)) | orTreeBool(xs.drop(mid))
 
+    def andTreeBool(xs: Seq[Referable[Bool]])(using Block): Referable[Bool] =
+      if xs.size == 1 then xs.head
+      else
+        val mid = xs.size / 2
+        andTreeBool(xs.take(mid)) & andTreeBool(xs.drop(mid))
+
     def orTreeBits(xs: Seq[Referable[Bits]])(using Block): Referable[Bits] =
       if xs.size == 1 then xs.head
       else
@@ -272,11 +278,31 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         val (rv, r) = pickFirst(xs.drop(mid))(mux)
         (lv | rv, mux(lv, l, r))
 
+    def isPow2(n: Int): Boolean = n > 0 && (n & (n - 1)) == 0
+
+    def muxTreeBool(xs: Seq[Referable[Bool]], sel: Referable[UInt], bit: Int)(using Block): Referable[Bool] =
+      if xs.size == 1 then xs.head
+      else
+        val half = xs.size / 2
+        val lo   = muxTreeBool(xs.take(half), sel, bit - 1)
+        val hi   = muxTreeBool(xs.drop(half), sel, bit - 1)
+        sel.asBits.bit(bit - 1).?(hi, lo)
+
+    def muxTreeUInt(xs: Seq[Referable[UInt]], sel: Referable[UInt], bit: Int)(using Block): Referable[UInt] =
+      if xs.size == 1 then xs.head
+      else
+        val half = xs.size / 2
+        val lo   = muxTreeUInt(xs.take(half), sel, bit - 1)
+        val hi   = muxTreeUInt(xs.drop(half), sel, bit - 1)
+        sel.asBits.bit(bit - 1).?(hi, lo)
+
     def readBool(arr: Seq[Reg[Bool]], idx: Referable[UInt])(using Block): Referable[Bool] =
-      orTreeBool((0 until depth).map[Referable[Bool]](e => (idx === e.U(ib)) & arr(e)))
+      if isPow2(depth) then muxTreeBool(arr.map[Referable[Bool]](e => e), idx, ib)
+      else orTreeBool((0 until depth).map[Referable[Bool]](e => (idx === e.U(ib)) & arr(e)))
 
     def readUInt(arr: Seq[Reg[UInt]], idx: Referable[UInt], bits: Int)(using Block): Referable[UInt] =
-      orTreeBits((0 until depth).map[Referable[Bits]](e => (idx === e.U(ib)).?(arr(e).asBits, 0.B(bits)))).asUInt
+      if isPow2(depth) then muxTreeUInt(arr.map[Referable[UInt]](e => e), idx, ib)
+      else orTreeBits((0 until depth).map[Referable[Bits]](e => (idx === e.U(ib)).?(arr(e).asBits, 0.B(bits)))).asUInt
 
     def readBoolOpt(arr: Option[Seq[Reg[Bool]]], idx: Referable[UInt])(using Block): Referable[Bool] =
       arr.map(readBool(_, idx)).getOrElse(false.B)
@@ -285,10 +311,20 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       arr.map(readUInt(_, idx, bits)).getOrElse(0.U(bits))
 
     def readUIntSq(arr: Seq[Reg[UInt]], idx: Referable[UInt], bits: Int)(using Block): Referable[UInt] =
-      orTreeBits((0 until sqN).map[Referable[Bits]](s => (idx === s.U(sqIdxB)).?(arr(s).asBits, 0.B(bits)))).asUInt
+      if isPow2(sqN) then muxTreeUInt(arr.map[Referable[UInt]](e => e), idx, Integer.numberOfTrailingZeros(sqN))
+      else orTreeBits((0 until sqN).map[Referable[Bits]](s => (idx === s.U(sqIdxB)).?(arr(s).asBits, 0.B(bits)))).asUInt
 
     val head = RegInit(0.U(pb))
     val tail = RegInit(0.U(pb))
+
+    // Pre-registered pointer shadows so lane/alloc pointers and bank rows are 0-level flip-flops.
+    val headPlusReg = Seq.tabulate(4)(i => RegInit(i.U(pb)))
+    val tailPlusReg = Seq.tabulate(4)(i => RegInit(i.U(pb)))
+    val banked4: Boolean = depth >= 8 && isPow2(depth)
+    val rowW: Int = if banked4 then ib - 2 else 1
+    val bankRowReg = Seq.fill(4)(RegInit(0.U(rowW)))
+    val usedCountReg = RegInit(0.U(pb))
+    val usedGtReg    = Seq.fill(4)(RegInit(false.B))
 
     // Slim per-entry ROB storage (unified destination register, canonical PC, trace-gated DV payloads).
     val doneArr       = Seq.fill(depth)(RegInit(false.B))
@@ -339,6 +375,9 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val faultRobPtrReg = RegInit(0.U(pb))
     val faultCauseReg  = RegInit(0.U(6))
     val faultPcReg     = RegInit(0.U(64))
+    // True when faultPcReg holds the raw alloc PC (fetch fault), false when the PC is the
+    // canonical value already packed in pcArr(faultRobPtrReg) (writeback load/store/exec fault).
+    val faultPcIsAllocReg = RegInit(false.B)
     val faultTvalReg   = RegInit(0.U(64))
     val faultGaddrReg  = RegInit(0.U(64))
 
@@ -358,21 +397,86 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val stAddrDwOpt    = Option.when(keepStQueue)(Seq.fill(sqN)(RegInit(0.U(paDwW))))
     val headStAddrOpt  = Option.when(keepStQueue)(RegInit(0.U(paDwW)))
 
-    val usedCount   = (tail - head).asBits.bits(pb - 1, 0).asUInt
+    val usedCount: Referable[UInt] = usedCountReg
     val freeSlots   = (depth.U(pb) - usedCount).asBits.bits(pb - 1, 0).asUInt
     val allocCntExt = (0.B(pb - 3) ## io.allocCount.asBits).asUInt
 
     io.headPtr  := head
     io.tailPtr  := tail
-    io.empty    := usedCount === 0.U(pb)
+    io.empty    := !usedGtReg(0)
     io.canAlloc := freeSlots >= allocCntExt
 
     for i <- 0 until 4 do
-      io.allocPtrs(i) := (tail + i.U(pb)).asBits.bits(pb - 1, 0).asUInt
+      io.allocPtrs(i) := tailPlusReg(i)
 
     val headIdx        = head.asBits.bits(ib - 1, 0).asUInt
-    val headDone       = readBool(doneArr, headIdx)
-    val headTrap       = readBool(trapArr, headIdx)
+    val headBank: Referable[UInt] = if banked4 then headIdx.asBits.bits(1, 0).asUInt else 0.U(2)
+    val bankRow: Seq[Referable[UInt]] = bankRowReg.map[Referable[UInt]](e => e)
+
+    def readBanked4Bool(arr: Seq[Reg[Bool]], idxs: Seq[Referable[UInt]])(using Block): Seq[Referable[Bool]] =
+      if banked4 then
+        val bankVals = Seq.tabulate(4)(b =>
+          muxTreeBool(
+            (0 until (depth / 4)).map[Referable[Bool]](r => arr(4 * r + b)),
+            bankRow(b),
+            ib - 2
+          )
+        )
+        Seq.tabulate(4)(i => muxTreeBool(Seq.tabulate(4)(k => bankVals((i + k) % 4)), headBank, 2))
+      else idxs.map(idx => readBool(arr, idx))
+
+    def readBanked4UInt(arr: Seq[Reg[UInt]], idxs: Seq[Referable[UInt]], bits: Int)(using Block): Seq[Referable[UInt]] =
+      if banked4 then
+        val bankVals = Seq.tabulate(4)(b =>
+          muxTreeUInt(
+            (0 until (depth / 4)).map[Referable[UInt]](r => arr(4 * r + b)),
+            bankRow(b),
+            ib - 2
+          )
+        )
+        Seq.tabulate(4)(i => muxTreeUInt(Seq.tabulate(4)(k => bankVals((i + k) % 4)), headBank, 2))
+      else idxs.map(idx => readUInt(arr, idx, bits))
+
+    def readBanked4BoolOpt(arr: Option[Seq[Reg[Bool]]], idxs: Seq[Referable[UInt]])(using Block): Seq[Referable[Bool]] =
+      arr match
+        case Some(a) => readBanked4Bool(a, idxs)
+        case None    => (0 until 4).map[Referable[Bool]](_ => false.B)
+
+    def readBanked4UIntOpt(arr: Option[Seq[Reg[UInt]]], idxs: Seq[Referable[UInt]], bits: Int)(using Block): Seq[Referable[UInt]] =
+      arr match
+        case Some(a) => readBanked4UInt(a, idxs, bits)
+        case None    => (0 until 4).map[Referable[UInt]](_ => 0.U(bits))
+
+    // 4-wide in-order retirement: stores, traps, fences, atomics, sys ops, vector ops, and replays serialize on lane 0;
+    // up to 4 completed loads/ALUs retire simultaneously when DV single-lane memValid trace is disabled.
+    val lanePtrs        = headPlusReg
+    val laneIdxs        = lanePtrs.map(_.asBits.bits(ib - 1, 0).asUInt)
+    val laneDone        = readBanked4Bool(doneArr, laneIdxs)
+    val laneTrap        = readBanked4Bool(trapArr, laneIdxs)
+    val laneMemV        = readBanked4Bool(memValArr, laneIdxs)
+    val laneMemW        = readBanked4Bool(memWrArr, laneIdxs)
+    val laneFtqEnd      = readBanked4Bool(ftqEndArr, laneIdxs)
+    val laneReplay      = readBanked4Bool(replayArr, laneIdxs)
+    val laneBar         = readBanked4Bool(isBarArr, laneIdxs)
+    val laneVec         = readBanked4BoolOpt(isVectorArr, laneIdxs)
+    val laneVecIsStore  = readBanked4BoolOpt(vecIsStoreArr, laneIdxs)
+    val laneEbreak      = readBanked4BoolOpt(isEbreakArr, laneIdxs)
+    val laneInsnLen2    = readBanked4Bool(insnLen2Arr, laneIdxs)
+    val lanePcUnpacked  = readBanked4UInt(pcArr, laneIdxs, pcW).map(p => unpackPc(p))
+    val laneDstKind     = readBanked4UInt(dstKindArr, laneIdxs, 2)
+    val laneDstArch     = readBanked4UInt(dstArchArr, laneIdxs, 5)
+    val laneDstPhys     = readBanked4UInt(dstPhysArr, laneIdxs, dstPhysW)
+    val laneDstOldPhys  = readBanked4UInt(dstOldPhysArr, laneIdxs, dstPhysW)
+    val laneFflags      = readBanked4UIntOpt(fflagsArr, laneIdxs, 5)
+    val laneInsnOpt     = insnArr.map(a => readBanked4UInt(a, laneIdxs, 32))
+    val laneNextPcOpt   = nextPcArr.map(a => readBanked4UInt(a, laneIdxs, 64))
+    val laneValue       = readBanked4UIntOpt(valueArr, laneIdxs, 64)
+    val laneMemAddr     = readBanked4UIntOpt(memAddrArr, laneIdxs, 64)
+    val laneMemMask     = readBanked4UIntOpt(memMaskArr, laneIdxs, 8)
+    val laneMemData     = readBanked4UIntOpt(memDataArr, laneIdxs, 64)
+
+    val headDone       = laneDone(0)
+    val headTrap       = laneTrap(0)
     val headFence      = readBool(isFenceArr, headIdx)
     val headFenceI     = readBool(isFenceIArr, headIdx)
     val headAtomic     = readBoolOpt(isAtomicArr, headIdx)
@@ -383,15 +487,15 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val headDret       = readBoolOpt(isDretArr, headIdx)
     val headWfi        = readBool(isWfiArr, headIdx)
     val headSfence     = readBoolOpt(isSfenceArr, headIdx)
-    val headVector     = readBoolOpt(isVectorArr, headIdx)
+    val headVector     = laneVec(0)
     val headSysOp      = headCsr | headMret | headSret | headMnret | headDret | headWfi | headSfence
     val headFlushOp    = headSysOp | headFenceI
-    val headInsnLen2   = readBool(insnLen2Arr, headIdx)
-    val headPcUnpacked = unpackPc(readUInt(pcArr, headIdx, pcW))
-    val headPcFull     = headTrap.?(faultPcReg, headPcUnpacked)
+    val headInsnLen2   = laneInsnLen2(0)
+    val headPcUnpacked = lanePcUnpacked(0)
+    val headPcFull     = (headTrap & faultPcIsAllocReg).?(faultPcReg, headPcUnpacked)
     val headSeqNextPc  = (headPcUnpacked + headInsnLen2.?(2.U(64), 4.U(64))).asBits.bits(63, 0).asUInt
-    val headDstKind    = readUInt(dstKindArr, headIdx, 2)
-    val headDstPhys    = readUInt(dstPhysArr, headIdx, dstPhysW)
+    val headDstKind    = laneDstKind(0)
+    val headDstPhys    = laneDstPhys(0)
     val headWritesRd   = headDstKind === 1.U(2)
     val headPdst       = headDstPhys.asBits.bits(physB - 1, 0).asUInt
     val trigFireIn     = io.trigFire.getOrElse(false.B)
@@ -401,17 +505,17 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val trigSerIn      = io.trigSerialize.getOrElse(false.B) | stepFlushIn
 
     io.headPc         := headPcFull
-    io.headDone       := (usedCount > 0.U(pb)) & headDone
+    io.headDone       := usedGtReg(0) & headDone
     io.headInsnLen2   := headInsnLen2
-    io.headMemValid   := (usedCount > 0.U(pb)) & readBool(memValArr, headIdx)
-    io.headMemWrite   := readBool(memWrArr, headIdx)
+    io.headMemValid   := usedGtReg(0) & laneMemV(0)
+    io.headMemWrite   := laneMemW(0)
     io.headMemAddr    := readUIntOpt(memVaddrArr, headIdx, 64)
     io.headMemSize    := readUIntOpt(memSizeArr, headIdx, 2)
-    io.headTrap       := (usedCount > 0.U(pb)) & headTrap
-    io.headAtomicDone := (usedCount > 0.U(pb)) & headAtomic & headDone & !headTrap
-    io.headIsFence    := (usedCount > 0.U(pb)) & (headFence | headFenceI | headSfence) & !headTrap
-    io.headIsFenceI   := (usedCount > 0.U(pb)) & headFenceI & !headTrap
-    io.headIsVector   := (usedCount > 0.U(pb)) & headVector & !headTrap
+    io.headTrap       := usedGtReg(0) & headTrap
+    io.headAtomicDone := usedGtReg(0) & headAtomic & headDone & !headTrap
+    io.headIsFence    := usedGtReg(0) & (headFence | headFenceI | headSfence) & !headTrap
+    io.headIsFenceI   := usedGtReg(0) & headFenceI & !headTrap
+    io.headIsVector   := usedGtReg(0) & headVector & !headTrap
 
     // Oldest live barrier (FENCE/FENCE.I/Atomic/CSR/MRET/SRET/MNRET/DRET/WFI/SFENCE/Vector) blocks younger speculative loads.
     val barEntryLive = Seq.tabulate(depth) { e =>
@@ -431,7 +535,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.hasBarrier    := hasBar
     io.barrierRobPtr := barPtr
 
-    io.headLsu.valid       := (usedCount > 0.U(pb)) & !headDone & !headTrap & !trigFireIn & headAtomic
+    io.headLsu.valid       := usedGtReg(0) & !headDone & !headTrap & !trigFireIn & headAtomic
     io.headLsu.robPtr      := head
     io.headLsu.isLoad      := false.B
     io.headLsu.isStore     := false.B
@@ -447,10 +551,10 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.headLsu.writesRd    := headWritesRd
     io.headLsu.imm         := 0.U(64)
 
-    io.headSys.valid    := (usedCount > 0.U(pb)) & !headDone & !headTrap & !trigFireIn & headSysOp
+    io.headSys.valid    := usedGtReg(0) & !headDone & !headTrap & !trigFireIn & headSysOp
     io.headSys.robPtr   := head
     io.headSys.pc       := headPcUnpacked
-    io.headSys.insn     := insnArr.map(readUInt(_, headIdx, 32)).getOrElse(sysInsnReg.get)
+    io.headSys.insn     := laneInsnOpt.map(_(0)).getOrElse(sysInsnReg.get)
     io.headSys.isCsr    := headCsr
     io.headSys.isMret   := headMret
     io.headSys.isSret   := headSret
@@ -465,35 +569,18 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     io.headSys.pdst     := headPdst
     io.headSys.writesRd := headWritesRd
 
-    // 4-wide in-order retirement: stores, traps, fences, atomics, sys ops, vector ops, and replays serialize on lane 0;
-    // up to 4 completed loads/ALUs retire simultaneously when DV single-lane memValid trace is disabled.
-    val lanePtrs   = Seq.tabulate(4)(i => (head + i.U(pb)).asBits.bits(pb - 1, 0).asUInt)
-    val laneIdxs   = lanePtrs.map(_.asBits.bits(ib - 1, 0).asUInt)
-    val laneDone   = laneIdxs.map(readBool(doneArr, _))
-    val laneTrap   = laneIdxs.map(readBool(trapArr, _))
-    val laneMemV   = laneIdxs.map(readBool(memValArr, _))
-    val laneMemW   = laneIdxs.map(readBool(memWrArr, _))
-    val laneFtqEnd = laneIdxs.map(readBool(ftqEndArr, _))
-    val laneFence  = laneIdxs.map(idx => readBool(isFenceArr, idx) | readBool(isFenceIArr, idx) | readBoolOpt(isSfenceArr, idx))
-    val laneAtomic = laneIdxs.map(idx => readBoolOpt(isAtomicArr, idx))
-    val laneSysSer = laneIdxs.map(idx =>
-      readBool(isCsrArr, idx) | readBool(isMretArr, idx) | readBoolOpt(isSretArr, idx) |
-      readBoolOpt(isMnretArr, idx) | readBoolOpt(isDretArr, idx) |
-      readBool(isWfiArr, idx) | readBoolOpt(isSfenceArr, idx) | readBool(isFenceIArr, idx)
-    )
-    val laneReplay = laneIdxs.map(readBool(replayArr, _))
-    val laneVec    = laneIdxs.map(idx => readBoolOpt(isVectorArr, idx))
+    // 4-wide in-order retirement lane reads are declared above alongside the banked-read setup.
 
-    val headReplay     = (usedCount > 0.U(pb)) & laneDone(0) & !laneTrap(0) & laneReplay(0)
+    val headReplay     = usedGtReg(0) & laneDone(0) & !laneTrap(0) & laneReplay(0)
     val headFenceStall = (headFence | headFenceI | headSfence) & !laneTrap(0) & !io.fenceCanRetire
     val effTrap0       = laneTrap(0) | trigTrapFire
 
     val laneCanRet = new Array[Referable[Bool]](4)
-    laneCanRet(0) = !io.irqTake & (usedCount > 0.U(pb)) & !headReplay & ((laneDone(0) & !headFenceStall) | trigTrapFire)
+    laneCanRet(0) = !io.irqTake & usedGtReg(0) & !headReplay & ((laneDone(0) & !headFenceStall) | trigTrapFire)
     for i <- 1 until 4 do
       val memSer = if keepFullTrace then laneMemV(i) else (laneMemV(i) & laneMemW(i))
-      laneCanRet(i) = laneCanRet(i - 1) & !effTrap0 & !trigSerIn & !headFlushOp & !laneFtqEnd(i - 1) & (usedCount > i.U(pb)) &
-        laneDone(i) & !laneTrap(i) & !laneReplay(i) & !laneFence(i) & !laneSysSer(i) & !memSer & !laneAtomic(i) & !laneVec(i)
+      laneCanRet(i) = laneCanRet(i - 1) & !effTrap0 & !trigSerIn & !headFlushOp & !laneFtqEnd(i - 1) & usedGtReg(i) &
+        laneDone(i) & !laneTrap(i) & !laneReplay(i) & !laneBar(i) & !memSer
 
     val stHeadMatch: Referable[Bool] =
       if keepStQueue then
@@ -504,7 +591,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       else false.B
 
     val ret0MemAddr: Referable[UInt] =
-      if keepFullTrace then readUInt(memAddrArr.get, laneIdxs(0), 64)
+      if keepFullTrace then laneMemAddr(0)
       else if keepStQueue then
         val stHIdx = stHeadOpt.get.asBits.bits(sqIdxB - 1, 0).asUInt
         val dw     = stHeadMatch.?(readUIntSq(stAddrDwOpt.get, stHIdx, paDwW), headStAddrOpt.get)
@@ -512,24 +599,23 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       else 0.U(64)
 
     val headSysNextPcOut: Referable[UInt] =
-      nextPcArr.map(readUInt(_, headIdx, 64)).getOrElse(headNpcValidReg.get.?(headNpcValReg.get, headSeqNextPc))
+      laneNextPcOpt.map(_(0)).getOrElse(headNpcValidReg.get.?(headNpcValReg.get, headSeqNextPc))
 
     for i <- 0 until 4 do
-      val idx        = laneIdxs(i)
-      val lPcUnpack  = unpackPc(readUInt(pcArr, idx, pcW))
-      val lLen2      = readBool(insnLen2Arr, idx)
+      val lPcUnpack  = lanePcUnpacked(i)
+      val lLen2      = laneInsnLen2(i)
       val lSeqNextPc = (lPcUnpack + lLen2.?(2.U(64), 4.U(64))).asBits.bits(63, 0).asUInt
       val lTrap      = if i == 0 then effTrap0 else laneTrap(i)
       val lCause     = if i == 0 then trigTrapFire.?(DitDahA3Op.CauseBreakpoint.U(6), laneTrap(0).?(faultCauseReg, 0.U(6))) else 0.U(6)
       val lTval      = if i == 0 then trigTrapFire.?(io.trigTval.getOrElse(0.U(64)), laneTrap(0).?(faultTvalReg, 0.U(64))) else 0.U(64)
       val lGaddr     = if i == 0 then (laneTrap(0) & !trigTrapFire).?(faultGaddrReg, 0.U(64)) else 0.U(64)
-      val lPcOut     = if i == 0 then laneTrap(0).?(faultPcReg, lPcUnpack) else lPcUnpack
-      val lNpcOut    = nextPcArr.map(readUInt(_, idx, 64)).getOrElse(if i == 0 then headSysNextPcOut else lSeqNextPc)
+      val lPcOut     = if i == 0 then (laneTrap(0) & faultPcIsAllocReg).?(faultPcReg, lPcUnpack) else lPcUnpack
+      val lNpcOut    = laneNextPcOpt.map(_(i)).getOrElse(if i == 0 then headSysNextPcOut else lSeqNextPc)
 
-      val dKind    = readUInt(dstKindArr, idx, 2)
-      val dArch    = readUInt(dstArchArr, idx, 5)
-      val dPhys    = readUInt(dstPhysArr, idx, dstPhysW)
-      val dOldPhys = readUInt(dstOldPhysArr, idx, dstPhysW)
+      val dKind    = laneDstKind(i)
+      val dArch    = laneDstArch(i)
+      val dPhys    = laneDstPhys(i)
+      val dOldPhys = laneDstOldPhys(i)
       val isDstInt = dKind === 1.U(2)
       val isDstFp  = if parameter.enableF then dKind === 2.U(2) else false.B
       val isDstVec = if parameter.enableVector then dKind === 3.U(2) else false.B
@@ -537,9 +623,9 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       io.retireRobPtr(i)        := lanePtrs(i)
       io.retire(i).valid        := laneCanRet(i)
       io.retire(i).pc           := lPcOut
-      io.retire(i).insn         := readUIntOpt(insnArr, idx, 32)
+      io.retire(i).insn         := laneInsnOpt.map(_(i)).getOrElse(0.U(32))
       io.retire(i).nextPc       := lNpcOut
-      io.retire(i).ftqEnd       := readBool(ftqEndArr, idx)
+      io.retire(i).ftqEnd       := laneFtqEnd(i)
       io.retire(i).rd           := isDstInt.?(dArch, 0.U(5))
       io.retire(i).writesRd     := isDstInt & !lTrap
       io.retire(i).pdst         := dPhys.asBits.bits(physB - 1, 0).asUInt
@@ -548,24 +634,24 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       io.retire(i).writesFrd    := isDstFp & !lTrap
       io.retire(i).fpPdst       := (if parameter.enableF then dPhys.asBits.bits(fpPhysB - 1, 0).asUInt else 0.U(fpPhysB))
       io.retire(i).fpOldPdst    := (if parameter.enableF then dOldPhys.asBits.bits(fpPhysB - 1, 0).asUInt else 0.U(fpPhysB))
-      io.retire(i).isVector     := readBoolOpt(isVectorArr, idx)
-      io.retire(i).vecIsStore   := readBoolOpt(vecIsStoreArr, idx)
+      io.retire(i).isVector     := laneVec(i)
+      io.retire(i).vecIsStore   := laneVecIsStore(i)
       io.retire(i).vecWritesVd  := isDstVec & !lTrap
       io.retire(i).vecVd        := isDstVec.?(dArch, 0.U(5))
       io.retire(i).vecPhysVd    := (if parameter.enableVector then dPhys.asBits.bits(vecPhysB - 1, 0).asUInt else 0.U(vecPhysB))
       io.retire(i).vecOldPhysVd := (if parameter.enableVector then dOldPhys.asBits.bits(vecPhysB - 1, 0).asUInt else 0.U(vecPhysB))
-      io.retire(i).fflags       := lTrap.?(0.U(5), readUIntOpt(fflagsArr, idx, 5))
-      io.retire(i).value        := readUIntOpt(valueArr, idx, 64)
+      io.retire(i).fflags       := lTrap.?(0.U(5), laneFflags(i))
+      io.retire(i).value        := laneValue(i)
       io.retire(i).trap         := lTrap
-      io.retire(i).isEbreak     := readBoolOpt(isEbreakArr, idx) & !trigTrapFire
+      io.retire(i).isEbreak     := laneEbreak(i) & !trigTrapFire
       io.retire(i).trapCause    := lCause
       io.retire(i).trapTval     := lTval
       io.retire(i).trapGaddr    := lGaddr
       io.retire(i).memValid     := laneMemV(i)
       io.retire(i).memWrite     := laneMemW(i)
-      io.retire(i).memAddr      := (if i == 0 then ret0MemAddr else readUIntOpt(memAddrArr, idx, 64))
-      io.retire(i).memMask      := readUIntOpt(memMaskArr, idx, 8)
-      io.retire(i).memData      := readUIntOpt(memDataArr, idx, 64)
+      io.retire(i).memAddr      := (if i == 0 then ret0MemAddr else laneMemAddr(i))
+      io.retire(i).memMask      := laneMemMask(i)
+      io.retire(i).memData      := laneMemData(i)
 
     val retCnt = Wire(UInt(3))
     retCnt := 0.U(3)
@@ -591,6 +677,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val squashTail = (io.squashRobPtr + 1.U(pb)).asBits.bits(pb - 1, 0).asUInt
     val squashAge  = (io.squashRobPtr - head).asBits.bits(pb - 1, 0).asUInt
     val doAlloc    = io.allocFire & !anyFlush & !io.branchSquash
+    val arrAlloc   = io.allocFire
 
     def allocIsSysOp(i: Int)(using Block): Referable[Bool] =
       io.alloc(i).isCsr | io.alloc(i).isMret |
@@ -605,14 +692,14 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         allocIsSysOp(i) |
         (if parameter.enableVector then io.alloc(i).isVector | io.alloc(i).vecIsStore else false.B)
 
-    val wbValidPre = Seq.tabulate(WbPorts)(w => !anyFlush & io.wb(w).valid)
+    val wbValidArr = Seq.tabulate(WbPorts)(w => io.wb(w).valid)
     val wbIdxPre   = Seq.tabulate(WbPorts)(w => io.wb(w).robPtr.asBits.bits(ib - 1, 0).asUInt)
 
     // Entry updates: allocate, replay mark, and writeback.
     for e <- 0 until depth do
       val eU = e.U(ib)
       for i <- 0 until 4 do
-        val slotHit = doAlloc & (i.U(3) < io.allocCount) & (io.allocPtrs(i).asBits.bits(ib - 1, 0).asUInt === eU)
+        val slotHit = arrAlloc & (i.U(3) < io.allocCount) & (io.allocPtrs(i).asBits.bits(ib - 1, 0).asUInt === eU)
         val hit     = slotHit & io.alloc(i).valid
         when(slotHit & !io.alloc(i).valid) {
           doneArr(e)   := false.B
@@ -685,16 +772,16 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           memMaskArr.foreach(_(e) := 0.U(8))
           memDataArr.foreach(_(e) := 0.U(64))
         }
-      val squashHit = !anyFlush & io.branchSquash & (io.squashRobPtr.asBits.bits(ib - 1, 0).asUInt === eU)
+      val squashHit = io.branchSquash & (io.squashRobPtr.asBits.bits(ib - 1, 0).asUInt === eU)
       when(squashHit) {
         ftqEndArr(e) := true.B
       }
-      val violHit = !anyFlush & io.memViolation & (io.violRobPtr.asBits.bits(ib - 1, 0).asUInt === eU)
+      val violHit = io.memViolation & (io.violRobPtr.asBits.bits(ib - 1, 0).asUInt === eU)
       when(violHit) {
         replayArr(e) := true.B
       }
       for w <- 0 until WbPorts do
-        val wbHit = wbValidPre(w) & (wbIdxPre(w) === eU)
+        val wbHit = wbValidArr(w) & (wbIdxPre(w) === eU)
         when(wbHit) {
           doneArr(e) := true.B
           valueArr.foreach(_(e) := io.wb(w).value)
@@ -714,55 +801,100 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         }
 
     // Oldest-fault side register update (tracks the oldest live trapping entry across alloc, WB, and squash).
-    val faultAge  = (faultRobPtrReg - head).asBits.bits(pb - 1, 0).asUInt
-    val faultSurv = faultValidReg & (faultAge >= retCntExt) & (faultAge < usedCount) &
+    // Since faultRobPtrReg always points at the oldest live trap entry when faultValidReg is set, a live
+    // fault at age 0 forces a trap flush (clearing faultValidReg) and a live fault at age 1..3 blocks its
+    // lane from retiring, so a surviving fault is always at or beyond the retiring prefix under !anyFlush.
+    def ageNotRetiring(age: Referable[UInt])(using Block): Referable[Bool] =
+      (age.asBits.bits(pb - 1, 2) =/= 0.B(pb - 2)) |
+        !muxTreeBool(laneCanRet.toSeq, age.asBits.bits(1, 0).asUInt, 2)
+
+    val faultAge    = (faultRobPtrReg - head).asBits.bits(pb - 1, 0).asUInt
+    val faultAgeGe4 = faultAge.asBits.bits(pb - 1, 2) =/= 0.B(pb - 2)
+    val faultAgeLo2 = faultAge.asBits.bits(1, 0).asUInt
+    val faultSurv   = faultValidReg & (faultAge < usedCount) &
       (!io.branchSquash | (faultAge <= squashAge))
 
-    type WbFaultCand = (
-      Referable[Bool],
-      Referable[UInt],
-      Referable[UInt],
-      Referable[UInt],
-      Referable[UInt],
-      Referable[UInt]
-    )
-
-    def pickOldestWbFault(xs: Seq[WbFaultCand])(using Block): WbFaultCand =
-      if xs.size == 1 then xs.head
-      else
-        val mid = xs.size / 2
-        val l   = pickOldestWbFault(xs.take(mid))
-        val r   = pickOldestWbFault(xs.drop(mid))
-        val takeR = r._1 & (!l._1 | (r._2 <= l._2))
-        (
-          l._1 | r._1,
-          takeR.?(r._2, l._2),
-          takeR.?(r._3, l._3),
-          takeR.?(r._4, l._4),
-          takeR.?(r._5, l._5),
-          takeR.?(r._6, l._6)
-        )
-
-    val wbFaultCands = Seq.tabulate(WbPorts) { w =>
-      val wbAge  = (io.wb(w).robPtr - head).asBits.bits(pb - 1, 0).asUInt
-      val wbSurv = io.wb(w).valid & io.wb(w).trap & (wbAge >= retCntExt) & (wbAge < usedCount) &
-        (!io.branchSquash | (wbAge <= squashAge))
-      (wbSurv, wbAge, io.wb(w).robPtr: Referable[UInt], io.wb(w).trapCause: Referable[UInt],
-        io.wb(w).trapTval: Referable[UInt], io.wb(w).trapGaddr: Referable[UInt])
+    // Split WB fault selection by age >= 4 (in parallel with laneCanRet) vs age 0..3 (gated by
+    // !laneCanRet). Rank WB >= 4 ports and faultSurv via a single parallel pairwise age matrix.
+    val wbAges      = Seq.tabulate(WbPorts)(w => (io.wb(w).robPtr - head).asBits.bits(pb - 1, 0).asUInt)
+    val wbBaseSurvs = Seq.tabulate(WbPorts) { w =>
+      io.wb(w).valid & io.wb(w).trap & (wbAges(w) < usedCount) &
+        (!io.branchSquash | (wbAges(w) <= squashAge))
     }
-    val (wbWinV, wbWinAge, wbWinPtr, wbWinCause, wbWinTval, wbWinGaddr) = pickOldestWbFault(wbFaultCands)
-    val wbWinPc = unpackPc(readUInt(pcArr, wbWinPtr.asBits.bits(ib - 1, 0).asUInt, pcW))
-    val takeWb  = wbWinV & (!faultSurv | (wbWinAge <= faultAge))
+    val wbGe4Flags  = Seq.tabulate(WbPorts)(w => wbAges(w).asBits.bits(pb - 1, 2) =/= 0.B(pb - 2))
+    val wbGe4Survs  = Seq.tabulate(WbPorts)(w => wbBaseSurvs(w) & wbGe4Flags(w))
+    val wbGe4V      = orTreeBool(wbGe4Survs)
 
-    val baseFaultV     = faultSurv | wbWinV
-    val baseFaultPtr   = takeWb.?(wbWinPtr, faultRobPtrReg)
-    val baseFaultCause = takeWb.?(wbWinCause, faultCauseReg)
-    val baseFaultPc    = takeWb.?(wbWinPc, faultPcReg)
-    val baseFaultTval  = takeWb.?(wbWinTval, faultTvalReg)
-    val baseFaultGaddr = takeWb.?(wbWinGaddr, faultGaddrReg)
+    // Parallel one-hot oldest selection among WbPorts (0..7) and faultSurv (index 8);
+    // on equal age, WB beats faultSurv and higher WB index beats lower.
+    val allAge   = wbAges :+ faultAge
+    val allValid = wbGe4Survs :+ faultSurv
+    val allPtr   = Seq.tabulate(WbPorts)(w => io.wb(w).robPtr: Referable[UInt]) :+ (faultRobPtrReg: Referable[UInt])
+    val allCause = Seq.tabulate(WbPorts)(w => io.wb(w).trapCause: Referable[UInt]) :+ (faultCauseReg: Referable[UInt])
+    val allTval  = Seq.tabulate(WbPorts)(w => io.wb(w).trapTval: Referable[UInt]) :+ (faultTvalReg: Referable[UInt])
+    val allGaddr = Seq.tabulate(WbPorts)(w => io.wb(w).trapGaddr: Referable[UInt]) :+ (faultGaddrReg: Referable[UInt])
+
+    val nCands = WbPorts + 1
+    // Compute upper-triangular comparisons once; reuse negation for symmetric pairs.
+    val ltMat = Array.ofDim[Referable[Bool]](nCands, nCands)
+    val leMat = Array.ofDim[Referable[Bool]](nCands, nCands)
+    for i <- 0 until nCands; j <- (i + 1) until nCands do
+      ltMat(i)(j) = allAge(i) < allAge(j)
+      leMat(i)(j) = allAge(i) <= allAge(j)
+
+    // Candidate i beats candidate j if:
+    // - i < WbPorts, j == WbPorts (faultSurv): age(i) <= age(j)  (WB wins ties over faultSurv)
+    // - i < j < WbPorts:                       age(i) <  age(j)  (higher WB index wins ties)
+    // - j < i < WbPorts:                       age(i) <= age(j)  (= !ltMat(j)(i))
+    // - i == WbPorts (faultSurv), j < WbPorts: age(i) <  age(j)  (= !leMat(j)(i))
+    val winOneHot = Seq.tabulate(nCands) { i =>
+      val beatsAll = (0 until nCands).filter(_ != i).map[Referable[Bool]] { j =>
+        val iBeatsJ =
+          if i < WbPorts && j == WbPorts then leMat(i)(j)
+          else if i < j then ltMat(i)(j)
+          else if i < WbPorts then !ltMat(j)(i)
+          else !leMat(j)(i)
+        !allValid(j) | iBeatsJ
+      }
+      allValid(i) & andTreeBool(beatsAll)
+    }
+    val takeGe4Pre = orTreeBool(winOneHot.take(WbPorts))
+    def ohOrUInt(flags: Seq[Referable[Bool]], vals: Seq[Referable[UInt]], w: Int)(using Block): Referable[UInt] =
+      var cur = flags.zip(vals).map[Referable[Bits]] { case (f, v) => f.?(v.asBits, 0.B(w)) }
+      while cur.size > 1 do
+        cur = cur.grouped(2).map[Referable[Bits]](g => if g.size == 2 then g(0) | g(1) else g(0)).toSeq
+      cur.head.asUInt
+
+    val wbLt4Slots = Seq.tabulate(4) { k =>
+      val items = (WbPorts - 1 to 0 by -1).map { w =>
+        val hitK = wbBaseSurvs(w) & !wbGe4Flags(w) & (wbAges(w).asBits.bits(1, 0).asUInt === k.U(2))
+        (
+          hitK,
+          (
+            io.wb(w).robPtr: Referable[UInt],
+            io.wb(w).trapCause: Referable[UInt],
+            io.wb(w).trapTval: Referable[UInt],
+            io.wb(w).trapGaddr: Referable[UInt]
+          )
+        )
+      }
+      pickFirst(items) { (sel, l, r) =>
+        (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4))
+      }
+    }
+
+    val lt4Active = Seq.tabulate(4)(k => wbLt4Slots(k)._1 & !laneCanRet(k))
+    val lt4Items  = Seq.tabulate(4) { k =>
+      val (_, (ptrK, causeK, tvalK, gaddrK)) = wbLt4Slots(k)
+      (lt4Active(k), (k.U(2): Referable[UInt], ptrK, causeK, tvalK, gaddrK))
+    }
+    val (lt4WinV, (lt4WinAge2, lt4WinPtr, lt4WinCause, lt4WinTval, lt4WinGaddr)) =
+      pickFirst(lt4Items) { (sel, l, r) =>
+        (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4), sel.?(l._5, r._5))
+      }
 
     val allocTrapItems = Seq.tabulate(4) { i =>
-      val aV = doAlloc & io.alloc(i).valid & (i.U(3) < io.allocCount) & io.alloc(i).trap
+      val aV = io.allocFire & !io.branchSquash & io.alloc(i).valid & (i.U(3) < io.allocCount) & io.alloc(i).trap
       (
         aV,
         (
@@ -779,25 +911,33 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4), sel.?(l._5, r._5))
       }
 
-    val takeAlloc  = !baseFaultV & allocTrapV
-    val fCandV     = baseFaultV | allocTrapV
-    val fCandPtr   = takeAlloc.?(allocTrapPtr, baseFaultPtr)
-    val fCandCause = takeAlloc.?(allocTrapCause, baseFaultCause)
-    val fCandPc    = takeAlloc.?(allocTrapPc, baseFaultPc)
-    val fCandTval  = takeAlloc.?(allocTrapTval, baseFaultTval)
-    val fCandGaddr = takeAlloc.?(allocTrapGaddr, baseFaultGaddr)
+    // Include allocTrap as the 10th one-hot candidate when neither faultSurv nor wbGe4V is valid.
+    val takeAllocNoLt4 = !faultSurv & !wbGe4V & allocTrapV
+    val noLt4Flags     = winOneHot :+ takeAllocNoLt4
+    val noLt4Ptr       = ohOrUInt(noLt4Flags, allPtr   :+ allocTrapPtr,   pb)
+    val noLt4Cause     = ohOrUInt(noLt4Flags, allCause :+ allocTrapCause, 6)
+    val noLt4Tval      = ohOrUInt(noLt4Flags, allTval  :+ allocTrapTval,  64)
+    val noLt4Gaddr     = ohOrUInt(noLt4Flags, allGaddr :+ allocTrapGaddr, 64)
 
-    when(anyFlush) {
-      faultValidReg := false.B
-    }.otherwise {
-      faultValidReg := fCandV
-      when(fCandV) {
-        faultRobPtrReg := fCandPtr
-        faultCauseReg  := fCandCause
-        faultPcReg     := fCandPc
-        faultTvalReg   := fCandTval
-        faultGaddrReg  := fCandGaddr
-      }
+    val takeLt4 = lt4WinV & (!faultSurv | faultAgeGe4 | (lt4WinAge2 <= faultAgeLo2))
+    val takeGe4 = !lt4WinV & takeGe4Pre
+    val takeWb  = takeLt4 | takeGe4
+    val baseFaultV         = faultSurv | lt4WinV | wbGe4V
+    // A writeback fault passed fetch, so its PC is canonical and lives in pcArr(faultRobPtrReg):
+    // its 64-bit value is reconstructed at the ROB head from headPcUnpacked, no pcArr read here.
+    val baseFaultPcIsAlloc = !takeWb & faultSurv & faultPcIsAllocReg
+    val takeAlloc          = !baseFaultV & allocTrapV
+    val fCandV             = baseFaultV | allocTrapV
+    val fCandPcIsAlloc     = takeAlloc | baseFaultPcIsAlloc
+
+    faultValidReg     := !anyFlush & fCandV
+    faultPcIsAllocReg := !anyFlush & fCandV & fCandPcIsAlloc
+    faultRobPtrReg    := takeLt4.?(lt4WinPtr,   noLt4Ptr)
+    faultCauseReg     := takeLt4.?(lt4WinCause, noLt4Cause)
+    faultTvalReg      := takeLt4.?(lt4WinTval,  noLt4Tval)
+    faultGaddrReg     := takeLt4.?(lt4WinGaddr, noLt4Gaddr)
+    when(takeAllocNoLt4) {
+      faultPcReg := allocTrapPc
     }
 
     // Oldest-sys instruction side register update (when full insnArr is omitted).
@@ -806,7 +946,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       val sPtrR   = sysRobPtrReg.get
       val sInsnR  = sysInsnReg.get
       val sysAge  = (sPtrR - head).asBits.bits(pb - 1, 0).asUInt
-      val sysSurv = sValidR & (sysAge >= retCntExt) & (sysAge < usedCount) &
+      val sysSurv = sValidR & ageNotRetiring(sysAge) & (sysAge < usedCount) &
         (!io.branchSquash | (sysAge <= squashAge))
       var sCandV: Referable[Bool]    = sysSurv
       var sCandPtr: Referable[UInt]  = sPtrR
@@ -866,19 +1006,23 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       val stPop      = laneCanRet(0) & !effTrap0 & stHeadMatch
       val stHeadNext = stPop.?((stH + 1.U(sqPtrB)).asBits.bits(sqPtrB - 1, 0).asUInt, stH)
 
-      val stRem = (stT - stHeadNext).asBits.bits(sqPtrB - 1, 0).asUInt
-      val (stKillFound, stFirstKillPtr) = pickFirst((0 until sqN).map { k =>
-        val pK    = (stHeadNext + k.U(sqPtrB)).asBits.bits(sqPtrB - 1, 0).asUInt
-        val idxK  = pK.asBits.bits(sqIdxB - 1, 0).asUInt
-        val inRem = k.U(sqPtrB) < stRem
-        val sAge  = (readUIntSq(stRob, idxK, pb) - head).asBits.bits(pb - 1, 0).asUInt
-        (inRem & (sAge > squashAge), pK)
-      })((sel, a, b) => sel.?(a, b))
-      val stSurvTail = stKillFound.?(stFirstKillPtr, stT)
+      val stKillLive = Seq.tabulate(sqN) { s =>
+        val sAge = (stRob(s) - head).asBits.bits(pb - 1, 0).asUInt
+        stLive(s) & (sAge > squashAge)
+      }
+      val hiStItems = Seq.tabulate(sqN)(s => (stKillLive(s) & (s.U(sqIdxB) >= stHeadIdx), s.U(sqIdxB): Referable[UInt]))
+      val loStItems = Seq.tabulate(sqN)(s => (stKillLive(s) & (s.U(sqIdxB) < stHeadIdx), s.U(sqIdxB): Referable[UInt]))
+      val (hiStV, hiStIdx) = pickFirst(hiStItems)((sel, a, b) => sel.?(a, b))
+      val (loStV, loStIdx) = pickFirst(loStItems)((sel, a, b) => sel.?(a, b))
+      val stKillFound    = hiStV | loStV
+      val stFirstKillIdx = hiStV.?(hiStIdx, loStIdx)
+      val stFirstDist    = (stFirstKillIdx - stHeadIdx).asBits.bits(sqIdxB - 1, 0).asUInt
+      val stFirstKillPtr = (stH + (0.B(1) ## stFirstDist.asBits).asUInt).asBits.bits(sqPtrB - 1, 0).asUInt
+      val stSurvTail     = stKillFound.?(stFirstKillPtr, stT)
 
       val lsuStPorts = Seq(4, 5)
       for w <- lsuStPorts do
-        val wbSt = !anyFlush & io.wb(w).valid & io.wb(w).memValid & io.wb(w).memWrite
+        val wbSt = io.wb(w).valid & io.wb(w).memValid & io.wb(w).memWrite
         val wbDw = io.wb(w).memAddr.asBits.bits(paB - 1, 3).asUInt
         when(wbSt & (io.wb(w).robPtr === head)) {
           headDw := wbDw
@@ -887,12 +1031,12 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       for s <- 0 until sqN do
         val sU = s.U(sqIdxB)
         for i <- 0 until 4 do
-          when(doAlloc & allocIsSt(i) & (stAllocPtr(i).asBits.bits(sqIdxB - 1, 0).asUInt === sU)) {
+          when(io.allocFire & !io.branchSquash & allocIsSt(i) & (stAllocPtr(i).asBits.bits(sqIdxB - 1, 0).asUInt === sU)) {
             stRob(s) := io.allocPtrs(i)
             stDw(s)  := 0.U(paDwW)
           }
         for w <- lsuStPorts do
-          val wbSt = !anyFlush & io.wb(w).valid & io.wb(w).memValid & io.wb(w).memWrite
+          val wbSt = io.wb(w).valid & io.wb(w).memValid & io.wb(w).memWrite
           val wbDw = io.wb(w).memAddr.asBits.bits(paB - 1, 3).asUInt
           when(wbSt & stLive(s) & (stRob(s) === io.wb(w).robPtr)) {
             stDw(s) := wbDw
@@ -913,20 +1057,25 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       }
 
     // Pointer transitions.
-    when(anyFlush) {
-      head := 0.U(pb)
-      tail := 0.U(pb)
-    }.otherwise {
-      when(io.branchSquash) {
-        head := nextHead
-        tail := squashTail
-      }.otherwise {
-        head := nextHead
-        when(doAlloc) {
-          tail := (tail + allocCntExt).asBits.bits(pb - 1, 0).asUInt
-        }
-      }
-    }
+    val tailAfterAlloc = (tail + allocCntExt).asBits.bits(pb - 1, 0).asUInt
+    val nextHeadFinal  = anyFlush.?(0.U(pb), nextHead)
+    val nextTailFinal  = anyFlush.?(0.U(pb), io.branchSquash.?(squashTail, doAlloc.?(tailAfterAlloc, tail)))
+    head := nextHeadFinal
+    tail := nextTailFinal
+    for i <- 0 until 4 do
+      headPlusReg(i) := (nextHeadFinal + i.U(pb)).asBits.bits(pb - 1, 0).asUInt
+      tailPlusReg(i) := (nextTailFinal + i.U(pb)).asBits.bits(pb - 1, 0).asUInt
+    val nextUsedFinal = (nextTailFinal - nextHeadFinal).asBits.bits(pb - 1, 0).asUInt
+    usedCountReg := nextUsedFinal
+    for i <- 0 until 4 do
+      usedGtReg(i) := nextUsedFinal > i.U(pb)
+    if banked4 then
+      val nextHeadIdx   = nextHeadFinal.asBits.bits(ib - 1, 0).asUInt
+      val nextHeadBank  = nextHeadIdx.asBits.bits(1, 0).asUInt
+      val nextHeadRow   = nextHeadIdx.asBits.bits(ib - 1, 2).asUInt
+      val nextHeadRowP1 = (nextHeadRow + 1.U(rowW)).asBits.bits(rowW - 1, 0).asUInt
+      for b <- 0 until 4 do
+        bankRowReg(b) := (b.U(2) < nextHeadBank).?(nextHeadRowP1, nextHeadRow)
 
     // Embedded Formal SVA Layers (Assume / Safety / Cover).
     val prevFlush = RegInit(false.B)
@@ -960,6 +1109,27 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       )
       for i <- 1 until 4 do
         DitDahA3Formal.assertActive(!(laneCanRet(i) & laneMemV(i) & laneMemW(i)), s"rob_no_store_lane_$i")
+      for i <- 0 until 4 do
+        DitDahA3Formal.assertActive(
+          headPlusReg(i) === (head + i.U(pb)).asBits.bits(pb - 1, 0).asUInt,
+          s"rob_head_shadow_$i"
+        )
+        DitDahA3Formal.assertActive(
+          tailPlusReg(i) === (tail + i.U(pb)).asBits.bits(pb - 1, 0).asUInt,
+          s"rob_tail_shadow_$i"
+        )
+      val expUsedCount = (tail - head).asBits.bits(pb - 1, 0).asUInt
+      DitDahA3Formal.assertActive(usedCountReg === expUsedCount, "rob_used_count_shadow")
+      for i <- 0 until 4 do
+        DitDahA3Formal.assertActive(usedGtReg(i) === (expUsedCount > i.U(pb)), s"rob_used_gt_shadow_$i")
+      if banked4 then
+        val expHeadRow   = headIdx.asBits.bits(ib - 1, 2).asUInt
+        val expHeadRowP1 = (expHeadRow + 1.U(rowW)).asBits.bits(rowW - 1, 0).asUInt
+        for b <- 0 until 4 do
+          DitDahA3Formal.assertActive(
+            bankRowReg(b) === (b.U(2) < headBank).?(expHeadRowP1, expHeadRow),
+            s"rob_bank_row_shadow_$b"
+          )
 
       // Inductive oldest-fault side register invariant.
       val faultIdx = faultRobPtrReg.asBits.bits(ib - 1, 0).asUInt
@@ -995,6 +1165,11 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           val idxK = (head + k.U(pb)).asBits.bits(ib - 1, 0).asUInt
           (k.U(pb) < sAge) & (k.U(pb) < usedCount) & isSysAt(idxK)
         }.reduce(_ | _)
+        val sysUncoveredByBar = (0 until depth).map[Referable[Bool]] { k =>
+          val idxK = (head + k.U(pb)).asBits.bits(ib - 1, 0).asUInt
+          (k.U(pb) < usedCount) & isSysAt(idxK) & !readBool(isBarArr, idxK)
+        }.reduce(_ | _)
+        DitDahA3Formal.assertActive(!sysUncoveredByBar, "rob_bar_covers_sys")
         DitDahA3Formal.assertActive(sValidR === anyLiveSys, "rob_sys_valid_exact")
         DitDahA3Formal.assertActive(
           !sValidR | ((sAge < usedCount) & isSysAt(sIdx) & !olderSysThanSide),
