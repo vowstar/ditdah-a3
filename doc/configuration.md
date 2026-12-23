@@ -47,6 +47,7 @@ build-ditdah-a3 --config result/checked.json --no-trace --no-formal-layers --out
 | `asidBits` / `vmidBits` | `16` / `14` | `0, 4, 9, 16` / `0, 4, 7, 14` | Hardware tag widths |
 | `l1IBytes` / `l1DBytes` | `32768` / `32768` | `0, 4096, 16384, 32768, 65536` / `0, 4096, 32768, 65536` | 4-way L1I and 4-way WB L1D (`l1DMshrEntries` in `2, 4, 8`) |
 | `l2CacheBytes` | `0` | `0`, `8192`, `65536`, `131072`, `262144`, `524288` | 8-way inclusive private L2 |
+| `l3CacheBytes` | `0` | `0`, `8192`, `65536`, `524288`..`8388608` (pow2) | 4-way shared inclusive WB L3 in HN-F (requires `chiInterconnect=true`) |
 | `chiInterconnect` / `chiTopology` | `false` / `Crossbar` | `Crossbar`, `Ring` | AMBA 5 CHI-E cluster fabric |
 | `chiDataBits` / `chiLCreditDepth` | `256` / `4` | `128, 256, 512` / `2..15` | Requires `chiLCreditDepth >= 2*chiPipelineStages + 2` |
 | `externalChiMode` | `None` | `None`, `Rnf`, `Peer`, `Snf`, `ExposeRnf`, `ExposeCoherentPeer`, `ExposeSnf` | Requires `chiInterconnect=true` |
@@ -54,7 +55,7 @@ build-ditdah-a3 --config result/checked.json --no-trace --no-formal-layers --out
 
 ## Debug, RAS, Tapeout, and Memory Regions
 
-- Interrupt and RAS hooks: `enablePlic` (`plicSources` in `1..63`, `plicPriorityBits` in `1..8`, PLIC 1.0 mapped at `0x0C00_0000`), `enableEcc` (L1D/L2 Hamming(72,64) SECDED ECC with RERI 1.0 error bank mapped at `0x0201_0000`, `reriRecords` in `1..16`).
+- Interrupt and RAS hooks: `enablePlic` (`plicSources` in `1..63`, `plicPriorityBits` in `1..8`, PLIC 1.0 mapped at `0x0C00_0000`), `enableEcc` (L1D/L2/L3 Hamming(72,64) SECDED ECC with RERI 1.0 error bank mapped at `0x0201_0000`, `reriRecords` in `1..16`).
 - Debug and system hooks: `enableDebug`, `jtagIdcode` (32-bit, bit 0 set, default `0x10a30001`), `debugTriggers` (`0`, `2`, `4`, `8`), `enablePowerCtrl` (Q-Channel), `enableDftPins`, `enableExternalResetVector`, `enablePerHartReset`, `enableSmrnmi`, `rnmiVector`.
 - `memoryRegions` defines non-overlapping, 8-byte aligned address windows (`base`, `size`, `readable`, `writable`, `executable`, `device`, `atomic`, `dataCacheable`). Device regions cannot be executable, atomic, or data-cacheable; atomic regions must be readable and writable.
 - All `StorageArray` instances emitted in `result/rtl` are behavioral models for simulation and must be replaced with FPGA BRAM wrappers (`scripts/replace_memories_fpga.py`) or foundry SRAM wrappers before synthesis.

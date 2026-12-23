@@ -29,12 +29,12 @@ Unavailable external tools are never counted as passing evidence.
 | `make verify-vector` | RVA23S64 RVV 1.0 Spike tandem checks, LAPACK kernels, VLEN 256/512 lint | `result/verify-vector` |
 | `make verify-platform` | Compiled Sv48 kernel boot, `Sstc` timer, and OpenSBI boot gate | `result/verify-platform` |
 | `make verify-zephyr` | Zephyr RTOS boot and UART console check + negative control | `result/verify-zephyr` |
-| `make verify-coherence` | Exhaustive TLA+ model check (159,177 states + buggy models), CHI-E Crossbar/Ring trace replay, 18 RVWMO litmus tests, and 52k torture | `result/verify-coherence` |
-| `make verify-smp` | 2-, 4-, and 5-core coherent SMP cluster tests (`coherence`, `atomics`, `ipi_sv48`, `coherent_dma`) and negative controls | `result/verify-smp` |
+| `make verify-coherence` | Exhaustive TLA+ model check (159,177 states + buggy models), CHI-E Crossbar/Ring/L3+ECC trace replay, 18 RVWMO litmus tests, and 52k torture | `result/verify-coherence` |
+| `make verify-smp` | 2-, 4-, 2+L3, and 5-core coherent SMP cluster tests (`coherence`, `atomics`, `ipi_sv48`, `coherent_dma`, `l3_eviction_hit`) and negative controls | `result/verify-smp` |
 | `make verify-debug` | JTAG DTM, CDC DMI, DM/SBA, `Sdtrig`, `Smrnmi`, Q-Channel, DFT, and negative controls | `result/verify-debug` |
 | `make verify-jtag` | External OpenOCD + GDB JTAG `remote_bitbang` halt/step/SBA checks + negative control | `result/verify-jtag` |
-| `make verify-ras` | PLIC 1.0, L1D/L2 SECDED Hamming(72,64) ECC, and RERI 1.0 unit + cluster tests | `result/verify-ras` |
-| `make verify-formal` | 28-unit unbounded SymbiYosys `prove` + `cover` + fault-injection negative controls via `yosys-slang` | `result/verify-formal` |
+| `make verify-ras` | PLIC 1.0, L1D/L2/L3 SECDED Hamming(72,64) ECC, and RERI 1.0 unit + cluster tests | `result/verify-ras` |
+| `make verify-formal` | 30-unit unbounded SymbiYosys `prove` + `cover` + fault-injection negative controls via `yosys-slang` | `result/verify-formal` |
 | `make verify-production` | Production `--no-trace --no-formal-layers` build, FPGA `StorageArray` replacement, leak audit, and strict Verilator `-Wall` lint | `result/verify-production` |
 | `make verify-signoff` | Runs all core targets above (plus `reuse lint`); external-tool gates run separately | `result/` |
 

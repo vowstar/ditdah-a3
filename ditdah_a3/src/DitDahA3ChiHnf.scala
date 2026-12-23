@@ -298,6 +298,8 @@ case class DitDahA3ChiHnfParameter(
   pocEntries: Int = 4,
   dirEntries: Int = 16,
   dirWays: Int = 1,
+  l3CacheBytes: Int = 0,
+  enableEcc: Boolean = false,
   enableFormalLayers: Boolean = false,
   exportIdle: Boolean = false
 ) extends Parameter derives ReadWriter:
@@ -306,6 +308,10 @@ case class DitDahA3ChiHnfParameter(
   require(dirEntries >= 2 && (dirEntries & (dirEntries - 1)) == 0, s"HN-F dirEntries must be power of 2 >= 2, got $dirEntries")
   require(Set(1, 2, 4).contains(dirWays), s"HN-F dirWays must be 1, 2, or 4, got $dirWays")
   require(dirEntries >= dirWays * 2, s"HN-F dirEntries ($dirEntries) must be >= 2 * dirWays ($dirWays)")
+  require(
+    l3CacheBytes == 0 || (l3CacheBytes >= dirWays * 128 && (l3CacheBytes % (dirWays * 64) == 0) && dirEntries == l3CacheBytes / 64),
+    s"HN-F l3CacheBytes ($l3CacheBytes) must be 0 or match dirEntries ($dirEntries) * 64 with >= 2 sets per way"
+  )
   require(rnfNodeIds.nonEmpty && rnfNodeIds.size <= 4, s"HN-F requires 1..4 RN-F node IDs, got ${rnfNodeIds.size}")
   require(rniNodeIds.size <= 2, s"HN-F supports 0..2 RN-I node IDs, got ${rniNodeIds.size}")
   private val maxNode = (1 << chi.nodeIdBits) - 1
@@ -316,7 +322,9 @@ case class DitDahA3ChiHnfParameter(
   def numRnf: Int = rnfNodeIds.size
   def numRni: Int = rniNodeIds.size
   def dirSets: Int = dirEntries / dirWays
-  def useSramDir: Boolean = dirWays > 1 || dirEntries > 64
+  def hasL3: Boolean = l3CacheBytes > 0
+  def hasL3Ecc: Boolean = hasL3 && enableEcc
+  def useSramDir: Boolean = hasL3 || dirWays > 1 || dirEntries > 64
   def lineBeats: Int = 512 / chi.dataBits
   def dataBytes: Int = chi.dataBits / 8
 
@@ -327,13 +335,15 @@ class DitDahA3ChiHnfProbe(parameter: DitDahA3ChiHnfParameter)
     extends DVBundle[DitDahA3ChiHnfParameter, DitDahA3ChiHnfLayers](parameter)
 
 class DitDahA3ChiHnfIO(parameter: DitDahA3ChiHnfParameter) extends HWBundle(parameter):
-  val clock  = Flipped(new ClockBundle)
-  val reset  = Flipped(new ResetBundle)
-  val icn    = Flipped(new ChiELinkPort(parameter.chi, hasSnp = true))
-  val snpTgt = Aligned(new ChiSnpTargetBundle(parameter.chi.nodeIdBits))
-  val mem    = Aligned(new ChiELinkPort(parameter.chi, hasSnp = false))
-  val status = Aligned(new PulseBundle)
-  val idle   = Option.when(parameter.exportIdle)(Aligned(Bool()))
+  val clock      = Flipped(new ClockBundle)
+  val reset      = Flipped(new ResetBundle)
+  val icn        = Flipped(new ChiELinkPort(parameter.chi, hasSnp = true))
+  val snpTgt     = Aligned(new ChiSnpTargetBundle(parameter.chi.nodeIdBits))
+  val mem        = Aligned(new ChiELinkPort(parameter.chi, hasSnp = false))
+  val status     = Aligned(new PulseBundle)
+  val idle       = Option.when(parameter.exportIdle)(Aligned(Bool()))
+  val l3HitPulse = Option.when(parameter.hasL3)(Aligned(Bool()))
+  val eccEvent   = Option.when(parameter.hasL3Ecc)(Aligned(new DitDahA3ReriEvent))
 
 @generator
 object DitDahA3ChiHnf
@@ -352,6 +362,8 @@ object DitDahA3ChiHnf
     val rnfIdxW    = log2Ceil(numRnf)
     val pocCount   = parameter.pocEntries
     val pocIdxW    = log2Ceil(pocCount)
+    val hasL3      = parameter.hasL3
+    val hasL3Ecc   = parameter.hasL3Ecc
     val useSramDir = parameter.useSramDir
     val dirWays    = parameter.dirWays
     val dirWayW    = log2Ceil(dirWays)
@@ -362,6 +374,9 @@ object DitDahA3ChiHnf
     val lineBeats  = parameter.lineBeats
     val beatIdxW   = log2Ceil(lineBeats)
     val dataBytes  = parameter.dataBytes
+    val l3WordsPerBeat = p.dataBits / 64
+    val l3StoreBits    = if hasL3Ecc then l3WordsPerBeat * 72 else p.dataBits
+    val l3AddrW        = dirIdxW + (if lineBeats > 1 then beatIdxW else 0)
     val singleSize = Integer.numberOfTrailingZeros(dataBytes)
     val hnfIdU     = parameter.hnfNodeId.U(p.nodeIdBits)
     val snfIdU     = parameter.snfNodeId.U(p.nodeIdBits)
@@ -523,27 +538,63 @@ object DitDahA3ChiHnf
     val dirDirty    = Option.when(!useSramDir)(Seq.fill(dirCount)(RegInit(false.B)))
     val dirUnique   = Option.when(!useSramDir)(Seq.fill(dirCount)(RegInit(false.B)))
 
-    val dirMetaW     = dirTagW + numRnf + 1 + rnfIdxW + 1 + 1
+    val dirMetaW     = (if hasL3 then 3 else 0) + dirTagW + numRnf + 1 + rnfIdxW + 1 + 1
     val sramRdEn     = Option.when(useSramDir)(Wire(Bool()))
     val sramRdSet    = Option.when(useSramDir)(Wire(UInt(dirIdxW)))
     val sramWrEn     = Option.when(useSramDir)(Wire(Bool()))
     val sramWrSet    = Option.when(useSramDir)(Wire(UInt(dirIdxW)))
     val sramWrWay    = Option.when(useSramDir)(Wire(UInt(dirWayW)))
     val sramWrData   = Option.when(useSramDir)(Wire(UInt(dirMetaW)))
-    val sramValidVec = Option.when(useSramDir)(Seq.fill(dirWays)(RegInit(0.B(dirCount))))
-    val sramRdValid  = Option.when(useSramDir)(RegInit(0.B(dirWays)))
+    val sramValidVec = Option.when(useSramDir && !hasL3)(Seq.fill(dirWays)(RegInit(0.B(dirCount))))
+    val sramRdValid  = Option.when(useSramDir && !hasL3)(RegInit(0.B(dirWays)))
+    val l3InitDone   = Option.when(hasL3)(RegInit(false.B))
+    val l3InitSet    = Option.when(hasL3)(RegInit(0.U(dirIdxW)))
     val sramVictimRr = Option.when(useSramDir)(RegInit(0.U(dirWayW)))
     val sramReads    = Option.when(useSramDir) {
       Seq.tabulate(dirWays) { w =>
+        val wayWrEn = if hasL3 then (!l3InitDone.get) | (sramWrEn.get & (sramWrWay.get === w.U(dirWayW)))
+          else sramWrEn.get & (sramWrWay.get === w.U(dirWayW))
+        val wayWrSet  = if hasL3 then (!l3InitDone.get).?(l3InitSet.get, sramWrSet.get) else sramWrSet.get
+        val wayWrData = if hasL3 then (!l3InitDone.get).?(0.U(dirMetaW), sramWrData.get) else sramWrData.get
         StorageArray(
           s"chiHnfDir_w$w",
           dirCount,
           dirMetaW,
           sramRdSet.get,
-          sramWrSet.get,
-          sramWrData.get,
-          sramWrEn.get & (sramWrWay.get === w.U(dirWayW)),
+          wayWrSet,
+          wayWrData,
+          wayWrEn,
           sramRdEn.get,
+          io.clock.clock
+        )
+      }
+    }
+    if hasL3 then
+      when(!l3InitDone.get) {
+        when(l3InitSet.get === (dirCount - 1).U(dirIdxW)) {
+          l3InitDone.get := true.B
+        }.otherwise {
+          l3InitSet.get := addW(l3InitSet.get, 1.U(dirIdxW), dirIdxW)
+        }
+      }
+    val l3DataRdEn   = Option.when(hasL3)(Wire(Bool()))
+    val l3DataRdWay  = Option.when(hasL3)(Wire(UInt(dirWayW)))
+    val l3DataRdAddr = Option.when(hasL3)(Wire(UInt(l3AddrW)))
+    val l3DataWrEn   = Option.when(hasL3)(Wire(Bool()))
+    val l3DataWrWay  = Option.when(hasL3)(Wire(UInt(dirWayW)))
+    val l3DataWrAddr = Option.when(hasL3)(Wire(UInt(l3AddrW)))
+    val l3DataWrData = Option.when(hasL3)(Wire(UInt(l3StoreBits)))
+    val l3DataReads  = Option.when(hasL3) {
+      Seq.tabulate(dirWays) { w =>
+        StorageArray(
+          s"l3Data_w$w",
+          dirCount * lineBeats,
+          l3StoreBits,
+          l3DataRdAddr.get,
+          l3DataWrAddr.get,
+          l3DataWrData.get,
+          l3DataWrEn.get & (l3DataWrWay.get === w.U(dirWayW)),
+          l3DataRdEn.get & (l3DataRdWay.get === w.U(dirWayW)),
           io.clock.clock
         )
       }
@@ -552,6 +603,8 @@ object DitDahA3ChiHnf
     val pocDirLoaded   = Option.when(useSramDir)(Seq.fill(pocCount)(RegInit(false.B)))
     val pocDirWrPend   = Option.when(useSramDir)(Seq.fill(pocCount)(RegInit(false.B)))
     val pocDirValid    = Option.when(useSramDir)(Seq.fill(pocCount)(RegInit(false.B)))
+    val pocDirL3Valid  = Option.when(hasL3)(Seq.fill(pocCount)(RegInit(false.B)))
+    val pocDirL3Dirty  = Option.when(hasL3)(Seq.fill(pocCount)(RegInit(false.B)))
     val pocDirEntryTag = Option.when(useSramDir)(Seq.fill(pocCount)(RegInit(0.U(dirTagW))))
     val pocDirSharers  = Option.when(useSramDir)(Seq.fill(pocCount)(RegInit(0.B(numRnf))))
     val pocDirHasOwner = Option.when(useSramDir)(Seq.fill(pocCount)(RegInit(false.B)))
@@ -684,22 +737,40 @@ object DitDahA3ChiHnf
     // -------------------------------------------------------------------------
     // 4. Non-Blocking Multi-MSHR PoC Tracker (pocEntries = 2..8)
     // -------------------------------------------------------------------------
-    val pIdle           = 0.U(4)
-    val pLookup         = 1.U(4)
-    val pSnpSend        = 2.U(4)
-    val pSnpWait        = 3.U(4)
-    val pMemRdReq       = 4.U(4)
-    val pMemRdWait      = 5.U(4)
-    val pSendRnRsp      = 6.U(4)
-    val pWaitRnDat      = 7.U(4)
-    val pMemWrReq       = 8.U(4)
-    val pMemWrWaitDbid  = 9.U(4)
-    val pMemWrSendDat   = 10.U(4)
-    val pMemWrWaitComp  = 11.U(4)
-    val pSendRnDat      = 12.U(4)
-    val pWaitAck        = 13.U(4)
-    val pMemRdRetryWait = 14.U(4)
-    val pMemWrRetryWait = 15.U(4)
+    val pIdle           = 0.U(5)
+    val pLookup         = 1.U(5)
+    val pSnpSend        = 2.U(5)
+    val pSnpWait        = 3.U(5)
+    val pMemRdReq       = 4.U(5)
+    val pMemRdWait      = 5.U(5)
+    val pSendRnRsp      = 6.U(5)
+    val pWaitRnDat      = 7.U(5)
+    val pMemWrReq       = 8.U(5)
+    val pMemWrWaitDbid  = 9.U(5)
+    val pMemWrSendDat   = 10.U(5)
+    val pMemWrWaitComp  = 11.U(5)
+    val pSendRnDat      = 12.U(5)
+    val pWaitAck        = 13.U(5)
+    val pMemRdRetryWait = 14.U(5)
+    val pMemWrRetryWait = 15.U(5)
+    val pL3Rd           = 16.U(5)
+    val pL3Wr           = 17.U(5)
+
+    val l3RdForHit      = 0.U(2)
+    val l3RdForVictim   = 1.U(2)
+    val l3RdForCmo      = 2.U(2)
+    val l3RdForPtlWr    = 3.U(2)
+    val l3WrAfterMemRd  = 0.U(2)
+    val l3WrForCopyBack = 1.U(2)
+    val l3WrForSnpDirty = 2.U(2)
+
+    val l3OpKeep        = 0.U(2)
+    val l3OpClean       = 1.U(2)
+    val l3OpDirty       = 2.U(2)
+    val l3OpInv         = 3.U(2)
+
+    val pocL3RdKind     = Option.when(hasL3)(Seq.fill(pocCount)(RegInit(l3RdForHit)))
+    val pocL3WrKind     = Option.when(hasL3)(Seq.fill(pocCount)(RegInit(l3WrAfterMemRd)))
 
     val pocState         = Seq.fill(pocCount)(RegInit(pIdle))
     val pocSrcId         = Seq.fill(pocCount)(RegInit(0.U(p.nodeIdBits)))
@@ -898,13 +969,17 @@ object DitDahA3ChiHnf
       if p.enableSysco then !io.icn.txSyscoReq.get & !icnSyscoAckReg.get else false.B
     val syscoAllowAlloc: Referable[Bool] =
       if p.enableSysco then io.icn.txSyscoReq.get | (!inReqIsRnf & !icnSyscoAckReg.get) else true.B
-    val canAllocReq = anyPocFree & !reqHazard & syscoAllowAlloc
+    val initReady: Referable[Bool] = l3InitDone.getOrElse(true.B)
+    val anySramDirWrPend: Referable[Bool] = pocDirWrPend.map(_.foldLeft[Referable[Bool]](false.B)(_ | _)).getOrElse(false.B)
+    val sramWrHoldAlloc: Referable[Bool]  = anySramDirWrPend & !inReqNoDir
+    val canAllocReq = initReady & !sramWrHoldAlloc & anyPocFree & !reqHazard & syscoAllowAlloc
     rnReqReady := inReqIsLCrdRet | canAllocReq
     val allocReqFire = rnReqRx.deqValid & !inReqIsLCrdRet & canAllocReq
+    val sramRdFire   = allocReqFire & !inReqNoDir
 
-    sramRdEn.foreach(_ := allocReqFire)
+    sramRdEn.foreach(_ := sramRdFire)
     sramRdSet.foreach(_ := inReqDirIdx)
-    if useSramDir then
+    if useSramDir && !hasL3 then
       def balancedBitSelect(bits: Referable[Bits], idx: Referable[UInt], nBits: Int)(using Block): Referable[Bool] =
         def step(cur: Seq[Referable[Bool]], bitPos: Int): Referable[Bool] =
           if cur.size == 1 then cur.head
@@ -913,7 +988,7 @@ object DitDahA3ChiHnf
             val next = cur.grouped(2).map(g => if g.size == 2 then sel.?(g(1), g(0)) else g(0)).toSeq
             step(next, bitPos + 1)
         step((0 until nBits).map(i => bits.bit(i)), 0)
-      when(allocReqFire) {
+      when(sramRdFire) {
         sramRdValid.get := (0 until dirWays).reverse.map[Referable[Bits]] { w =>
           balancedBitSelect(sramValidVec.get(w), inReqDirIdx, parameter.dirSets).asBits
         }.reduce(_ ## _)
@@ -1046,7 +1121,7 @@ object DitDahA3ChiHnf
             (inRnDatOp === ChiEDatOp.NonCopyBackWrData.U(4)) |
             (inRnDatOp === ChiEDatOp.NCBWrDataCompAck.U(4))
 
-          when(isSnpDat) {
+          when(isSnpDat & ((pocState(m) === pSnpSend) | (pocState(m) === pSnpWait))) {
             val nextSnpBeats = pocSnpGotBeats(m) | inRnDatBeatBit
             pocSnpGotBeats(m) := nextSnpBeats
             pocSnpGotData(m)  := true.B
@@ -1357,7 +1432,8 @@ object DitDahA3ChiHnf
         )
         when(isRd) {
           val isRdNoSnp = isReadNoSnpOp(pocOpcode(m))
-          val useDmtNow = p.enableDmt.B & !isRdNoSnp
+          val l3AllocRd = hasL3.B & pocIsRnf(m) & (isReadSharedOp(pocOpcode(m)) | isReadUniqueOp(pocOpcode(m)))
+          val useDmtNow = p.enableDmt.B & !isRdNoSnp & !l3AllocRd
           memReqFlitW.opcode      := ChiEReqOp.ReadNoSnp.U(7)
           memReqFlitW.size        := isRdNoSnp.?(pocSize(m), 6.U(3))
           memReqFlitW.addr        := isRdNoSnp.?(pocAddr(m), lineAddr)
@@ -1448,23 +1524,261 @@ object DitDahA3ChiHnf
     }
 
     // Per-PoC unified directory update command wires (single shared directory write port per entry)
-    // dirCmdOp: 0=NOP, 1=CLEAR, 2=SET_SINGLE, 3=REMOVE_MASK, 4=UPDATE_SHARED, 5=CLEAR_OWNER_DIRTY
+    // dirCmdOp: 0=NOP, 1=CLEAR, 2=SET_SINGLE, 3=REMOVE_MASK, 4=UPDATE_SHARED, 5=CLEAR_OWNER_DIRTY, 6=L3_ONLY
     val dirCmdOp       = Seq.fill(pocCount)(Wire(UInt(3)))
     val dirCmdMask     = Seq.fill(pocCount)(Wire(Bits(numRnf)))
     val dirCmdDirty    = Seq.fill(pocCount)(Wire(Bool()))
     val dirCmdKeepSnp  = Seq.fill(pocCount)(Wire(Bool()))
     val dirCmdSnpDirty = Seq.fill(pocCount)(Wire(Bool()))
+    val dirCmdL3Op     = Option.when(hasL3)(Seq.fill(pocCount)(Wire(UInt(2))))
     for m <- 0 until pocCount do
       dirCmdOp(m)       := 0.U(3)
       dirCmdMask(m)     := 0.B(numRnf)
       dirCmdDirty(m)    := false.B
       dirCmdKeepSnp(m)  := false.B
       dirCmdSnpDirty(m) := false.B
+      dirCmdL3Op.foreach(_(m) := l3OpKeep)
+
+    // -------------------------------------------------------------------------
+    // 7g. Single-Port Inclusive L3 Data SRAM Arbiter (Zero READ_FIRST RUW Hazard)
+    // -------------------------------------------------------------------------
+    val l3RdDonePulse = Option.when(hasL3)(Seq.fill(pocCount)(Wire(Bool())))
+    val l3WrDonePulse = Option.when(hasL3)(Seq.fill(pocCount)(Wire(Bool())))
+    val l3RdBusyReg   = Option.when(hasL3)(RegInit(false.B))
+    val l3WrBusyReg   = Option.when(hasL3)(RegInit(false.B))
+    val l3RdCapVReg   = Option.when(hasL3)(RegInit(false.B))
+    val l3HitPulseReg = Option.when(hasL3)(RegInit(false.B))
+    val l3EccValidReg = Option.when(hasL3Ecc)(RegInit(false.B))
+    val l3EccUncReg   = Option.when(hasL3Ecc)(RegInit(false.B))
+    val l3EccAddrReg  = Option.when(hasL3Ecc)(RegInit(0.U(64)))
+    val l3EccSynReg   = Option.when(hasL3Ecc)(RegInit(0.U(8)))
+    val l3EccCodeReg  = Option.when(hasL3Ecc)(RegInit(0.U(8)))
+
+    io.l3HitPulse.foreach(_ := l3HitPulseReg.get)
+    io.eccEvent.foreach { ev =>
+      ev.valid       := l3EccValidReg.get
+      ev.uncorrected := l3EccUncReg.get
+      ev.addrValid   := l3EccValidReg.get
+      ev.addr        := l3EccAddrReg.get
+      ev.syndrome    := l3EccSynReg.get
+      ev.errorCode   := l3EccCodeReg.get
+      ev.sourceId    := 0x30.U(8)
+    }
+
+    if hasL3 then
+      l3HitPulseReg.get := false.B
+      l3EccValidReg.foreach(_ := false.B)
+      val l3RdIssuingReg = RegInit(false.B)
+      val l3RdSlotReg    = RegInit(0.U(pocIdxW))
+      val l3RdBeatReg    = RegInit(0.U(beatIdxW))
+      val l3RdCapSlotReg = RegInit(0.U(pocIdxW))
+      val l3RdCapWayReg  = RegInit(0.U(dirWayW))
+      val l3RdCapBeatReg = RegInit(0.U(beatIdxW))
+      val l3RdCapLastReg = RegInit(false.B)
+      val l3WrSlotReg    = RegInit(0.U(pocIdxW))
+      val l3WrBeatReg    = RegInit(0.U(beatIdxW))
+      val l3ArbRr        = RegInit(0.U(pocIdxW))
+      val l3LastWasWr    = RegInit(false.B)
+
+      for m <- 0 until pocCount do
+        l3RdDonePulse.get(m) := false.B
+        l3WrDonePulse.get(m) := false.B
+
+      val l3WrCands = (0 until pocCount).map(m => pocState(m) === pL3Wr)
+      val l3RdCands = (0 until pocCount).map(m => pocState(m) === pL3Rd)
+      val (l3WrAny, l3WrSel) = rrSelect(l3WrCands, l3ArbRr, pocIdxW)
+      val (l3RdAny, l3RdSel) = rrSelect(l3RdCands, l3ArbRr, pocIdxW)
+
+      def l3AddrOf(setIdx: Referable[UInt], beatIdx: Referable[UInt])(using Block): Referable[UInt] =
+        if lineBeats == 1 then setIdx else (setIdx.asBits ## beatIdx.asBits).asUInt
+
+      def selectPocDirIdx(slot: Referable[UInt])(using Block): Referable[UInt] =
+        val out = Wire(UInt(dirIdxW)); out := pocDirIdx(0)
+        for m <- 1 until pocCount do when(slot === m.U(pocIdxW)) { out := pocDirIdx(m) }
+        out
+
+      def selectPocDirWay(slot: Referable[UInt])(using Block): Referable[UInt] =
+        val out = Wire(UInt(dirWayW)); out := pocDirWay.get(0)
+        for m <- 1 until pocCount do when(slot === m.U(pocIdxW)) { out := pocDirWay.get(m) }
+        out
+
+      def selectPocBeatData(slot: Referable[UInt], beat: Referable[UInt])(using Block): Referable[UInt] =
+        val out = Wire(UInt(p.dataBits)); out := pocLineData(0)(0)
+        for m <- 0 until pocCount do
+          when(slot === m.U(pocIdxW)) {
+            for b <- 0 until lineBeats do
+              when(beat === b.U(beatIdxW)) { out := pocLineData(m)(b) }
+          }
+        out
+
+      def encodeL3Beat(rawData: Referable[UInt])(using Block): Referable[UInt] =
+        if !hasL3Ecc then rawData
+        else
+          (0 until l3WordsPerBeat).reverse.map[Referable[Bits]] { wi =>
+            val w64 = rawData.asBits.bits(wi * 64 + 63, wi * 64).asUInt
+            DitDahA3EccCodec.encode64(w64).asBits
+          }.reduce(_ ## _).asUInt
+
+      val rdEnW   = Wire(Bool());          rdEnW   := false.B
+      val rdWayW  = Wire(UInt(dirWayW));   rdWayW  := 0.U(dirWayW)
+      val rdAddrW = Wire(UInt(l3AddrW));   rdAddrW := 0.U(l3AddrW)
+      val wrEnW   = Wire(Bool());          wrEnW   := false.B
+      val wrWayW  = Wire(UInt(dirWayW));   wrWayW  := 0.U(dirWayW)
+      val wrAddrW = Wire(UInt(l3AddrW));   wrAddrW := 0.U(l3AddrW)
+      val wrBeatW = Wire(UInt(p.dataBits)); wrBeatW := 0.U(p.dataBits)
+
+      val l3IdleNow = !l3RdBusyReg.get & !l3WrBusyReg.get & !l3RdCapVReg.get
+
+      when(l3WrBusyReg.get) {
+        wrEnW   := true.B
+        wrWayW  := selectPocDirWay(l3WrSlotReg)
+        wrAddrW := l3AddrOf(selectPocDirIdx(l3WrSlotReg), l3WrBeatReg)
+        wrBeatW := selectPocBeatData(l3WrSlotReg, l3WrBeatReg)
+        val lastWr = (lineBeats == 1).B | (l3WrBeatReg === (lineBeats - 1).U(beatIdxW))
+        when(lastWr) {
+          l3WrBusyReg.get := false.B
+          l3ArbRr         := (l3WrSlotReg === (pocCount - 1).U(pocIdxW)).?(0.U(pocIdxW), addW(l3WrSlotReg, 1.U(pocIdxW), pocIdxW))
+          for m <- 0 until pocCount do
+            when(l3WrSlotReg === m.U(pocIdxW)) { l3WrDonePulse.get(m) := true.B }
+        }.otherwise {
+          l3WrBeatReg := addW(l3WrBeatReg, 1.U(beatIdxW), beatIdxW)
+        }
+      }.otherwise {
+        when(l3RdBusyReg.get) {
+          when(l3RdIssuingReg) {
+            val wayNow = selectPocDirWay(l3RdSlotReg)
+            rdEnW          := true.B
+            rdWayW         := wayNow
+            rdAddrW        := l3AddrOf(selectPocDirIdx(l3RdSlotReg), l3RdBeatReg)
+            l3RdCapVReg.get := true.B
+            l3RdCapSlotReg := l3RdSlotReg
+            l3RdCapWayReg  := wayNow
+            l3RdCapBeatReg := l3RdBeatReg
+            val lastRd = (lineBeats == 1).B | (l3RdBeatReg === (lineBeats - 1).U(beatIdxW))
+            l3RdCapLastReg := lastRd
+            when(lastRd) {
+              l3RdIssuingReg := false.B
+            }.otherwise {
+              l3RdBeatReg := addW(l3RdBeatReg, 1.U(beatIdxW), beatIdxW)
+            }
+          }.otherwise {
+            l3RdCapVReg.get := false.B
+            l3RdBusyReg.get := false.B
+          }
+        }.otherwise {
+          val pickL3Wr = l3WrAny & (!l3RdAny | !l3LastWasWr)
+          when(l3IdleNow & pickL3Wr) {
+            l3LastWasWr := true.B
+            wrEnW   := true.B
+            wrWayW  := selectPocDirWay(l3WrSel)
+            wrAddrW := l3AddrOf(selectPocDirIdx(l3WrSel), 0.U(beatIdxW))
+            wrBeatW := selectPocBeatData(l3WrSel, 0.U(beatIdxW))
+            if lineBeats == 1 then
+              l3ArbRr := (l3WrSel === (pocCount - 1).U(pocIdxW)).?(0.U(pocIdxW), addW(l3WrSel, 1.U(pocIdxW), pocIdxW))
+              for m <- 0 until pocCount do
+                when(l3WrSel === m.U(pocIdxW)) { l3WrDonePulse.get(m) := true.B }
+            else
+              l3WrBusyReg.get := true.B
+              l3WrSlotReg     := l3WrSel
+              l3WrBeatReg     := 1.U(beatIdxW)
+          }.otherwise {
+            when(l3IdleNow & l3RdAny) {
+              l3LastWasWr := false.B
+              val wayNow = selectPocDirWay(l3RdSel)
+              rdEnW           := true.B
+              rdWayW          := wayNow
+              rdAddrW         := l3AddrOf(selectPocDirIdx(l3RdSel), 0.U(beatIdxW))
+              l3RdBusyReg.get := true.B
+              l3RdSlotReg     := l3RdSel
+              l3RdCapVReg.get := true.B
+              l3RdCapSlotReg  := l3RdSel
+              l3RdCapWayReg   := wayNow
+              l3RdCapBeatReg  := 0.U(beatIdxW)
+              if lineBeats == 1 then
+                l3RdIssuingReg := false.B
+                l3RdCapLastReg := true.B
+              else
+                l3RdIssuingReg := true.B
+                l3RdBeatReg    := 1.U(beatIdxW)
+                l3RdCapLastReg := false.B
+            }
+          }
+        }
+      }
+
+      l3DataRdEn.get   := rdEnW
+      l3DataRdWay.get  := rdWayW
+      l3DataRdAddr.get := rdAddrW
+      l3DataWrEn.get   := wrEnW
+      l3DataWrWay.get  := wrWayW
+      l3DataWrAddr.get := wrAddrW
+      l3DataWrData.get := encodeL3Beat(wrBeatW)
+
+      // 1-cycle synchronous READ_FIRST L3 data capture + optional SECDED ECC decode
+      when(l3RdCapVReg.get) {
+        val rawStore = Wire(UInt(l3StoreBits)); rawStore := l3DataReads.get(0)
+        for w <- 1 until dirWays do
+          when(l3RdCapWayReg === w.U(dirWayW)) { rawStore := l3DataReads.get(w) }
+        val decBeat = Wire(UInt(p.dataBits))
+        val anySbe  = Wire(Bool()); anySbe := false.B
+        val anyDbe  = Wire(Bool()); anyDbe := false.B
+        val capSyn  = Wire(UInt(8)); capSyn := 0.U(8)
+        if !hasL3Ecc then
+          decBeat := rawStore
+        else
+          val decWords = (0 until l3WordsPerBeat).map { wi =>
+            DitDahA3EccCodec.decode72(rawStore.asBits.bits(wi * 72 + 71, wi * 72).asUInt)
+          }
+          decBeat := decWords.reverse.map[Referable[Bits]](_.data.asBits).reduce(_ ## _).asUInt
+          anySbe  := decWords.map(_.sbe).reduce(_ | _)
+          anyDbe  := decWords.map(_.dbe).reduce(_ | _)
+          val synW = Wire(UInt(8)); synW := 0.U(8)
+          for wi <- (0 until l3WordsPerBeat).reverse do
+            when(decWords(wi).sbe) { synW := decWords(wi).syndrome }
+          for wi <- (0 until l3WordsPerBeat).reverse do
+            when(decWords(wi).dbe) { synW := decWords(wi).syndrome }
+          capSyn := synW
+
+        for m <- 0 until pocCount do
+          when(l3RdCapSlotReg === m.U(pocIdxW)) {
+            for b <- 0 until lineBeats do
+              when(l3RdCapBeatReg === b.U(beatIdxW)) {
+                when(pocL3RdKind.get(m) === l3RdForPtlWr) {
+                  pocLineData(m)(b) := mergeBeatBytes(decBeat, pocLineData(m)(b), pocLineBe(m)(b))
+                  pocLineBe(m)(b)   := ((BigInt(1) << dataBytes) - 1).U(dataBytes)
+                }.otherwise {
+                  pocLineData(m)(b) := decBeat
+                }
+              }
+            if hasL3Ecc then
+              when(anySbe | anyDbe) {
+                val errLineAddr = pocBackInv(m).?(
+                  (pocSnpAddr(m).asBits.bits(p.snpAddrBits - 1, 3) ## 0.B(6)).asUInt,
+                  (pocAddr(m).asBits.bits(p.addrBits - 1, 6) ## 0.B(6)).asUInt
+                )
+                l3EccValidReg.get := true.B
+                l3EccUncReg.get   := anyDbe
+                l3EccAddrReg.get  := (0.B(64 - p.addrBits) ## errLineAddr.asBits).asUInt
+                l3EccSynReg.get   := capSyn
+                l3EccCodeReg.get  := anyDbe.?(2.U(8), 1.U(8))
+              }
+              when(anyDbe) {
+                pocRespErr(m) := ChiEResp.ErrDERR.U(2)
+              }
+            when(l3RdCapLastReg) {
+              l3RdDonePulse.get(m) := true.B
+              l3ArbRr := (l3RdCapSlotReg === (pocCount - 1).U(pocIdxW)).?(0.U(pocIdxW), addW(l3RdCapSlotReg, 1.U(pocIdxW), pocIdxW))
+              when(pocL3RdKind.get(m) === l3RdForHit) { l3HitPulseReg.get := true.B }
+            }
+          }
+      }
 
     // -------------------------------------------------------------------------
     // 8. Per-PoC State Machine Progression & Directory Updates
     // -------------------------------------------------------------------------
     val pocCurValidW    = Seq.fill(pocCount)(Wire(Bool()))
+    val pocCurL3ValidW  = Option.when(hasL3)(Seq.fill(pocCount)(Wire(Bool())))
+    val pocCurL3DirtyW  = Option.when(hasL3)(Seq.fill(pocCount)(Wire(Bool())))
     val pocCurTagW      = Seq.fill(pocCount)(Wire(UInt(dirTagW)))
     val pocCurSharersW  = Seq.fill(pocCount)(Wire(Bits(numRnf)))
     val pocCurHasOwnerW = Seq.fill(pocCount)(Wire(Bool()))
@@ -1473,22 +1787,36 @@ object DitDahA3ChiHnf
     val pocCurUniqueW   = Seq.fill(pocCount)(Wire(Bool()))
 
     val sramWayUnpacked = Option.when(useSramDir) {
-      val uniqueLsb = 0
-      val dirtyLsb  = 1
-      val ownerLsb  = 2
-      val hasOwnLsb = 2 + rnfIdxW
-      val shLsb     = hasOwnLsb + 1
-      val tagLsb    = shLsb + numRnf
+      val uniqueLsb  = 0
+      val dirtyLsb   = 1
+      val ownerLsb   = 2
+      val hasOwnLsb  = 2 + rnfIdxW
+      val shLsb      = hasOwnLsb + 1
+      val tagLsb     = shLsb + numRnf
+      val l3DirtyLsb = tagLsb + dirTagW
+      val l3ValidLsb = l3DirtyLsb + 1
+      val validLsb   = l3ValidLsb + 1
       Seq.tabulate(dirWays) { w =>
-        val raw = sramReads.get(w).asBits
+        val raw        = sramReads.get(w).asBits
+        val rawValid   = if hasL3 then raw.bit(validLsb) else sramRdValid.get.bit(w)
+        val rawTag     = raw.bits(tagLsb + dirTagW - 1, tagLsb).asUInt
+        val rawSharers = rawValid.?(raw.bits(shLsb + numRnf - 1, shLsb), 0.B(numRnf))
+        val rawOwner   = raw.bits(ownerLsb + rnfIdxW - 1, ownerLsb).asUInt
+        val rawHasOwn  = rawValid & raw.bit(hasOwnLsb) & rnfBitAt(rawSharers, rawOwner)
+        val rawDirty   = rawHasOwn & raw.bit(dirtyLsb)
+        val rawUnique  = rawHasOwn & raw.bit(uniqueLsb)
+        val rawL3Valid = if hasL3 then rawValid & raw.bit(l3ValidLsb) else false.B
+        val rawL3Dirty = if hasL3 then rawL3Valid & raw.bit(l3DirtyLsb) & !rawDirty else false.B
         (
-          sramRdValid.get.bit(w),
-          raw.bits(tagLsb + dirTagW - 1, tagLsb).asUInt,
-          raw.bits(shLsb + numRnf - 1, shLsb),
-          raw.bit(hasOwnLsb),
-          raw.bits(ownerLsb + rnfIdxW - 1, ownerLsb).asUInt,
-          raw.bit(dirtyLsb),
-          raw.bit(uniqueLsb)
+          rawValid,
+          rawTag,
+          rawSharers,
+          rawHasOwn,
+          rawOwner,
+          rawDirty,
+          rawUnique,
+          rawL3Valid,
+          rawL3Dirty
         )
       }
     }
@@ -1496,6 +1824,8 @@ object DitDahA3ChiHnf
     for m <- 0 until pocCount do
       // Lookup current directory entry for pocDirIdx(m)
       val curValid    = Wire(Bool())
+      val curL3Valid  = Wire(Bool()); curL3Valid := false.B
+      val curL3Dirty  = Wire(Bool()); curL3Dirty := false.B
       val curTag      = Wire(UInt(dirTagW))
       val curSharers  = Wire(Bits(numRnf))
       val curHasOwner = Wire(Bool())
@@ -1541,6 +1871,8 @@ object DitDahA3ChiHnf
         val sOwner    = Wire(UInt(rnfIdxW)); sOwner    := ways(0)._5
         val sDirty    = Wire(Bool());        sDirty    := ways(0)._6
         val sUnique   = Wire(Bool());        sUnique   := ways(0)._7
+        val sL3Valid  = Wire(Bool());        sL3Valid  := ways(0)._8
+        val sL3Dirty  = Wire(Bool());        sL3Dirty  := ways(0)._9
         for w <- 1 until dirWays do
           when(selWay === w.U(dirWayW)) {
             sValid    := ways(w)._1
@@ -1550,6 +1882,8 @@ object DitDahA3ChiHnf
             sOwner    := ways(w)._5
             sDirty    := ways(w)._6
             sUnique   := ways(w)._7
+            sL3Valid  := ways(w)._8
+            sL3Dirty  := ways(w)._9
           }
         val loaded = pocDirLoaded.get(m)
         curValid    := loaded.?(pocDirValid.get(m), sValid)
@@ -1559,11 +1893,16 @@ object DitDahA3ChiHnf
         curOwner    := loaded.?(pocDirOwner.get(m), sOwner)
         curDirty    := loaded.?(pocDirDirty.get(m), sDirty)
         curUnique   := loaded.?(pocDirUnique.get(m), sUnique)
+        if hasL3 then
+          curL3Valid := loaded.?(pocDirL3Valid.get(m), sL3Valid)
+          curL3Dirty := loaded.?(pocDirL3Dirty.get(m), sL3Dirty)
 
         when((pocState(m) === pLookup) & !loaded & !(isReadNoSnpOp(pocOpcode(m)) | isWriteNoSnpOp(pocOpcode(m)))) {
           pocDirWay.get(m)      := selWay
           pocDirLoaded.get(m)   := true.B
           pocDirValid.get(m)    := sValid
+          pocDirL3Valid.foreach(_(m) := sL3Valid)
+          pocDirL3Dirty.foreach(_(m) := sL3Dirty)
           pocDirEntryTag.get(m) := sTag
           pocDirSharers.get(m)  := sSharers
           pocDirHasOwner.get(m) := sHasOwner
@@ -1577,6 +1916,8 @@ object DitDahA3ChiHnf
         }
 
       pocCurValidW(m)    := curValid
+      pocCurL3ValidW.foreach(_(m) := curL3Valid)
+      pocCurL3DirtyW.foreach(_(m) := curL3Dirty)
       pocCurTagW(m)      := curTag
       pocCurSharersW(m)  := curSharers
       pocCurHasOwnerW(m) := curHasOwner
@@ -1587,6 +1928,7 @@ object DitDahA3ChiHnf
       val selfMask     = pocIsRnf(m).?(rnfBitMask(pocSrcRnfIdx(m)), 0.B(numRnf))
       val tagMatch     = curValid & (curTag === pocDirTag(m))
       val tagConflict  = curValid & (curTag =/= pocDirTag(m)) & (curSharers =/= 0.B(numRnf))
+      val tagConflictDirtyL3 = hasL3.B & curValid & (curTag =/= pocDirTag(m)) & (curSharers === 0.B(numRnf)) & curL3Dirty
       val otherSharers = (tagMatch & !syscoAllDisconnected).?(curSharers & ~selfMask, 0.B(numRnf))
       val hasOtherSh   = otherSharers =/= 0.B(numRnf)
       val ownerInOther = curHasOwner & rnfBitAt(otherSharers, curOwner)
@@ -1598,7 +1940,8 @@ object DitDahA3ChiHnf
       val victimLine    = curTag.asBits ## pocDirIdx(m).asBits
       val reqSnpAddr    = pocAddr(m).asBits.bits(p.addrBits - 1, 3).asUInt
       val victimRetTgt  = curHasOwner.?(curOwner, lowestSetIdx(curSharers))
-      val victimBusyOther = (0 until pocCount).filter(_ != m).map { k =>
+      val allocSameVictim = allocReqFire & (inReqAddr.asBits.bits(p.addrBits - 1, 6) === victimLine)
+      val victimBusyOther = allocSameVictim | (0 until pocCount).filter(_ != m).map { k =>
         val kBusy    = pocState(k) =/= pIdle
         val kNoDir   = isReadNoSnpOp(pocOpcode(k)) | isWriteNoSnpOp(pocOpcode(k))
         val kSameReq = pocAddr(k).asBits.bits(p.addrBits - 1, 6) === victimLine
@@ -1611,20 +1954,25 @@ object DitDahA3ChiHnf
       when(pocState(m) === pLookup) {
         val op = pocOpcode(m)
         val needDirAlloc = pocIsRnf(m) & (isReadSharedOp(op) | isReadUniqueOp(op) | isMakeCleanUniqueOp(op))
-        when(needDirAlloc & tagConflict) {
+        when(needDirAlloc & (tagConflict | tagConflictDirtyL3)) {
           when(!victimBusyOther) {
             pocBackInv(m)      := true.B
-            pocSnpMask(m)      := curSharers
-            pocSnpWait(m)      := curSharers
-            pocSnpOp(m)        := ChiESnpOp.SnpCleanInvalid.U(5)
-            pocSnpFwd(m)       := false.B
-            pocSnpRetToSrc(m)  := false.B
-            pocSnpRetTarget(m) := victimRetTgt
             pocSnpAddr(m)      := victimSnpAddr
-            pocSnpGotData(m)   := false.B
-            pocSnpDataDirty(m) := false.B
-            pocSnpGotBeats(m)  := 0.B(lineBeats)
-            pocState(m)        := pSnpSend
+            when(tagConflict) {
+              pocSnpMask(m)      := curSharers
+              pocSnpWait(m)      := curSharers
+              pocSnpOp(m)        := ChiESnpOp.SnpCleanInvalid.U(5)
+              pocSnpFwd(m)       := false.B
+              pocSnpRetToSrc(m)  := false.B
+              pocSnpRetTarget(m) := victimRetTgt
+              pocSnpGotData(m)   := false.B
+              pocSnpDataDirty(m) := false.B
+              pocSnpGotBeats(m)  := 0.B(lineBeats)
+              pocState(m)        := pSnpSend
+            }.otherwise {
+              pocL3RdKind.foreach(_(m) := l3RdForVictim)
+              pocState(m) := pL3Rd
+            }
           }
         }.otherwise {
           when(op === ChiEReqOp.Evict.U(7)) {
@@ -1673,11 +2021,16 @@ object DitDahA3ChiHnf
                     }
                     pocState(m) := pSnpSend
                   }.otherwise {
-                    when(syscoAllDisconnected & tagMatch) {
+                    when(syscoAllDisconnected & tagMatch & !(hasL3.B & curL3Valid)) {
                       dirCmdOp(m) := 1.U(3)
                     }
-                    pocMemIsRetry(m) := false.B
-                    pocState(m)      := pMemRdReq
+                    when(hasL3.B & tagMatch & curL3Valid) {
+                      pocL3RdKind.foreach(_(m) := l3RdForHit)
+                      pocState(m) := pL3Rd
+                    }.otherwise {
+                      pocMemIsRetry(m) := false.B
+                      pocState(m)      := pMemRdReq
+                    }
                   }
                 }.otherwise {
                   when(isReadUniqueOp(op)) {
@@ -1717,11 +2070,16 @@ object DitDahA3ChiHnf
                       }
                       pocState(m) := pSnpSend
                     }.otherwise {
-                      when(syscoAllDisconnected & tagMatch) {
+                      when(syscoAllDisconnected & tagMatch & !(hasL3.B & curL3Valid)) {
                         dirCmdOp(m) := 1.U(3)
                       }
-                      pocMemIsRetry(m) := false.B
-                      pocState(m)      := pMemRdReq
+                      when(hasL3.B & tagMatch & curL3Valid) {
+                        pocL3RdKind.foreach(_(m) := l3RdForHit)
+                        pocState(m) := pL3Rd
+                      }.otherwise {
+                        pocMemIsRetry(m) := false.B
+                        pocState(m)      := pMemRdReq
+                      }
                     }
                   }.otherwise {
                     when(isMakeCleanUniqueOp(op)) {
@@ -1744,6 +2102,8 @@ object DitDahA3ChiHnf
                         when(pocIsRnf(m)) {
                           dirCmdOp(m)    := 2.U(3)
                           dirCmdDirty(m) := false.B
+                          val keepL3ClUn = (op === ChiEReqOp.CleanUnique.U(7)) & tagMatch
+                          dirCmdL3Op.foreach(_(m) := keepL3ClUn.?(l3OpKeep, l3OpInv))
                         }.otherwise {
                           when(syscoAllDisconnected & tagMatch) {
                             dirCmdOp(m) := 1.U(3)
@@ -1771,16 +2131,21 @@ object DitDahA3ChiHnf
                           pocSnpGotBeats(m)  := 0.B(lineBeats)
                           pocState(m)        := pSnpSend
                         }.otherwise {
-                          when(tagMatch) {
-                            when(op === ChiEReqOp.CleanShared.U(7)) {
-                              dirCmdOp(m) := 5.U(3)
-                            }.otherwise {
-                              dirCmdOp(m) := 1.U(3)
+                          when(hasL3.B & tagMatch & curL3Dirty & (op =/= ChiEReqOp.MakeInvalid.U(7))) {
+                            pocL3RdKind.foreach(_(m) := l3RdForCmo)
+                            pocState(m) := pL3Rd
+                          }.otherwise {
+                            when(tagMatch) {
+                              when(op === ChiEReqOp.CleanShared.U(7)) {
+                                dirCmdOp(m) := 5.U(3)
+                              }.otherwise {
+                                dirCmdOp(m) := 1.U(3)
+                              }
                             }
+                            pocRnRspOp(m)   := ChiERspOp.Comp.U(5)
+                            pocRnRspResp(m) := ChiEResp.CompI.U(3)
+                            pocState(m)     := pSendRnRsp
                           }
-                          pocRnRspOp(m)   := ChiERspOp.Comp.U(5)
-                          pocRnRspResp(m) := ChiEResp.CompI.U(3)
-                          pocState(m)     := pSendRnRsp
                         }
                       }.otherwise {
                         // WriteUniqueFull / WriteUniquePtl / WriteNoSnpFull / WriteNoSnpPtl
@@ -1798,7 +2163,8 @@ object DitDahA3ChiHnf
                           pocSnpGotBeats(m)  := 0.B(lineBeats)
                           pocState(m)        := pSnpSend
                         }.otherwise {
-                          when(isWriteUniqueOp(op) & tagMatch) {
+                          val deferL3PtlClr = hasL3.B & (op === ChiEReqOp.WriteUniquePtl.U(7)) & tagMatch & curL3Valid
+                          when(isWriteUniqueOp(op) & tagMatch & !deferL3PtlClr) {
                             dirCmdOp(m) := 1.U(3)
                           }
                           pocRnRspOp(m)   := ChiERspOp.DBIDResp.U(5)
@@ -1829,19 +2195,25 @@ object DitDahA3ChiHnf
       when((pocState(m) === pSnpWait) & (pocSnpWait(m) === 0.B(numRnf))) {
         val op = pocOpcode(m)
         when(pocBackInv(m)) {
-          dirCmdOp(m) := 1.U(3)
           when(pocSnpGotData(m) & pocSnpDataDirty(m)) {
+            dirCmdOp(m) := 1.U(3)
             for b <- 0 until lineBeats do pocLineData(m)(b) := pocSnpData(m)(b)
             pocGotSnfDbid(m) := false.B
             pocGotSnfComp(m) := false.B
             pocMemIsRetry(m) := false.B
             pocState(m)      := pMemWrReq
           }.otherwise {
-            pocBackInv(m)      := false.B
-            pocSnpGotData(m)   := false.B
-            pocSnpDataDirty(m) := false.B
-            pocSnpGotBeats(m)  := 0.B(lineBeats)
-            pocState(m)        := pLookup
+            when(hasL3.B & curL3Dirty) {
+              pocL3RdKind.foreach(_(m) := l3RdForVictim)
+              pocState(m) := pL3Rd
+            }.otherwise {
+              dirCmdOp(m)        := 1.U(3)
+              pocBackInv(m)      := false.B
+              pocSnpGotData(m)   := false.B
+              pocSnpDataDirty(m) := false.B
+              pocSnpGotBeats(m)  := 0.B(lineBeats)
+              pocState(m)        := pLookup
+            }
           }
         }.otherwise {
           when(pocMultiSnp(m)) {
@@ -1866,23 +2238,49 @@ object DitDahA3ChiHnf
             when(isReadSharedOp(op) | isReadUniqueOp(op) | isReadOnceOp(op)) {
               when(pocDctHit(m)) {
                 // True DCT hit! Snoopee sent CompData directly to requester!
+                val snpKeep = (pocSnpRespState(m) === ChiEResp.SnpSC.U(3)) |
+                  (pocSnpRespState(m) === ChiEResp.SnpSD.U(3)) |
+                  (pocSnpRespState(m) === ChiEResp.SnpSC_PD.U(3))
+                val snpStillDirty = pocSnpRespState(m) === ChiEResp.SnpSD.U(3)
+                val reqGotDirty = (pocFwdState(m) === ChiEResp.CompUD_PD.U(3)) | (pocFwdState(m) === ChiEResp.CompSD_PD.U(3))
+                val rnfHoldsDirty = reqGotDirty | (snpKeep & snpStillDirty)
                 when(pocIsRnf(m) & !isReadOnceOp(op)) {
-                  val snpKeep = (pocSnpRespState(m) === ChiEResp.SnpSC.U(3)) |
-                    (pocSnpRespState(m) === ChiEResp.SnpSD.U(3)) |
-                    (pocSnpRespState(m) === ChiEResp.SnpSC_PD.U(3))
-                  val snpStillDirty = pocSnpRespState(m) === ChiEResp.SnpSD.U(3)
-                  val reqGotDirty = (pocFwdState(m) === ChiEResp.CompUD_PD.U(3)) | (pocFwdState(m) === ChiEResp.CompSD_PD.U(3))
                   dirCmdOp(m)       := isReadUniqueOp(op).?(2.U(3), 4.U(3))
                   dirCmdDirty(m)    := reqGotDirty
                   dirCmdKeepSnp(m)  := snpKeep
                   dirCmdSnpDirty(m) := snpStillDirty
+                  dirCmdL3Op.foreach(_(m) := rnfHoldsDirty.?(l3OpInv, tagMatch.?(l3OpKeep, l3OpInv)))
+                }.otherwise {
+                  when(tagMatch) {
+                    when(!snpKeep) {
+                      dirCmdOp(m)   := 3.U(3)
+                      dirCmdMask(m) := rnfBitMask(pocSnpTargetIdx(m))
+                      dirCmdL3Op.foreach(_(m) := l3OpInv)
+                    }.otherwise {
+                      when(pocSnpGotData(m) & pocSnpDataDirty(m)) {
+                        dirCmdOp(m)    := 6.U(3)
+                        dirCmdDirty(m) := true.B
+                        dirCmdL3Op.foreach(_(m) := l3OpKeep)
+                      }.otherwise {
+                        when(hasL3.B & rnfHoldsDirty) {
+                          dirCmdOp(m) := 6.U(3)
+                          dirCmdL3Op.foreach(_(m) := l3OpInv)
+                        }
+                      }
+                    }
+                  }
                 }
                 when(pocSnpGotData(m) & pocSnpDataDirty(m)) {
                   for b <- 0 until lineBeats do pocLineData(m)(b) := pocSnpData(m)(b)
-                  pocGotSnfDbid(m) := false.B
-                  pocGotSnfComp(m) := false.B
-                  pocMemIsRetry(m) := false.B
-                  pocState(m)      := pMemWrReq
+                  when(hasL3.B & tagMatch) {
+                    pocL3WrKind.foreach(_(m) := l3WrForSnpDirty)
+                    pocState(m) := pL3Wr
+                  }.otherwise {
+                    pocGotSnfDbid(m) := false.B
+                    pocGotSnfComp(m) := false.B
+                    pocMemIsRetry(m) := false.B
+                    pocState(m)      := pMemWrReq
+                  }
                 }.otherwise {
                   pocState(m) := pWaitAck
                 }
@@ -1900,6 +2298,21 @@ object DitDahA3ChiHnf
                     dirCmdDirty(m)    := false.B
                     dirCmdKeepSnp(m)  := snpKeep
                     dirCmdSnpDirty(m) := false.B
+                    dirCmdL3Op.foreach(_(m) := tagMatch.?(l3OpKeep, l3OpInv))
+                  }.otherwise {
+                    when(tagMatch) {
+                      when(!snpKeep) {
+                        dirCmdOp(m)   := 3.U(3)
+                        dirCmdMask(m) := rnfBitMask(pocSnpTargetIdx(m))
+                        dirCmdL3Op.foreach(_(m) := l3OpInv)
+                      }.otherwise {
+                        when(pocSnpDataDirty(m)) {
+                          dirCmdOp(m)    := 6.U(3)
+                          dirCmdDirty(m) := true.B
+                          dirCmdL3Op.foreach(_(m) := l3OpKeep)
+                        }
+                      }
+                    }
                   }
                   pocRnDatResp(m) := isReadOnceOp(op).?(
                     ChiEResp.CompI.U(3),
@@ -1909,7 +2322,7 @@ object DitDahA3ChiHnf
                   pocState(m)    := pSendRnDat
                 }.otherwise {
                   // DCT / Snoop miss (silent clean eviction at snoopee): clear missed snoopee,
-                  // re-check remaining peer sharers in pLookup before falling back to True DMT!
+                  // re-check remaining peer sharers in pLookup, then L3 hit, before falling back to SN-F!
                   val snpMaskCleared = isReadUniqueOp(op).?(otherSharers, rnfBitMask(pocSnpTargetIdx(m)))
                   val remOtherSh     = otherSharers & ~snpMaskCleared
                   when(tagMatch) {
@@ -1919,11 +2332,16 @@ object DitDahA3ChiHnf
                   when((isReadSharedOp(op) | isReadOnceOp(op)) & (remOtherSh =/= 0.B(numRnf))) {
                     pocState(m) := pLookup
                   }.otherwise {
-                    when(syscoAllDisconnected & tagMatch) {
-                      dirCmdOp(m) := 1.U(3)
+                    when(hasL3.B & tagMatch & curL3Valid) {
+                      pocL3RdKind.foreach(_(m) := l3RdForHit)
+                      pocState(m) := pL3Rd
+                    }.otherwise {
+                      when(syscoAllDisconnected & tagMatch) {
+                        dirCmdOp(m) := 1.U(3)
+                      }
+                      pocMemIsRetry(m) := false.B
+                      pocState(m)      := pMemRdReq
                     }
-                    pocMemIsRetry(m) := false.B
-                    pocState(m)      := pMemRdReq
                   }
                 }
               }
@@ -1935,14 +2353,21 @@ object DitDahA3ChiHnf
                     dirCmdMask(m) := otherSharers
                   }
                   for b <- 0 until lineBeats do pocLineData(m)(b) := pocSnpData(m)(b)
-                  pocGotSnfDbid(m) := false.B
-                  pocGotSnfComp(m) := false.B
-                  pocMemIsRetry(m) := false.B
-                  pocState(m)      := pMemWrReq
+                  when(hasL3.B & tagMatch) {
+                    pocL3WrKind.foreach(_(m) := l3WrForSnpDirty)
+                    pocState(m) := pL3Wr
+                  }.otherwise {
+                    pocGotSnfDbid(m) := false.B
+                    pocGotSnfComp(m) := false.B
+                    pocMemIsRetry(m) := false.B
+                    pocState(m)      := pMemWrReq
+                  }
                 }.otherwise {
                   when(pocIsRnf(m)) {
                     dirCmdOp(m)    := 2.U(3)
                     dirCmdDirty(m) := false.B
+                    val keepL3ClUn = (op === ChiEReqOp.CleanUnique.U(7)) & tagMatch
+                    dirCmdL3Op.foreach(_(m) := keepL3ClUn.?(l3OpKeep, l3OpInv))
                   }
                   pocRnRspOp(m)   := ChiERspOp.Comp.U(5)
                   pocRnRspResp(m) := ChiEResp.CompUC.U(3)
@@ -1950,29 +2375,53 @@ object DitDahA3ChiHnf
                 }
               }.otherwise {
                 when(isCmoOp(op)) {
-                  when(tagMatch) {
-                    when(op === ChiEReqOp.CleanShared.U(7)) {
-                      dirCmdOp(m)   := 3.U(3)
-                      dirCmdMask(m) := otherSharers
-                    }.otherwise {
-                      dirCmdOp(m) := 1.U(3)
-                    }
-                  }
                   when(pocSnpGotData(m) & pocSnpDataDirty(m)) {
+                    when(tagMatch) {
+                      when(op === ChiEReqOp.CleanShared.U(7)) {
+                        dirCmdOp(m)   := 3.U(3)
+                        dirCmdMask(m) := otherSharers
+                        dirCmdL3Op.foreach(_(m) := l3OpInv)
+                      }.otherwise {
+                        dirCmdOp(m) := 1.U(3)
+                      }
+                    }
                     for b <- 0 until lineBeats do pocLineData(m)(b) := pocSnpData(m)(b)
                     pocGotSnfDbid(m) := false.B
                     pocGotSnfComp(m) := false.B
                     pocMemIsRetry(m) := false.B
                     pocState(m)      := pMemWrReq
                   }.otherwise {
-                    pocRnRspOp(m)   := ChiERspOp.Comp.U(5)
-                    pocRnRspResp(m) := ChiEResp.CompI.U(3)
-                    pocState(m)     := pSendRnRsp
+                    when(hasL3.B & tagMatch & curL3Dirty & (op =/= ChiEReqOp.MakeInvalid.U(7))) {
+                      when(op === ChiEReqOp.CleanShared.U(7)) {
+                        dirCmdOp(m)   := 3.U(3)
+                        dirCmdMask(m) := otherSharers
+                      }
+                      pocL3RdKind.foreach(_(m) := l3RdForCmo)
+                      pocState(m) := pL3Rd
+                    }.otherwise {
+                      when(tagMatch) {
+                        when(op === ChiEReqOp.CleanShared.U(7)) {
+                          dirCmdOp(m)   := 3.U(3)
+                          dirCmdMask(m) := otherSharers
+                        }.otherwise {
+                          dirCmdOp(m) := 1.U(3)
+                        }
+                      }
+                      pocRnRspOp(m)   := ChiERspOp.Comp.U(5)
+                      pocRnRspResp(m) := ChiEResp.CompI.U(3)
+                      pocState(m)     := pSendRnRsp
+                    }
                   }
                 }.otherwise {
-                  // WriteUniqueFull / WriteUniquePtl: clear full directory entry & send DBIDResp to requester
+                  // WriteUniqueFull / WriteUniquePtl: clear sharers (deferring L3 clear on Ptl hit until merge!)
+                  val deferL3PtlClr = hasL3.B & (op === ChiEReqOp.WriteUniquePtl.U(7)) & !pocSnpGotData(m) & tagMatch & curL3Valid
                   when(tagMatch) {
-                    dirCmdOp(m) := 1.U(3)
+                    when(deferL3PtlClr) {
+                      dirCmdOp(m)   := 3.U(3)
+                      dirCmdMask(m) := otherSharers
+                    }.otherwise {
+                      dirCmdOp(m) := 1.U(3)
+                    }
                   }
                   pocRnRspOp(m)   := ChiERspOp.DBIDResp.U(5)
                   pocRnRspResp(m) := ChiEResp.CompI.U(3)
@@ -1988,7 +2437,8 @@ object DitDahA3ChiHnf
       when(pocState(m) === pMemRdReq) {
         when(memReqTx.txFire & (memReqSel === m.U(pocIdxW))) {
           val op = pocOpcode(m)
-          val useDmtNow = p.enableDmt.B & !isReadNoSnpOp(op)
+          val l3AllocRd = hasL3.B & pocIsRnf(m) & (isReadSharedOp(op) | isReadUniqueOp(op))
+          val useDmtNow = p.enableDmt.B & !isReadNoSnpOp(op) & !l3AllocRd
           pocGotReadRcpt(m) := false.B
           when(useDmtNow) {
             pocDmtSent(m) := true.B
@@ -2004,17 +2454,24 @@ object DitDahA3ChiHnf
         }
       }
 
-      // State 5: P_MEM_RD_WAIT (Non-DMT relay only)
+      // State 5: P_MEM_RD_WAIT (Non-DMT relay or L3 allocation fill)
       val expRdBeats = expectedRdBeatMask(pocOpcode(m), pocSize(m), pocAddr(m))
       when((pocState(m) === pMemRdWait) & ((pocRdGotBeats(m) & expRdBeats) === expRdBeats) & (!isOrderedMemRd(m) | pocGotReadRcpt(m))) {
         val op = pocOpcode(m)
-        when(pocIsRnf(m) & (isReadSharedOp(op) | isReadUniqueOp(op))) {
-          dirCmdOp(m)    := 2.U(3)
-          dirCmdDirty(m) := false.B
+        val doL3Install = hasL3.B & pocIsRnf(m) & (isReadSharedOp(op) | isReadUniqueOp(op)) & (pocRespErr(m) === 0.U(2))
+        when(doL3Install) {
+          pocL3WrKind.foreach(_(m) := l3WrAfterMemRd)
+          pocState(m) := pL3Wr
+        }.otherwise {
+          when(pocIsRnf(m) & (isReadSharedOp(op) | isReadUniqueOp(op))) {
+            dirCmdOp(m)    := 2.U(3)
+            dirCmdDirty(m) := false.B
+            dirCmdL3Op.foreach(_(m) := l3OpInv)
+          }
+          pocRnDatResp(m) := (isReadOnceOp(op) | isReadNoSnpOp(op)).?(ChiEResp.CompI.U(3), ChiEResp.CompUC.U(3))
+          pocSendBeat(m)  := 0.U(beatIdxW)
+          pocState(m)     := pSendRnDat
         }
-        pocRnDatResp(m) := (isReadOnceOp(op) | isReadNoSnpOp(op)).?(ChiEResp.CompI.U(3), ChiEResp.CompUC.U(3))
-        pocSendBeat(m)  := 0.U(beatIdxW)
-        pocState(m)     := pSendRnDat
       }
 
       // State 6: P_SEND_RN_RSP
@@ -2055,17 +2512,30 @@ object DitDahA3ChiHnf
           }
           pocState(m) := pIdle
         }.otherwise {
-          // Byte-merge dirty snoop data under partial WriteUniquePtl so dirty CPU bytes are never lost!
-          when((op === ChiEReqOp.WriteUniquePtl.U(7)) & pocSnpGotData(m)) {
-            for b <- 0 until lineBeats do
-              pocLineData(m)(b) := mergeBeatBytes(pocSnpData(m)(b), pocLineData(m)(b), pocLineBe(m)(b))
-              pocLineBe(m)(b)   := ((BigInt(1) << dataBytes) - 1).U(dataBytes)
-            pocUseFullMemWr(m) := true.B
+          val isWbToL3 = hasL3.B & tagMatch & pocIsRnf(m) &
+            ((op === ChiEReqOp.WriteBackFull.U(7)) | (op === ChiEReqOp.WriteEvictFull.U(7)))
+          val isPtlMergeL3 = hasL3.B & (op === ChiEReqOp.WriteUniquePtl.U(7)) & !pocSnpGotData(m) & tagMatch & curL3Valid
+          when(isWbToL3) {
+            pocL3WrKind.foreach(_(m) := l3WrForCopyBack)
+            pocState(m) := pL3Wr
+          }.otherwise {
+            when(isPtlMergeL3) {
+              pocL3RdKind.foreach(_(m) := l3RdForPtlWr)
+              pocState(m) := pL3Rd
+            }.otherwise {
+              // Byte-merge dirty snoop data under partial WriteUniquePtl so dirty CPU bytes are never lost!
+              when((op === ChiEReqOp.WriteUniquePtl.U(7)) & pocSnpGotData(m)) {
+                for b <- 0 until lineBeats do
+                  pocLineData(m)(b) := mergeBeatBytes(pocSnpData(m)(b), pocLineData(m)(b), pocLineBe(m)(b))
+                  pocLineBe(m)(b)   := ((BigInt(1) << dataBytes) - 1).U(dataBytes)
+                pocUseFullMemWr(m) := true.B
+              }
+              pocGotSnfDbid(m) := false.B
+              pocGotSnfComp(m) := false.B
+              pocMemIsRetry(m) := false.B
+              pocState(m)      := pMemWrReq
+            }
           }
-          pocGotSnfDbid(m) := false.B
-          pocGotSnfComp(m) := false.B
-          pocMemIsRetry(m) := false.B
-          pocState(m)      := pMemWrReq
         }
       }
 
@@ -2112,6 +2582,7 @@ object DitDahA3ChiHnf
             when(tagMatch & pocIsRnf(m)) {
               when(op === ChiEReqOp.WriteCleanFull.U(7)) {
                 dirCmdOp(m) := 5.U(3)
+                dirCmdL3Op.foreach(_(m) := l3OpInv)
               }.otherwise {
                 dirCmdOp(m)   := 3.U(3)
                 dirCmdMask(m) := selfMask
@@ -2152,11 +2623,16 @@ object DitDahA3ChiHnf
           val isSingleRd = isReadNoSnpOp(pocOpcode(m)) & (pocSize(m) <= singleSize.U(3))
           val lastBeat = (lineBeats == 1).B | isSingleRd | (pocSendBeat(m) === (lineBeats - 1).U(beatIdxW))
           when(lastBeat) {
-            when(pocSnpGotData(m) & pocSnpDataDirty(m)) {
-              pocGotSnfDbid(m) := false.B
-              pocGotSnfComp(m) := false.B
-              pocMemIsRetry(m) := false.B
-              pocState(m)      := pMemWrReq
+            when(pocSnpGotData(m) & pocSnpDataDirty(m) & !isReadNoSnpOp(pocOpcode(m)) & !isWriteNoSnpOp(pocOpcode(m))) {
+              when(hasL3.B & tagMatch) {
+                pocL3WrKind.foreach(_(m) := l3WrForSnpDirty)
+                pocState(m) := pL3Wr
+              }.otherwise {
+                pocGotSnfDbid(m) := false.B
+                pocGotSnfComp(m) := false.B
+                pocMemIsRetry(m) := false.B
+                pocState(m)      := pMemWrReq
+              }
             }.otherwise {
               pocState(m) := pWaitAck
             }
@@ -2195,6 +2671,103 @@ object DitDahA3ChiHnf
         pocMemGotPGrant(m) := false.B
         pocState(m)        := pMemWrReq
       }
+
+      // State 16: P_L3_RD (Inclusive L3 data read hit, dirty victim/CMO drain, or WriteUniquePtl merge)
+      if hasL3 then
+        when((pocState(m) === pL3Rd) & l3RdDonePulse.get(m)) {
+          val op   = pocOpcode(m)
+          val kind = pocL3RdKind.get(m)
+          when(kind === l3RdForHit) {
+            when(isReadOnceOp(op)) {
+              pocRnDatResp(m) := ChiEResp.CompI.U(3)
+            }.otherwise {
+              when(isReadUniqueOp(op)) {
+                when(pocIsRnf(m)) {
+                  dirCmdOp(m)    := 2.U(3)
+                  dirCmdDirty(m) := curL3Dirty
+                  dirCmdL3Op.get(m) := curL3Dirty.?(l3OpInv, l3OpKeep)
+                }
+                pocRnDatResp(m) := curL3Dirty.?(ChiEResp.CompUD_PD.U(3), ChiEResp.CompUC.U(3))
+              }.otherwise {
+                // ReadShared / ReadClean hitting L3: return CompSC when L3 holds dirty ownership so L3 stays dirty
+                when(pocIsRnf(m)) {
+                  dirCmdOp(m)       := 2.U(3)
+                  dirCmdDirty(m)    := false.B
+                  dirCmdL3Op.get(m) := l3OpKeep
+                }
+                pocRnDatResp(m) := curL3Dirty.?(ChiEResp.CompSC.U(3), ChiEResp.CompUC.U(3))
+              }
+            }
+            pocSendBeat(m) := 0.U(beatIdxW)
+            pocState(m)    := pSendRnDat
+          }.otherwise {
+            when(kind === l3RdForVictim) {
+              dirCmdOp(m)      := 1.U(3)
+              pocGotSnfDbid(m) := false.B
+              pocGotSnfComp(m) := false.B
+              pocMemIsRetry(m) := false.B
+              pocState(m)      := pMemWrReq
+            }.otherwise {
+              when(kind === l3RdForCmo) {
+                when(op === ChiEReqOp.CleanShared.U(7)) {
+                  dirCmdOp(m)       := 6.U(3)
+                  dirCmdL3Op.get(m) := l3OpClean
+                }.otherwise {
+                  dirCmdOp(m) := 1.U(3)
+                }
+                pocGotSnfDbid(m) := false.B
+                pocGotSnfComp(m) := false.B
+                pocMemIsRetry(m) := false.B
+                pocState(m)      := pMemWrReq
+              }.otherwise {
+                // l3RdForPtlWr: WriteUniquePtl merged with L3 bytes -> write full line to SN-F and clear L3
+                dirCmdOp(m)        := 1.U(3)
+                pocUseFullMemWr(m) := true.B
+                pocGotSnfDbid(m)   := false.B
+                pocGotSnfComp(m)   := false.B
+                pocMemIsRetry(m)   := false.B
+                pocState(m)        := pMemWrReq
+              }
+            }
+          }
+        }
+
+        // State 17: P_L3_WR (Inclusive L3 fill from SN-F, CopyBack absorption, or dirty snoop absorption)
+        when((pocState(m) === pL3Wr) & l3WrDonePulse.get(m)) {
+          val op   = pocOpcode(m)
+          val kind = pocL3WrKind.get(m)
+          when(kind === l3WrAfterMemRd) {
+            dirCmdOp(m)       := 2.U(3)
+            dirCmdDirty(m)    := false.B
+            dirCmdL3Op.get(m) := l3OpClean
+            pocRnDatResp(m)   := ChiEResp.CompUC.U(3)
+            pocSendBeat(m)    := 0.U(beatIdxW)
+            pocState(m)       := pSendRnDat
+          }.otherwise {
+            when(kind === l3WrForCopyBack) {
+              dirCmdOp(m)       := 3.U(3)
+              dirCmdMask(m)     := selfMask
+              dirCmdL3Op.get(m) := l3OpDirty
+              pocState(m)       := pIdle
+            }.otherwise {
+              // l3WrForSnpDirty: dirty snoop absorbed into L3
+              when(isMakeCleanUniqueOp(op)) {
+                when(pocIsRnf(m)) {
+                  dirCmdOp(m)       := 2.U(3)
+                  dirCmdDirty(m)    := false.B
+                  dirCmdL3Op.get(m) := l3OpDirty
+                }
+                pocRnRspOp(m)   := ChiERspOp.Comp.U(5)
+                pocRnRspResp(m) := ChiEResp.CompUC.U(3)
+                pocState(m)     := pSendRnRsp
+              }.otherwise {
+                dirCmdOp(m)       := 6.U(3)
+                dirCmdL3Op.get(m) := l3OpDirty
+                pocState(m)       := pWaitAck
+              }
+            }
+          }
+        }
 
     // Unified single-level directory update block (PoC entries hold mutually exclusive pocDirIdx!)
     val sramObsBit = Wire(Bool()); sramObsBit := false.B
@@ -2240,6 +2813,9 @@ object DitDahA3ChiHnf
                   when((eOp === 5.U(3)) & dirHasOwner.get(e) & (dirOwner.get(e) === eSrcIdx)) {
                     dirDirty.get(e) := false.B
                   }
+                  when((eOp === 6.U(3)) & eDirty) {
+                    dirDirty.get(e) := false.B
+                  }
                 }
               }
             }
@@ -2255,6 +2831,8 @@ object DitDahA3ChiHnf
       val wSet      = Wire(UInt(dirIdxW)); wSet      := pocDirIdx(0)
       val wWay      = Wire(UInt(dirWayW)); wWay      := pocDirWay.get(0)
       val wValid    = Wire(Bool());        wValid    := pocDirValid.get(0)
+      val wL3Valid  = Wire(Bool());        wL3Valid  := pocDirL3Valid.map(_(0)).getOrElse(false.B)
+      val wL3Dirty  = Wire(Bool());        wL3Dirty  := pocDirL3Dirty.map(_(0)).getOrElse(false.B)
       val wTag      = Wire(UInt(dirTagW)); wTag      := pocDirEntryTag.get(0)
       val wSharers  = Wire(Bits(numRnf));  wSharers  := pocDirSharers.get(0)
       val wHasOwner = Wire(Bool());        wHasOwner := pocDirHasOwner.get(0)
@@ -2266,6 +2844,8 @@ object DitDahA3ChiHnf
           wSet      := pocDirIdx(m)
           wWay      := pocDirWay.get(m)
           wValid    := pocDirValid.get(m)
+          pocDirL3Valid.foreach(v => wL3Valid := v(m))
+          pocDirL3Dirty.foreach(d => wL3Dirty := d(m))
           wTag      := pocDirEntryTag.get(m)
           wSharers  := pocDirSharers.get(m)
           wHasOwner := pocDirHasOwner.get(m)
@@ -2273,31 +2853,43 @@ object DitDahA3ChiHnf
           wDirty    := pocDirDirty.get(m)
           wUnique   := pocDirUnique.get(m)
         }
-      val sramWrFire = anyWr & !allocReqFire
+      val sramWrFire = anyWr & !sramRdFire & initReady
       sramWrEn.get   := sramWrFire
       sramWrSet.get  := wSet
       sramWrWay.get  := wWay
-      sramWrData.get := (wTag.asBits ## wSharers ## wHasOwner.asBits ## wOwner.asBits ## wDirty.asBits ## wUnique.asBits).asUInt
-      val wrSetMask = (0 until dirCount).reverse.map(s => (wSet === s.U(dirIdxW)).asBits).reduce(_ ## _)
-      when(sramWrFire) {
-        for w <- 0 until dirWays do
-          when(wWay === w.U(dirWayW)) {
-            sramValidVec.get(w) := wValid.?(sramValidVec.get(w) | wrSetMask, sramValidVec.get(w) & ~wrSetMask)
-          }
-      }
+      sramWrData.get := (if hasL3 then
+        (wValid.asBits ## wL3Valid.asBits ## wL3Dirty.asBits ## wTag.asBits ## wSharers ## wHasOwner.asBits ## wOwner.asBits ## wDirty.asBits ## wUnique.asBits).asUInt
+      else
+        (wTag.asBits ## wSharers ## wHasOwner.asBits ## wOwner.asBits ## wDirty.asBits ## wUnique.asBits).asUInt)
+      if !hasL3 then
+        val wrSetMask = (0 until dirCount).reverse.map(s => (wSet === s.U(dirIdxW)).asBits).reduce(_ ## _)
+        when(sramWrFire) {
+          for w <- 0 until dirWays do
+            when(wWay === w.U(dirWayW)) {
+              sramValidVec.get(w) := wValid.?(sramValidVec.get(w) | wrSetMask, sramValidVec.get(w) & ~wrSetMask)
+            }
+        }
 
       for m <- 0 until pocCount do
         val op        = dirCmdOp(m)
         val cValid    = pocCurValidW(m)
+        val cTag      = pocCurTagW(m)
+        val cL3Valid  = pocCurL3ValidW.map(_(m)).getOrElse(false.B)
+        val cL3Dirty  = pocCurL3DirtyW.map(_(m)).getOrElse(false.B)
         val cSharers  = pocCurSharersW(m)
         val cHasOwner = pocCurHasOwnerW(m)
         val cOwner    = pocCurOwnerW(m)
         val cDirty    = pocCurDirtyW(m)
         val cUnique   = pocCurUniqueW(m)
+        val l3OpM     = dirCmdL3Op.map(_(m)).getOrElse(l3OpKeep)
+        val nextL3V   = (l3OpM === l3OpClean) | (l3OpM === l3OpDirty) | ((l3OpM === l3OpKeep) & cL3Valid)
+        val nextL3D   = (l3OpM === l3OpDirty) | ((l3OpM === l3OpKeep) & cL3Dirty & cL3Valid)
         when(op =/= 0.U(3)) {
           pocDirWrPend.get(m) := true.B
           when(op === 1.U(3)) {
             pocDirValid.get(m)    := false.B
+            pocDirL3Valid.foreach(_(m) := false.B)
+            pocDirL3Dirty.foreach(_(m) := false.B)
             pocDirSharers.get(m)  := 0.B(numRnf)
             pocDirHasOwner.get(m) := false.B
             pocDirDirty.get(m)    := false.B
@@ -2305,6 +2897,8 @@ object DitDahA3ChiHnf
           }.otherwise {
             when(op === 2.U(3)) {
               pocDirValid.get(m)    := true.B
+              pocDirL3Valid.foreach(_(m) := nextL3V)
+              pocDirL3Dirty.foreach(_(m) := nextL3D & !dirCmdDirty(m))
               pocDirEntryTag.get(m) := pocDirTag(m)
               pocDirSharers.get(m)  := rnfBitMask(pocSrcRnfIdx(m))
               pocDirHasOwner.get(m) := true.B
@@ -2315,19 +2909,30 @@ object DitDahA3ChiHnf
               when(op === 3.U(3)) {
                 val rem = cSharers & ~dirCmdMask(m)
                 when(rem === 0.B(numRnf)) {
-                  pocDirValid.get(m)    := false.B
+                  val keepL3Only = hasL3.B & nextL3V
+                  pocDirValid.get(m)    := keepL3Only
+                  pocDirEntryTag.get(m) := cTag
+                  pocDirL3Valid.foreach(_(m) := keepL3Only)
+                  pocDirL3Dirty.foreach(_(m) := keepL3Only & nextL3D)
                   pocDirSharers.get(m)  := 0.B(numRnf)
                   pocDirHasOwner.get(m) := false.B
                   pocDirDirty.get(m)    := false.B
                   pocDirUnique.get(m)   := false.B
                 }.otherwise {
-                  pocDirSharers.get(m) := rem
                   val ownerDropped = rnfBitAt(dirCmdMask(m), cOwner)
+                  val remRnfDirty  = cDirty & !(cHasOwner & ownerDropped)
+                  pocDirValid.get(m)    := true.B
+                  pocDirL3Valid.foreach(_(m) := nextL3V)
+                  pocDirL3Dirty.foreach(_(m) := nextL3V & nextL3D & !remRnfDirty)
+                  pocDirSharers.get(m)  := rem
                   when(cHasOwner & ownerDropped) {
                     pocDirHasOwner.get(m) := false.B
                     pocDirDirty.get(m)    := false.B
                     pocDirUnique.get(m)   := false.B
                   }.otherwise {
+                    pocDirHasOwner.get(m) := cHasOwner
+                    pocDirOwner.get(m)    := cOwner
+                    pocDirDirty.get(m)    := cHasOwner & cDirty
                     when(cHasOwner) {
                       pocDirUnique.get(m) := rem === rnfBitMask(cOwner)
                     }
@@ -2339,9 +2944,12 @@ object DitDahA3ChiHnf
                   val snpBit = rnfBitMask(pocSnpTargetIdx(m))
                   val baseSh = cValid.?(cSharers, 0.B(numRnf))
                   val pruned = dirCmdKeepSnp(m).?(baseSh, baseSh & ~snpBit)
-                  val nextSh = pruned | addBit
+                  val nextSh = (dirCmdKeepSnp(m) & dirCmdSnpDirty(m)).?(pruned | addBit | snpBit, pruned | addBit)
                   val onlyReq = nextSh === addBit
+                  val nextRnfDirty = dirCmdDirty(m) | (!onlyReq & dirCmdKeepSnp(m) & dirCmdSnpDirty(m))
                   pocDirValid.get(m)    := true.B
+                  pocDirL3Valid.foreach(_(m) := nextL3V)
+                  pocDirL3Dirty.foreach(_(m) := nextL3D & !nextRnfDirty)
                   pocDirEntryTag.get(m) := pocDirTag(m)
                   pocDirSharers.get(m)  := nextSh
                   when(onlyReq) {
@@ -2367,8 +2975,30 @@ object DitDahA3ChiHnf
                     }
                   }
                 }.otherwise {
-                  when((op === 5.U(3)) & cHasOwner & (cOwner === pocSrcRnfIdx(m))) {
-                    pocDirDirty.get(m) := false.B
+                  when(op === 5.U(3)) {
+                    val clrOwn     = cHasOwner & (cOwner === pocSrcRnfIdx(m))
+                    val keepEntry5 = (cSharers =/= 0.B(numRnf)) | (hasL3.B & nextL3V)
+                    val nextDirty5 = keepEntry5 & cHasOwner & cDirty & !clrOwn
+                    pocDirValid.get(m)    := keepEntry5
+                    pocDirEntryTag.get(m) := cTag
+                    pocDirHasOwner.get(m) := keepEntry5 & cHasOwner
+                    pocDirOwner.get(m)    := cOwner
+                    pocDirDirty.get(m)    := nextDirty5
+                    pocDirL3Valid.foreach(_(m) := keepEntry5 & nextL3V)
+                    pocDirL3Dirty.foreach(_(m) := keepEntry5 & nextL3V & nextL3D & !nextDirty5)
+                  }.otherwise {
+                    when(op === 6.U(3)) {
+                      val keepEntry    = (cSharers =/= 0.B(numRnf)) | (hasL3.B & nextL3V)
+                      val clrRnfDirty6 = (l3OpM === l3OpDirty) | dirCmdDirty(m)
+                      val nextDirty6   = keepEntry & cHasOwner & cDirty & !clrRnfDirty6
+                      pocDirValid.get(m)    := keepEntry
+                      pocDirEntryTag.get(m) := cTag
+                      pocDirHasOwner.get(m) := keepEntry & cHasOwner
+                      pocDirOwner.get(m)    := cOwner
+                      pocDirDirty.get(m)    := nextDirty6
+                      pocDirL3Valid.foreach(_(m) := keepEntry & nextL3V)
+                      pocDirL3Dirty.foreach(_(m) := keepEntry & nextL3V & nextL3D & !nextDirty6)
+                    }
                   }
                 }
               }
@@ -2384,10 +3014,13 @@ object DitDahA3ChiHnf
       sramObsBit := pocDirDirty.get.foldLeft[Referable[Bool]](false.B)(_ ^ _) ^
         pocDirUnique.get.foldLeft[Referable[Bool]](false.B)(_ ^ _) ^
         pocCurDirtyW.foldLeft[Referable[Bool]](false.B)(_ ^ _) ^
-        pocCurUniqueW.foldLeft[Referable[Bool]](false.B)(_ ^ _)
+        pocCurUniqueW.foldLeft[Referable[Bool]](false.B)(_ ^ _) ^
+        pocDirL3Valid.map(_.foldLeft[Referable[Bool]](false.B)(_ ^ _)).getOrElse(false.B) ^
+        pocDirL3Dirty.map(_.foldLeft[Referable[Bool]](false.B)(_ ^ _)).getOrElse(false.B)
 
     val anyDirWrPend = pocDirWrPend.map(_.foldLeft[Referable[Bool]](false.B)(_ | _)).getOrElse(false.B)
-    io.idle.foreach(_ := !anyPocActive & !anyDirWrPend & !icnRxPending & !icnTxPending & !memRxPending & !memTxPending)
+    val l3Idle = initReady & !l3RdBusyReg.getOrElse(false.B) & !l3WrBusyReg.getOrElse(false.B) & !l3RdCapVReg.getOrElse(false.B)
+    io.idle.foreach(_ := l3Idle & !anyPocActive & !anyDirWrPend & !icnRxPending & !icnTxPending & !memRxPending & !memTxPending)
 
     // Status pulse (also keeps unused link FSM telemetry observed cleanly for -Wall)
     val obsReg = RegInit(false.B)
@@ -2480,7 +3113,8 @@ object DitDahA3ChiHnf
         when(memReqTx.txFire) {
           for m <- 0 until pocCount do
             when(memReqSel === m.U(pocIdxW)) {
-              fMemReqWasDmt     := (pocState(m) === pMemRdReq) & p.enableDmt.B & !isReadNoSnpOp(pocOpcode(m))
+              val l3AllocRdM = hasL3.B & pocIsRnf(m) & (isReadSharedOp(pocOpcode(m)) | isReadUniqueOp(pocOpcode(m)))
+              fMemReqWasDmt     := (pocState(m) === pMemRdReq) & p.enableDmt.B & !isReadNoSnpOp(pocOpcode(m)) & !l3AllocRdM
               fMemReqExpNid     := pocSrcId(m)
               fMemReqExpTxn     := pocTxnId(m)
               fMemReqExpTrace   := pocTraceTag(m)
@@ -2603,16 +3237,49 @@ object DitDahA3ChiHnf
               !(sramRdEn.get & sramWrEn.get & (sramRdSet.get === sramWrSet.get)),
               "hnf_sram_dir_no_ruw_collision"
             )
+            if hasL3 then
+              DitDahA3Formal.assertActive(
+                !(sramRdEn.get & !l3InitDone.get),
+                "hnf_l3_init_gates_dir_read"
+              )
+              DitDahA3Formal.assertActive(
+                !(l3DataRdEn.get & l3DataWrEn.get),
+                "hnf_l3_data_no_ruw_collision"
+              )
             for m <- 0 until pocCount do
               val pOwnInSh = rnfBitAt(pocDirSharers.get(m), pocDirOwner.get(m))
+              val pUsesDir = !(isReadNoSnpOp(pocOpcode(m)) | isWriteNoSnpOp(pocOpcode(m)))
               DitDahA3Formal.assertActive(
-                !pocDirWrPend.get(m) | (!pocDirDirty.get(m) | pocDirHasOwner.get(m)),
+                !((pocState(m) =/= pIdle) & (pocState(m) =/= pLookup) & pUsesDir) | pocDirLoaded.get(m),
+                s"hnf_sram_dir_loaded_after_lookup_$m"
+              )
+              if hasL3 then
+                val inSnpOrL3 = (pocState(m) === pSnpSend) | (pocState(m) === pSnpWait) | (pocState(m) === pL3Rd) | (pocState(m) === pL3Wr)
+                DitDahA3Formal.assertActive(
+                  !inSnpOrL3 | (pocDirLoaded.get(m) & pUsesDir),
+                  s"hnf_l3_state_implies_dir_loaded_$m"
+                )
+              DitDahA3Formal.assertActive(
+                !pocDirDirty.get(m) | pocDirHasOwner.get(m),
                 s"hnf_sram_dir_dirty_has_owner_$m"
               )
               DitDahA3Formal.assertActive(
-                !pocDirWrPend.get(m) | (!pocDirHasOwner.get(m) | (pocDirValid.get(m) & pOwnInSh)),
+                !pocDirHasOwner.get(m) | (pocDirValid.get(m) & pOwnInSh),
                 s"hnf_sram_dir_owner_in_sharers_$m"
               )
+              if hasL3 then
+                DitDahA3Formal.assertActive(
+                  !pocDirL3Dirty.get(m) | (pocDirL3Valid.get(m) & pocDirValid.get(m)),
+                  s"hnf_l3_dirty_implies_valid_$m"
+                )
+                DitDahA3Formal.assertActive(
+                  !pocDirL3Valid.get(m) | pocDirValid.get(m),
+                  s"hnf_l3_valid_implies_dir_valid_$m"
+                )
+                DitDahA3Formal.assertActive(
+                  !(pocDirL3Dirty.get(m) & pocDirDirty.get(m)),
+                  s"hnf_l3_dirty_mutex_rnf_dirty_$m"
+                )
 
           // 6. DCT Snp*Fwd carries exact requester fwdNid/fwdTxnId, DoNotGoToSD=1, single RetToSrc=1, TraceTag propagated
           val outSnpOp        = fieldU(io.icn.rxSnp.get.flit, snpLayout, "opcode")
@@ -2639,7 +3306,7 @@ object DitDahA3ChiHnf
           if p.enableSysco then
             DitDahA3Formal.assertActive(!syscoAllDisconnected | !outSnpNonRet, "hnf_sysco_no_snp_when_disconnected")
             DitDahA3Formal.assertActive(
-              !(syscoAllDisconnected & rnReqRx.deqValid & !inReqIsLCrdRet & !inReqIsRnf & anyPocFree & !reqHazard) | allocReqFire,
+              !(syscoAllDisconnected & initReady & !sramWrHoldAlloc & rnReqRx.deqValid & !inReqIsLCrdRet & !inReqIsRnf & anyPocFree & !reqHazard) | allocReqFire,
               "hnf_sysco_rni_not_blocked_when_disconnected"
             )
 
@@ -2735,7 +3402,7 @@ object DitDahA3ChiHnf
             DitDahA3Formal.assertActive(!(pocState(m) === pSnpSend) | !(!pocBackInv(m) & pocIsRnf(m) & rnfBitAt(pocSnpMask(m), pocSrcRnfIdx(m))), s"hnf_poc_mask_no_self_$m")
             DitDahA3Formal.assertActive(!(pocMultiSnp(m) & pocIsRnf(m)) | (pocFwdPrimary(m) =/= pocSrcRnfIdx(m)), s"hnf_poc_multisp_primary_not_self_$m")
             val inBackInvPhase = (pocState(m) === pSnpSend) | (pocState(m) === pSnpWait) |
-              (pocState(m) === pMemWrReq) | (pocState(m) === pMemWrRetryWait) |
+              (pocState(m) === pL3Rd) | (pocState(m) === pMemWrReq) | (pocState(m) === pMemWrRetryWait) |
               (pocState(m) === pMemWrWaitDbid) | (pocState(m) === pMemWrSendDat) | (pocState(m) === pMemWrWaitComp)
             DitDahA3Formal.assertActive(!pocBackInv(m) | inBackInvPhase, s"hnf_poc_backinv_clean_$m")
             val pocSnpIsInvNoRt = (pocSnpOp(m) === ChiESnpOp.SnpCleanInvalid.U(5)) | (pocSnpOp(m) === ChiESnpOp.SnpMakeInvalid.U(5))
@@ -2754,3 +3421,6 @@ object DitDahA3ChiHnf
           DitDahA3Formal.coverActive(cSawDct & !anyPocActive, "hnf_cover_dct_complete_drain")
           if pocCount >= 2 then
             DitDahA3Formal.coverActive((pocState(0) =/= pIdle) & (pocState(1) =/= pIdle), "hnf_cover_parallel_multi_poc")
+          if hasL3 then
+            DitDahA3Formal.coverActive(l3HitPulseReg.get, "hnf_cover_l3_read_hit")
+            DitDahA3Formal.coverActive(l3DataWrEn.get, "hnf_cover_l3_data_write")

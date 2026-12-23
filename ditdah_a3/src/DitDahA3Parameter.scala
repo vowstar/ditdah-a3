@@ -208,8 +208,8 @@ case class DitDahA3Parameter(
   require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes), "l1DBytes must be 0, 4096, 32768, or 65536")
   require(l2CacheBytes == 0 || Set(8192, 65536, 131072, 262144, 524288).contains(l2CacheBytes),
     "l2CacheBytes must be 0, 8192, 65536, 131072, 262144, or 524288")
-  require(l3CacheBytes == 0 || (isPow2(l3CacheBytes) && l3CacheBytes >= 524288 && l3CacheBytes <= 8388608),
-    "l3CacheBytes must be 0 or a power of two between 524288 and 8388608")
+  require(l3CacheBytes == 0 || Set(8192, 65536, 524288, 1048576, 2097152, 4194304, 8388608).contains(l3CacheBytes),
+    "l3CacheBytes must be 0, 8192, 65536, or a power of two between 524288 and 8388608")
   require(chiTopology == "Crossbar" || chiTopology == "Ring", "chiTopology must be Crossbar or Ring")
   require(chiNodeIdBits >= 7 && chiNodeIdBits <= 11, "chiNodeIdBits must be between 7 and 11")
   require(Set(128, 256, 512).contains(chiDataBits), "chiDataBits must be 128, 256, or 512")
@@ -336,8 +336,8 @@ case class DitDahA3Parameter(
     require(Set(0, 39, 48).contains(virtualAddressBits), "virtualAddressBits must be 0, 39, or 48")
     require(Set(0, 4096, 16384, 32768, 65536).contains(l1IBytes),
       "l1IBytes must be 0, 4096, 16384, 32768, or 65536")
-    require(l3CacheBytes == 0,
-      "Current RTL baseline supports uncached L3 only")
+    require(l3CacheBytes == 0 || chiInterconnect,
+      "l3CacheBytes > 0 requires chiInterconnect = true")
     require(l1DBytes == 0 || Set(4096, 32768, 65536).contains(l1DBytes),
       "l1DBytes must be 0, 4096, 32768, or 65536")
     require(!chiInterconnect || l1DBytes > 0, "chiInterconnect requires l1DBytes > 0")

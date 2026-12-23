@@ -62,7 +62,9 @@ RVWMO_CATALOG: list[dict] = [
 # C++ Driver 1: Detached 4-RN-F + 1-RN-I CHI-E Crossbar & Ring Litmus + Torture
 # ---------------------------------------------------------------------------
 
-def _chi_litmus_cpp(top_name: str) -> str:
+def _chi_litmus_cpp(top_name: str, has_l3: bool = False) -> str:
+    l3_flag = "true" if has_l3 else "false"
+    l3_hit_inc = "if (dut->hnf0_l3HitPulse) l3_hits++;" if has_l3 else ""
     return f"""// SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
 // Detached 4-RN-F + 1-RN-I single-cycle RVWMO litmus & torture driver for {top_name}.
@@ -182,6 +184,7 @@ struct ChiBus {{
     bool dma_busy = false, dma_wr = false, dma_ar_sent = false, dma_aw_sent = false;
     uint64_t dma_addr = ADDR_D, dma_val = 0, dma_rd_val = 0;
     int dma_w_beat = 0, dma_r_beats = 0;
+    uint8_t dma_cache = 0x3;
     bool dma_noise_en = false;
     bool negctrl_drop_inv = false;
     uint64_t dma_expected_d = 0;
@@ -190,6 +193,8 @@ struct ChiBus {{
     uint64_t cycles = 0;
     uint64_t snoops = 0;
     uint64_t sysco_toggles = 0;
+    uint64_t l3_hits = 0;
+    static constexpr bool HAS_L3 = {l3_flag};
 
     void reset_all() {{
         dut->reset = 1;
@@ -238,6 +243,7 @@ struct ChiBus {{
 
     void step() {{
         cycles++;
+        {l3_hit_inc}
         // Enforce CHI-E SYSCOREQ disconnect contract on all 4 RN-Fs: never snoop a disconnected RN-F!
         #define CHECK_SYSCO_SNP(I) \\
             if (!dut->rnf##I##_mon_txSyscoReq && !dut->rnf##I##_mon_txSyscoAck && dut->rnf##I##_mon_rxSnp_flitV) {{ \\
@@ -309,7 +315,7 @@ struct ChiBus {{
         dut->rni0_dmaAxi_ar_valid = (dma_busy && !dma_wr && !dma_ar_sent) ? 1 : 0;
         dut->rni0_dmaAxi_ar_bits_id = 0; dut->rni0_dmaAxi_ar_bits_addr = dma_addr;
         dut->rni0_dmaAxi_ar_bits_len = 1; dut->rni0_dmaAxi_ar_bits_size = 5;
-        dut->rni0_dmaAxi_ar_bits_burst = 1; dut->rni0_dmaAxi_ar_bits_cache = 0x3;
+        dut->rni0_dmaAxi_ar_bits_burst = 1; dut->rni0_dmaAxi_ar_bits_cache = dma_cache;
         dut->rni0_dmaAxi_r_ready = 1;
         dut->rni0_dmaAxi_aw_valid = (dma_busy && dma_wr && !dma_aw_sent) ? 1 : 0;
         dut->rni0_dmaAxi_aw_bits_id = 0; dut->rni0_dmaAxi_aw_bits_addr = dma_addr;
@@ -556,6 +562,12 @@ struct ChiBus {{
             }}
             rnfs[i].sbuf.clear();
             rnfs[i].resValid = false;
+        }}
+        if (HAS_L3) {{
+            for (uint64_t a : {{ADDR_X, ADDR_Y, ADDR_Z, ADDR_A}}) {{
+                start_rnf_req(0, 7, a, 0);
+                wait_rnf(0, "FlushL3Cmo");
+            }}
         }}
         int q = 2000;
         while ((aw_hold || b_pend || !axi_rds.empty() || !dut->rnf0_idle || !dut->rnf1_idle ||
@@ -1170,6 +1182,62 @@ int main(int argc, char** argv) {{
         if (forb > 0) ok = false;
     }}
 
+    // 18b. Directed L3 ReadOnce-on-Tracked-Dirty-RNF Regression (PassDirty absorption + L3 capacity eviction -> DRAM)
+    if (bus.HAS_L3) {{
+        bus.flush_and_reset_lines(0, 0, 0);
+        bus.dma_noise_en = false;
+        const uint64_t VAL1 = 0x1122334455667788ULL;
+        const uint64_t VAL2 = 0xCAFEBABE12345678ULL;
+        // RN-F0 gets ADDR_X, modifies to VAL1, and writes back dirty into L3
+        bus.start_rnf_req(0, 1, ADDR_X);
+        bus.wait_rnf(0, "L3RegRnf0RU");
+        bus.rnfs[0].cache[ADDR_X] = {{CState::I, 0}};
+        bus.start_rnf_req(0, 3, ADDR_X, VAL1);
+        bus.wait_rnf(0, "L3RegRnf0WB");
+        // RN-F1 ReadUnique hits dirty L3 -> CompUD_PD (HN-F tracks RN-F1 dirty) -> updates to VAL2
+        bus.start_rnf_req(1, 1, ADDR_X);
+        bus.wait_rnf(1, "L3RegRnf1RU");
+        if (bus.rnfs[1].reqRdVal != VAL1) {{
+            std::fprintf(stderr, "FAIL L3Reg: RN-F1 ReadUnique got 0x%llx exp 0x%llx\\n",
+                         (unsigned long long)bus.rnfs[1].reqRdVal, (unsigned long long)VAL1);
+            return 1;
+        }}
+        bus.rnfs[1].cache[ADDR_X] = {{CState::UD, VAL2}};
+        // RN-I coherent ReadOnce snoops tracked-dirty RN-F1 -> PassDirty to HN-F -> absorbed into dirty L3
+        bus.dma_busy = true; bus.dma_wr = false; bus.dma_addr = ADDR_X; bus.dma_cache = 0xF;
+        bus.dma_ar_sent = false; bus.dma_r_beats = 0;
+        int dlim = 2000;
+        while (bus.dma_busy && dlim-- > 0) bus.step();
+        bus.dma_cache = 0x3;
+        if (dlim <= 0 || bus.dma_rd_val != VAL2) {{
+            std::fprintf(stderr, "FAIL L3Reg: RN-I ReadOnce got 0x%llx exp 0x%llx (dlim=%d)\\n",
+                         (unsigned long long)bus.dma_rd_val, (unsigned long long)VAL2, dlim);
+            return 1;
+        }}
+        // RN-F1 (clean SC after PassDirty snoop) performs silent clean eviction without WB/CMO
+        bus.rnfs[1].cache[ADDR_X] = {{CState::I, 0}};
+        // RN-F0 fills 5 other lines in the same 512B 4-way L3 set (4 KiB stride) to force L3 dirty victim writeback
+        for (int k = 1; k <= 5; ++k) {{
+            uint64_t ev_a = ADDR_X + uint64_t(k) * 0x1000ULL;
+            bus.dram[ev_a] = 0x9000ULL + uint64_t(k);
+            bus.start_rnf_req(0, 0, ev_a);
+            bus.wait_rnf(0, "L3RegFillVictim");
+            bus.rnfs[0].cache[ev_a] = {{CState::I, 0}};
+        }}
+        int qlim = 2000;
+        while ((!bus.dut->hnf0_idle || !bus.dut->snf0_idle || bus.aw_hold || bus.b_pend) && qlim-- > 0) bus.step();
+        if (bus.dram[ADDR_X] != VAL2) {{
+            std::fprintf(stderr, "FAIL L3Reg: DRAM(ADDR_X)=0x%llx != VAL2=0x%llx after ReadOnce+L3 eviction!\\n",
+                         (unsigned long long)bus.dram[ADDR_X], (unsigned long long)VAL2);
+            return 1;
+        }}
+        for (int k = 1; k <= 5; ++k) {{
+            bus.start_rnf_req(0, 7, ADDR_X + uint64_t(k) * 0x1000ULL, 0);
+            bus.wait_rnf(0, "L3RegCleanEv");
+        }}
+        std::printf("PASS L3_READONCE_DIRTY_ABSORB dram=0x%llx\\n", (unsigned long long)bus.dram[ADDR_X]);
+    }}
+
     // 19. High-Density Same-Cycle Multi-Node Cacheline Torture (50,000+ txns + SYSCOREQ + RN-I DMA!)
     if (torture_txns > 0) {{
         bus.flush_and_reset_lines(0, 0, 0);
@@ -1407,6 +1475,12 @@ int main(int argc, char** argv) {{
                 }}
             }}
         }}
+        if (bus.HAS_L3) {{
+            for (uint64_t a : addrs) {{
+                bus.start_rnf_req(0, 7, a, 0);
+                bus.wait_rnf(0, "TortureFinalL3Cmo");
+            }}
+        }}
         bus.dma_noise_en = false;
         int dlim = 4000;
         while ((bus.dma_busy || bus.aw_hold || bus.b_pend || !bus.axi_rds.empty() ||
@@ -1422,9 +1496,13 @@ int main(int argc, char** argv) {{
                 return 1;
             }}
         }}
-        std::printf("TORTURE txns=%d dma_txns=%llu sysco_partial=%d sysco_full=%d snoops=%llu cycles=%llu\\n",
+        if (bus.HAS_L3 && bus.l3_hits == 0) {{
+            std::fprintf(stderr, "FAIL: Torture with L3 enabled recorded 0 L3 hits!\\n");
+            return 1;
+        }}
+        std::printf("TORTURE txns=%d dma_txns=%llu sysco_partial=%d sysco_full=%d snoops=%llu l3_hits=%llu cycles=%llu\\n",
                     txns, (unsigned long long)bus.dma_txns, sysco_partial_cnt, sysco_full_cnt,
-                    (unsigned long long)bus.snoops, (unsigned long long)bus.cycles);
+                    (unsigned long long)bus.snoops, (unsigned long long)bus.l3_hits, (unsigned long long)bus.cycles);
     }}
 
     delete bus.dut;
@@ -1463,23 +1541,32 @@ def run_chi_litmus(
     torture_txns: int,
     seed: int,
     *,
+    l3_cache_bytes: int = 0,
+    dir_ways: int = 1,
+    enable_ecc: bool = False,
     run_negative_control: bool = True,
 ) -> dict:
-    tag = f"chi_{topology.lower()}_4rnf"
+    l3_tag = f"_l3_{l3_cache_bytes}" if l3_cache_bytes > 0 else ""
+    tag = f"chi_{topology.lower()}_4rnf{l3_tag}"
     fdir = work_dir / tag
-    print(f"[Litmus] Elaborating & compiling detached CHI-E {topology} (4 RN-F + 1 RN-I, Formal/Safety --assert)...", flush=True)
+    l3_desc = f", L3={l3_cache_bytes}B/{dir_ways}w" + ("+ECC" if enable_ecc else "") if l3_cache_bytes > 0 else ""
+    print(f"[Litmus] Elaborating & compiling detached CHI-E {topology} (4 RN-F + 1 RN-I{l3_desc}, Formal/Safety --assert)...", flush=True)
+    dir_entries = (l3_cache_bytes // 64) if l3_cache_bytes > 0 else 8
     manifest = elaborate_detached_chi_fabric(
         fdir / "rtl",
         topology=topology,
         num_rnf=4,
-        dir_entries=8,
+        dir_entries=dir_entries,
+        dir_ways=dir_ways,
+        l3_cache_bytes=l3_cache_bytes,
+        enable_ecc=enable_ecc,
         poc_entries=4,
         lcredit_depth=4,
         enable_sysco=True,
         formal_layers=True,
     )
     cpp_path = fdir / f"{tag}_litmus_main.cpp"
-    cpp_path.write_text(_chi_litmus_cpp(manifest["top"]), encoding="utf-8")
+    cpp_path.write_text(_chi_litmus_cpp(manifest["top"], has_l3=(l3_cache_bytes > 0)), encoding="utf-8")
     exe = compile_verilator_with_sva(manifest, cpp_path, fdir / "build", enable_assert=True)
     t0 = time.monotonic()
     res = subprocess.run([str(exe), str(trials), str(torture_txns), str(seed)], capture_output=True, text=True)
@@ -1536,7 +1623,7 @@ def run_chi_litmus(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Detached-CPU single-cycle RVWMO litmus suite & coherence torture")
     ap.add_argument("--output", type=Path, default=None, help="Output/work directory (default: temporary dir)")
-    ap.add_argument("--only", choices=["all", "chi_xbar", "chi_ring"], default="all")
+    ap.add_argument("--only", choices=["all", "chi_xbar", "chi_ring", "chi_xbar_l3"], default="all")
     ap.add_argument("--trials", type=int, default=150, help="Randomized trials per RVWMO litmus test")
     ap.add_argument("--torture", type=int, default=52000, help="Single-cycle torture transactions per fabric")
     ap.add_argument("--seed", type=int, default=20261216)
@@ -1569,6 +1656,18 @@ def main() -> int:
                 args.trials,
                 args.torture,
                 args.seed + 1,
+                run_negative_control=not args.skip_negative_control,
+            )
+        if args.only in ("all", "chi_xbar_l3"):
+            summary["results"]["chi_xbar_l3"] = run_chi_litmus(
+                work_dir,
+                "Crossbar",
+                args.trials,
+                args.torture,
+                args.seed + 2,
+                l3_cache_bytes=512,
+                dir_ways=4,
+                enable_ecc=True,
                 run_negative_control=not args.skip_negative_control,
             )
         summary_path = work_dir / "litmus_summary.json"

@@ -68,6 +68,13 @@ T4_DMA_DONE = 0x8004_00C0
 T4_H1_CACHED = 0x8004_0100
 T4_H1_VERIFY = 0x8004_0140
 
+# Test 5: L2 capacity eviction -> Shared L3 dirty absorption, L3 hits & dirty victim writeback
+T5_DATA_BASE = 0x8005_0000
+T5_H0_READY = 0x8005_8000
+T5_H1_OK = 0x8005_8040
+T5_LINES = 12
+T5_STRIDE = 0x400  # 1024B maps all 12 lines to L2 set 0 (8-way 8 KiB L2) -> forces 4+ dirty L2 evictions into L3
+
 CSR_MSTATUS = 0x300
 CSR_MEDELEG = 0x302
 CSR_MIDELEG = 0x303
@@ -742,6 +749,73 @@ def build_test4_coherent_dma(harts: int) -> bytes:
     return a.build()
 
 
+def build_test5_l3_eviction_hit(harts: int) -> bytes:
+    """Test 5: Hart 0 overflows 8-way L2 set 0 (12 dirty lines) into L3; Hart 1 reads & verifies all 12."""
+    a = Asm()
+    a.emit(pp.csrr(S0, CSR_MHARTID))
+    a.emit(rv.ADDI(S1, ZERO, 1))
+    a.beq(S0, ZERO, "t5_h0")
+    a.beq(S0, S1, "t5_h1")
+    a.label("t5_park_other")
+    a.j("t5_park_other")
+
+    # Hart 0: write 12 lines strided by 1024B (overflowing 8-way 8 KiB L2 set 0 -> dirty WB into L3)
+    a.label("t5_h0")
+    a.li64(A0, T5_DATA_BASE)
+    a.li64(S2, 0x55AA_0000_0000_0000)
+    a.emit(rv.ADDI(T0, ZERO, 0))
+    a.emit(rv.ADDI(T4, ZERO, T5_LINES))
+    a.label("t5_h0_wr")
+    a.emit(rv.SLLI(T1, T0, 16))
+    a.emit(rv.ORI(T1, T1, 0x33))
+    a.emit(rv.OR(T1, T1, S2))
+    a.emit(rv.SD(A0, T1, 0))
+    a.emit(rv.ADDI(A0, A0, T5_STRIDE))
+    a.emit(rv.ADDI(T0, T0, 1))
+    a.blt(T0, T4, "t5_h0_wr")
+    a.emit(FENCE_RW())
+    a.li64(A1, T5_H0_READY)
+    a.emit(rv.SD(A1, S1, 0))
+    a.emit(FENCE_RW())
+    a.label("t5_h0_park")
+    a.j("t5_h0_park")
+
+    # Hart 1: wait for Hart 0, read all 12 lines (hitting dirty L3 + L3 victim DRAM + L2 snoops)
+    a.label("t5_h1")
+    a.li64(A1, T5_H0_READY)
+    a.label("t5_h1_wait")
+    a.emit(rv.LD(T0, A1, 0))
+    a.beq(T0, ZERO, "t5_h1_wait")
+    a.emit(FENCE_RW())
+
+    a.li64(A0, T5_DATA_BASE)
+    a.li64(S2, 0x55AA_0000_0000_0000)
+    a.emit(rv.ADDI(T0, ZERO, 0))
+    a.emit(rv.ADDI(T4, ZERO, T5_LINES))
+    a.emit(rv.ADDI(S4, ZERO, 1))  # ok = 1
+    a.label("t5_h1_rd")
+    a.emit(rv.LD(T1, A0, 0))
+    a.emit(rv.SLLI(T2, T0, 16))
+    a.emit(rv.ORI(T2, T2, 0x33))
+    a.emit(rv.OR(T2, T2, S2))
+    a.beq(T1, T2, "t5_h1_match")
+    a.emit(rv.ADDI(S4, ZERO, 0))
+    a.label("t5_h1_match")
+    a.emit(rv.ADDI(A0, A0, T5_STRIDE))
+    a.emit(rv.ADDI(T0, T0, 1))
+    a.blt(T0, T4, "t5_h1_rd")
+
+    a.li64(A2, T5_H1_OK)
+    a.emit(rv.SD(A2, S4, 0))
+    a.emit(FENCE_RW())
+    a.li64(A3, TEST_DONE_ADDR)
+    a.li64(T0, 0x600D_0005)
+    a.emit(rv.SD(A3, T0, 0))
+    a.label("t5_h1_park")
+    a.j("t5_h1_park")
+    return a.build()
+
+
 CPP_HARNESS = r"""\
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
@@ -1136,6 +1210,11 @@ int main(int argc, char** argv) {
   else if (test_name == "t2_atomics") done_expected = 0x600D0002ULL;
   else if (test_name == "t3_ipi_sv48") done_expected = 0x600D0003ULL;
   else if (test_name == "t4_coherent_dma") done_expected = 0x600D0004ULL;
+  else if (test_name == "t5_l3_eviction_hit") done_expected = 0x600D0005ULL;
+  else {
+    std::fprintf(stderr, "Unknown test_name: %s\n", test_name.c_str());
+    return 2;
+  }
 
   while (sim.cycles < max_cycles) {
     for (int i = 0; i < 256 && sim.cycles < max_cycles; i++) {
@@ -1274,23 +1353,35 @@ int main(int argc, char** argv) {
                    (unsigned long long)h1_ok);
       ok = false;
     }
+  } else if (test_name == "t5_l3_eviction_hit") {
+    uint64_t h1_ok = 0;
+    sim.dma_read_u64(0x80058040ULL, h1_ok, max_cycles + 4096);
+    if (h1_ok != 1ULL) {
+      std::fprintf(stderr, "FAIL t5 l3_eviction_hit h1_ok=%llu\n", (unsigned long long)h1_ok);
+      ok = false;
+    }
   }
 
-  std::printf("{\"test\":\"%s\",\"harts\":%d,\"cycles\":%llu,\"snoops\":%u,\"axi_reads\":%llu,\"axi_writes\":%llu,\"pass\":%s}\n",
+  uint32_t l3_hits = 0;
+#ifdef DITDAH_HAS_L3
+  l3_hits = static_cast<uint32_t>(sim.dut.l3HitCount);
+#endif
+  std::printf("{\"test\":\"%s\",\"harts\":%d,\"cycles\":%llu,\"snoops\":%u,\"l3_hits\":%u,\"axi_reads\":%llu,\"axi_writes\":%llu,\"pass\":%s}\n",
               test_name.c_str(), harts, (unsigned long long)sim.cycles,
-              (unsigned)sim.dut.snoopCount, (unsigned long long)sim.axi_reads,
+              (unsigned)sim.dut.snoopCount, (unsigned)l3_hits, (unsigned long long)sim.axi_reads,
               (unsigned long long)sim.axi_writes, ok ? "true" : "false");
   return ok ? 0 : 1;
 }
 """
 
 
-def cluster_config(harts: int, topology: str = "Crossbar") -> dict:
+def cluster_config(harts: int, topology: str = "Crossbar", l3_cache_bytes: int = 0) -> dict:
     return {
         "resetVector": str(DRAM_BASE),
         "hartCount": harts,
         "l1DBytes": 4096,
         "l2CacheBytes": 8192,
+        "l3CacheBytes": l3_cache_bytes,
         "chiInterconnect": True,
         "chiTopology": topology,
         "chiNodeIdBits": 7,
@@ -1328,14 +1419,17 @@ def cluster_config(harts: int, topology: str = "Crossbar") -> dict:
     }
 
 
-def build_cluster_sim(work_dir: Path, harts: int, topology: str, jobs: int) -> tuple[Path, float, float]:
-    cfg_path = work_dir / f"cluster_{harts}c.json"
-    rtl_dir = work_dir / f"rtl_{harts}c"
-    obj_dir = work_dir / f"obj_{harts}c"
+def build_cluster_sim(
+    work_dir: Path, harts: int, topology: str, jobs: int, l3_cache_bytes: int = 0
+) -> tuple[Path, float, float]:
+    tag = f"{harts}c_l3_{l3_cache_bytes}" if l3_cache_bytes > 0 else f"{harts}c"
+    cfg_path = work_dir / f"cluster_{tag}.json"
+    rtl_dir = work_dir / f"rtl_{tag}"
+    obj_dir = work_dir / f"obj_{tag}"
     cpp_path = work_dir / "smp_tb.cpp"
     exe_path = obj_dir / "VDitDahA3Cluster"
 
-    cfg_text = json.dumps(cluster_config(harts, topology), indent=2) + "\n"
+    cfg_text = json.dumps(cluster_config(harts, topology, l3_cache_bytes), indent=2) + "\n"
     src_mtime = max(
         (p.stat().st_mtime for p in (REPO_ROOT / "ditdah_a3" / "src").glob("*.scala")),
         default=0.0,
@@ -1389,7 +1483,7 @@ def build_cluster_sim(work_dir: Path, harts: int, topology: str, jobs: int) -> t
             "-Wno-PINCONNECTEMPTY",
             "-Wno-fatal",
             "-O1",
-            "-CFLAGS", "-O1 -std=c++17",
+            "-CFLAGS", "-O1 -std=c++17" + (" -DDITDAH_HAS_L3" if l3_cache_bytes > 0 else ""),
             "--Mdir", str(obj_dir),
             *waiver,
             "-f", str(rtl_dir / "filelist.f"),
@@ -1410,16 +1504,20 @@ def run_suite_for_harts(
     max_cycles: int,
     tests_filter: list[str] | None = None,
     run_neg: bool = True,
+    l3_cache_bytes: int = 0,
 ) -> dict:
-    exe, t_gen, t_bld = build_cluster_sim(work_dir, harts, topology, jobs)
+    exe, t_gen, t_bld = build_cluster_sim(work_dir, harts, topology, jobs, l3_cache_bytes=l3_cache_bytes)
     all_tests = [
         ("t1_coherence", build_test1_coherence(harts)),
         ("t2_atomics", build_test2_atomics(harts)),
         ("t3_ipi_sv48", build_test3_ipi_sv48(harts)),
         ("t4_coherent_dma", build_test4_coherent_dma(harts)),
+        ("t5_l3_eviction_hit", build_test5_l3_eviction_hit(harts)),
     ]
     tests = [t for t in all_tests if tests_filter is None or t[0] in tests_filter]
     records: list[dict] = []
+    total_l3_hits = 0
+    l3_label = f" l3={l3_cache_bytes}B" if l3_cache_bytes > 0 else ""
     for name, img in tests:
         bin_path = work_dir / f"{name}_{harts}c.bin"
         bin_path.write_bytes(img)
@@ -1433,14 +1531,17 @@ def run_suite_for_harts(
         if proc.returncode != 0:
             print(proc.stdout)
             print(proc.stderr)
-            raise RuntimeError(f"SMP test {name} ({harts}c) FAILED")
+            raise RuntimeError(f"SMP test {name} ({harts}c{l3_label}) FAILED")
         rec = json.loads(proc.stdout.strip().splitlines()[-1])
         rec["sim_s"] = round(dt, 3)
+        total_l3_hits += int(rec.get("l3_hits", 0))
         records.append(rec)
         print(
-            f"PASS smp {harts}c {name:16s} cycles={rec['cycles']:6d} "
-            f"snoops={rec['snoops']:5d} sim={dt:.2f}s"
+            f"PASS smp {harts}c{l3_label} {name:16s} cycles={rec['cycles']:6d} "
+            f"snoops={rec['snoops']:5d} l3_hits={rec.get('l3_hits', 0):5d} sim={dt:.2f}s"
         )
+    if l3_cache_bytes > 0 and total_l3_hits == 0:
+        raise RuntimeError(f"SMP L3 suite ({harts}c, l3={l3_cache_bytes}B) recorded 0 L3 hits!")
 
     neg_status = "SKIPPED"
     if run_neg:
@@ -1461,6 +1562,7 @@ def run_suite_for_harts(
     return {
         "harts": harts,
         "topology": topology,
+        "l3_cache_bytes": l3_cache_bytes,
         "rtl_gen_s": round(t_gen, 3),
         "compile_s": round(t_bld, 3),
         "tests": records,
@@ -1472,8 +1574,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=REPO_ROOT / "result" / "verify-smp")
     parser.add_argument("--harts", "--cores", dest="harts", type=int, action="append", default=[],
-                        help="Hart counts to verify (default: 2, 4 full + 5 GroupMux smoke)")
+                        help="Hart counts to verify (default: 2, 4, 2+L3 full + 5 GroupMux smoke)")
     parser.add_argument("--topology", default="Crossbar", choices=["Crossbar", "Ring"])
+    parser.add_argument("--l3-bytes", type=int, default=0, help="L3 cache size in bytes when --harts is specified")
     parser.add_argument("--jobs", type=int, default=4, help="Verilator parallel build jobs (capped at 4)")
     parser.add_argument("--max-cycles", type=int, default=250000)
     args = parser.parse_args()
@@ -1486,10 +1589,24 @@ def main() -> int:
     build_root.mkdir(parents=True, exist_ok=True)
     if args.harts:
         for h in args.harts:
-            suites.append(run_suite_for_harts(build_root, h, args.topology, args.jobs, args.max_cycles))
+            suites.append(
+                run_suite_for_harts(
+                    build_root, h, args.topology, args.jobs, args.max_cycles, l3_cache_bytes=args.l3_bytes
+                )
+            )
     else:
         for h in [2, 4]:
             suites.append(run_suite_for_harts(build_root, h, args.topology, args.jobs, args.max_cycles))
+        suites.append(
+            run_suite_for_harts(
+                build_root,
+                2,
+                args.topology,
+                args.jobs,
+                args.max_cycles,
+                l3_cache_bytes=65536,
+            )
+        )
         suites.append(
             run_suite_for_harts(
                 build_root,

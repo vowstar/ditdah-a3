@@ -102,6 +102,7 @@ UNITS = [
     ("DitDahA3Plic", 10, 16, "plic_threshold_gating_ctx_0", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Ecc", 4, 4, "ecc_any_single_bit_flip_corrected", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Reri", 10, 16, "reri_capture_severity_0", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3ChiHnf", 14, 36, "hnf_l3_data_no_ruw_collision", "clock_clock", False, "smtbmc bitwuzla"),
 ]
 
 SYNC_RESET_SV = """\
@@ -148,6 +149,7 @@ def run_sby(
     slang_plugin: str,
     *,
     clock_signal: str = "clock",
+    reset_signal: str = "reset",
     multiclock: bool = False,
     engine: str = "smtbmc bitwuzla",
 ) -> tuple[bool, str, float]:
@@ -156,13 +158,13 @@ def run_sby(
         reset_sv.write_text(
             MULTICLOCK_RESET_SV
             + f"bind {top} ditdah_formal_multiclock_reset u_ditdah_formal_multiclock_reset "
-            + f"(.clock({clock_signal}), .reset(reset));\n",
+            + f"(.clock({clock_signal}), .reset({reset_signal}));\n",
             encoding="utf-8",
         )
     else:
         reset_sv.write_text(
             SYNC_RESET_SV
-            + f"bind {top} ditdah_formal_sync_reset u_ditdah_formal_sync_reset (.clock({clock_signal}), .reset(reset));\n",
+            + f"bind {top} ditdah_formal_sync_reset u_ditdah_formal_sync_reset (.clock({clock_signal}), .reset({reset_signal}));\n",
             encoding="utf-8",
         )
     all_sv = [*sv_paths, reset_sv]
@@ -183,7 +185,7 @@ def run_sby(
 
 [script]
 plugin -i {slang_plugin}
-read_slang --top {top} {read_names}
+read_slang --single-unit --top {top} {read_names}
 prep -top {top}
 
 [files]
@@ -253,16 +255,36 @@ def main() -> int:
         work = Path(tmp)
         cfg_path = work / "formal_unit.json"
         cfg_path.write_text(json.dumps(FORMAL_UNIT_CONFIG, indent=2) + "\n", encoding="utf-8")
+        hnf_l3_cfg = work / "formal_hnf_l3.json"
+        hnf_l3_cfg.write_text(
+            json.dumps(
+                {
+                    "chiNodeIdBits": 7,
+                    "chiDataBits": 256,
+                    "chiLCreditDepth": 4,
+                    "chiPipelineStages": 1,
+                    "chiEnableDct": True,
+                    "chiEnableDmt": True,
+                    "enableChiSysco": False,
+                    "l3CacheBytes": 512,
+                    "enableEcc": True,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
         for top, prove_depth, cover_depth, mut_label, clk_sig, is_mc, prove_eng in selected:
             unit_dir = work / top
             rtl_dir = unit_dir / "rtl"
             t0 = time.monotonic()
+            unit_cfg = hnf_l3_cfg if top == "DitDahA3ChiHnf" else cfg_path
             subprocess.run(
                 [
                     "build-ditdah-a3",
                     "--top", top,
-                    "--config", str(cfg_path),
+                    "--config", str(unit_cfg),
                     "--no-trace",
                     "--formal-layers",
                     "--output", str(rtl_dir),
@@ -272,10 +294,11 @@ def main() -> int:
             )
             t_gen = time.monotonic() - t0
 
+            rst_sig = "reset_reset" if clk_sig == "clock_clock" else "reset"
             prove_sv = collect_unit_sv(rtl_dir, include_cover=False)
             ok_prove, log_prove, t_prove = run_sby(
                 unit_dir, top, "prove", prove_depth, prove_sv, slang_plugin,
-                clock_signal=clk_sig, multiclock=is_mc, engine=prove_eng,
+                clock_signal=clk_sig, reset_signal=rst_sig, multiclock=is_mc, engine=prove_eng,
             )
             if not ok_prove:
                 print(log_prove[-4000:])
@@ -284,7 +307,7 @@ def main() -> int:
             cover_sv = collect_unit_sv(rtl_dir, include_cover=True)
             ok_cover, log_cover, t_cover = run_sby(
                 unit_dir, top, "cover", cover_depth, cover_sv, slang_plugin,
-                clock_signal=clk_sig, multiclock=is_mc, engine="smtbmc bitwuzla",
+                clock_signal=clk_sig, reset_signal=rst_sig, multiclock=is_mc, engine="smtbmc bitwuzla",
             )
             if not ok_cover:
                 print(log_cover[-4000:])
@@ -307,7 +330,7 @@ def main() -> int:
             neg_depth = 16 if is_mc else 4
             ok_neg, _, t_neg = run_sby(
                 neg_dir, top, "bmc", neg_depth, neg_sv, slang_plugin,
-                clock_signal=clk_sig, multiclock=is_mc, engine="smtbmc bitwuzla",
+                clock_signal=clk_sig, reset_signal=rst_sig, multiclock=is_mc, engine="smtbmc bitwuzla",
             )
             if ok_neg:
                 raise RuntimeError(f"Negative fault injection for {top} unexpectedly PASSED!")

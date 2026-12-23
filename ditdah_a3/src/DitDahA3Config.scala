@@ -188,7 +188,10 @@ object DitDahA3Config:
       chiTopology = "Ring"
     )
     assert(parameter(document(target16)) == target16)
-    rejects { target16.validateRtl() }
+    target16.validateRtl()
+    rejects { DitDahA3Parameter(l3CacheBytes = 524288, chiInterconnect = false).validateRtl() }
+    rejects { DitDahA3Parameter(l3CacheBytes = 262144); () }
+    rejects { DitDahA3Parameter(l3CacheBytes = 16777216); () }
     rejects { DitDahA3Parameter(hartCount = 0); () }
     rejects { DitDahA3Parameter(hartCount = 17); () }
     rejects { DitDahA3Parameter(fetchWidth = 3); () }

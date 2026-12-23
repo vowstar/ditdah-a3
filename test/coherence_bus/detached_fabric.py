@@ -165,6 +165,9 @@ def elaborate_detached_chi_fabric(
     topology: str = "Crossbar",
     num_rnf: int = 2,
     dir_entries: int = 4,
+    dir_ways: int = 1,
+    l3_cache_bytes: int = 0,
+    enable_ecc: bool = False,
     poc_entries: int = 4,
     lcredit_depth: int = 4,
     pipeline_stages: int = 1,
@@ -176,7 +179,8 @@ def elaborate_detached_chi_fabric(
     """
     out_dir = out_dir.resolve()
     manifest_path = out_dir / "manifest.json"
-    top_name = f"DetachedChiFabricTop_{topology}_{num_rnf}rnf"
+    l3_suffix = f"_l3_{l3_cache_bytes}" if l3_cache_bytes > 0 else ""
+    top_name = f"DetachedChiFabricTop_{topology}_{num_rnf}rnf{l3_suffix}"
     if _manifest_is_fresh(manifest_path):
         return json.loads(manifest_path.read_text(encoding="utf-8"))
 
@@ -286,7 +290,9 @@ def elaborate_detached_chi_fabric(
             "rniNodeIds": [rni_id],
             "pocEntries": poc_entries,
             "dirEntries": dir_entries,
-            "dirWays": 1,
+            "dirWays": dir_ways,
+            "l3CacheBytes": l3_cache_bytes,
+            "enableEcc": enable_ecc,
             "enableFormalLayers": formal_layers,
             "exportIdle": True,
         },
@@ -395,8 +401,8 @@ def elaborate_detached_chi_fabric(
             ext = f"snf0_{pname}"
             top_ports.append(_decl(direction, width, ext))
             return ext
-        if inst in ("icn", "hnf0") and pname == "idle":
-            ext = f"{inst}_idle"
+        if inst in ("icn", "hnf0") and pname in ("idle", "l3HitPulse"):
+            ext = f"{inst}_{pname}"
             top_ports.append(_decl(direction, width, ext))
             return ext
         if direction == "output":

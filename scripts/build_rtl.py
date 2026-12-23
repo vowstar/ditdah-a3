@@ -122,15 +122,21 @@ def build_chi_unit_params(top: str, formal_layers: bool, config_path: Path | Non
             "enableFormalLayers": formal_layers,
         }
     if top == "DitDahA3ChiHnf":
+        l3_bytes = raw.get("l3CacheBytes", 0) if config_path is not None else 0
+        enable_ecc = raw.get("enableEcc", False) if config_path is not None else False
+        dir_ways = 2 if l3_bytes > 0 else 1
+        dir_entries = (l3_bytes // 64) if l3_bytes > 0 else 8
         return {
             "chi": chi_base,
             "hnfNodeId": 16,
             "snfNodeId": 32,
             "rnfNodeIds": [0, 1],
             "rniNodeIds": [8],
-            "pocEntries": 4,
-            "dirEntries": 8,
-            "dirWays": 1,
+            "pocEntries": 2 if (formal_layers and l3_bytes > 0) else 4,
+            "dirEntries": dir_entries,
+            "dirWays": dir_ways,
+            "l3CacheBytes": l3_bytes,
+            "enableEcc": enable_ecc,
             "enableFormalLayers": formal_layers,
             "exportIdle": True,
         }
@@ -330,7 +336,13 @@ def main() -> int:
             formal_dir = out_dir / "formal"
             formal_dir.mkdir(exist_ok=True)
             for path in formal_files:
-                path.rename(formal_dir / path.name)
+                dst = formal_dir / path.name
+                path.rename(dst)
+                if dst.name.startswith("layers-") and dst.suffix == ".sv":
+                    text = dst.read_text(encoding="utf-8")
+                    if "`ifndef " not in text:
+                        guard = "DITDAH_GUARD_" + re.sub(r"[^A-Za-z0-9_]", "_", dst.stem).upper()
+                        dst.write_text(f"`ifndef {guard}\n`define {guard}\n{text}`endif\n", encoding="utf-8")
             all_formal = sorted(p.name for p in formal_dir.glob("*.sv"))
             base_list = [
                 n for n in all_formal

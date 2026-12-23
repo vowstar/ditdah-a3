@@ -1309,6 +1309,7 @@ class DitDahA3ClusterInterface(parameter: DitDahA3Parameter) extends HWBundle(pa
   val hartBusy     = Aligned(UInt(parameter.hartCount))
   val fabricIdle       = Aligned(Bool())
   val snoopCount       = Aligned(UInt(32))
+  val l3HitCount       = Option.when(parameter.l3CacheBytes > 0)(Aligned(UInt(32)))
   val alwaysOnClock    = Option.when(parameter.enablePowerCtrl)(Flipped(Clock()))
   val jtag             = Option.when(parameter.enableDebug)(Aligned(new JtagPort))
   val ndmreset         = Option.when(parameter.enableDebug)(Aligned(Bool()))
@@ -1601,7 +1602,8 @@ object DitDahA3Cluster
     val hnfId     = 16
     val snfId     = 32
     val samSize   = BigInt(1) << (chiParam.addrBits - 1)
-    val dirEntries = if harts >= 4 then 256 else 128
+    val hasL3      = parameter.l3CacheBytes > 0
+    val dirEntries = if hasL3 then parameter.l3CacheBytes / 64 else if harts >= 4 then 256 else 128
 
     // -------------------------------------------------------------------------
     // 1. Integrated CLINT, Optional PLIC 1.0, and Optional RERI 1.0 Error Bank
@@ -1815,6 +1817,8 @@ object DitDahA3Cluster
         pocEntries = 8,
         dirEntries = dirEntries,
         dirWays = 4,
+        l3CacheBytes = parameter.l3CacheBytes,
+        enableEcc = parameter.enableEcc,
         enableFormalLayers = false,
         exportIdle = true
       )
@@ -1978,7 +1982,8 @@ object DitDahA3Cluster
       // Each hart's L1D and L2 event maps to exactly one RERI record (no double-counting).
       // Record 2*h owns hart h L1D and 2*h+1 owns hart h L2 when within nRecs; overflow harts fold into 0/1.
       val rec0L1Evts = (0 until harts).filter(h => h == 0 || (2 * h) >= nRecs).map(h => cores(h).io.eccEvent.get)
-      val rec1L2Evts = (0 until harts).filter(h => h == 0 || (2 * h + 1) >= nRecs).map(h => l2s(h).io.eccEvent.get)
+      val rec1L2Evts = (0 until harts).filter(h => h == 0 || (2 * h + 1) >= nRecs).map(h => l2s(h).io.eccEvent.get) ++
+        (if 2 * harts >= nRecs then hnf.io.eccEvent.toSeq else Seq.empty)
       val rec0L1     = pickEvent(rec0L1Evts)
       val rec1L2     = pickEvent(rec1L2Evts)
 
@@ -2003,6 +2008,8 @@ object DitDahA3Cluster
           val hIdx = i / 2
           if (i & 1) == 0 then reri.io.errorIn(i) :<= cores(hIdx).io.eccEvent.get
           else reri.io.errorIn(i) :<= l2s(hIdx).io.eccEvent.get
+        else if i == 2 * harts && hnf.io.eccEvent.isDefined then
+          reri.io.errorIn(i) :<= hnf.io.eccEvent.get
         else
           reri.io.errorIn(i).valid       := false.B
           reri.io.errorIn(i).uncorrected := false.B
@@ -2286,6 +2293,13 @@ object DitDahA3Cluster
     val clusterFabricIdle = rnfsIdle & l2sIdle & icn.io.idle.get & hnf.io.idle.get & snf.io.idle & rniIdle
     io.fabricIdle  := clusterFabricIdle
     io.snoopCount  := snpCntReg
+    io.l3HitCount.foreach { out =>
+      val l3HitCntReg = RegInit(0.U(32))
+      when(hnf.io.l3HitPulse.get) {
+        l3HitCntReg := (l3HitCntReg + 1.U(32)).asBits.bits(31, 0).asUInt
+      }
+      out := l3HitCntReg
+    }
     io.hartHalted.foreach(_ := cores.reverse.map[Referable[Bits]](_.io.debugStatus.get.halted.asBits).reduce(_ ## _).asUInt)
     io.coreSleeping.foreach(_ := cores.reverse.map[Referable[Bits]](_.io.coreSleeping.get.asBits).reduce(_ ## _).asUInt)
 
