@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -1142,7 +1143,7 @@ def run_suite1(work: Path) -> dict:
 
     subprocess.run(
         [
-            "verilator", "--cc", "--exe", "--build", "-j", "4",
+            "verilator", "--cc", "--exe", "--build", "-j", os.environ.get("VERILATOR_JOBS", "4"),
             "-O1", "-CFLAGS", "-O1",
             "-Wno-DECLFILENAME", "-Wno-UNUSED", "-Wno-PINCONNECTEMPTY", "-Wno-WIDTH",
             "--top-module", "DebugSubsystemTb",
@@ -1216,7 +1217,7 @@ def run_suite2(work: Path) -> dict:
 
     subprocess.run(
         [
-            "verilator", "--cc", "--exe", "--build", "-j", "4",
+            "verilator", "--cc", "--exe", "--build", "-j", os.environ.get("VERILATOR_JOBS", "4"),
             "-O1", "-CFLAGS", "-O1",
             "-Wno-DECLFILENAME", "-Wno-UNUSED", "-Wno-PINCONNECTEMPTY", "-Wno-WIDTH",
             *waiver,

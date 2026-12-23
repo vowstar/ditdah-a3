@@ -21,9 +21,17 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  JAVA_TOOL_OPTIONS: "-Xmx4g"
+  VERILATOR_JOBS: "2"
+  MAKEFLAGS: "-j2"
+  OMP_NUM_THREADS: "2"
+  NIX_BUILD_CORES: "2"
+
 jobs:
   verify-source:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     outputs:
       version: ${{ steps.source.outputs.version }}
     steps:
@@ -51,8 +59,13 @@ jobs:
           python3 scripts/package_release.py --dry-run --preset all --version "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: Free runner disk space and configure swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          if [ "$(free -m | awk '/^Swap:/ {print $2}')" -lt 4096 ]; then
+            sudo fallocate -l 4G /swapfile.ci && sudo chmod 600 /swapfile.ci && sudo mkswap /swapfile.ci && sudo swapon /swapfile.ci || true
+          fi
+          free -h && df -h /
 
       - name: Install Nix
         uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
@@ -74,6 +87,7 @@ jobs:
         run: |
           nix develop -L .#release --no-write-lock-file --profile "$RUNNER_TEMP/release-tools" \
             --command bash -euo pipefail -c '
+              export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Xmx4g"
               reuse lint
               configure-ditdah-a3 --check
             '
@@ -96,8 +110,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: Free runner disk space and configure swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          if [ "$(free -m | awk '/^Swap:/ {print $2}')" -lt 4096 ]; then
+            sudo fallocate -l 4G /swapfile.ci && sudo chmod 600 /swapfile.ci && sudo mkswap /swapfile.ci && sudo swapon /swapfile.ci || true
+          fi
+          free -h && df -h /
 
       - name: Install Nix
         uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
@@ -120,10 +139,16 @@ jobs:
           PRESET: ${{ matrix.preset }}
         run: |
           nix develop -L .#release --no-write-lock-file --profile "$RUNNER_TEMP/release-tools" \
-            --command python3 scripts/package_release.py \
-              --preset "$PRESET" \
-              --version "$VERSION" \
-              --output "$RUNNER_TEMP/release"
+            --command bash -euo pipefail -c '
+              export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Xmx4g"
+              export VERILATOR_JOBS=2
+              export MAKEFLAGS="-j2"
+              export OMP_NUM_THREADS=2
+              python3 scripts/package_release.py \
+                --preset "$PRESET" \
+                --version "$VERSION" \
+                --output "$RUNNER_TEMP/release"
+            '
 
       - name: Upload preset archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -139,6 +164,7 @@ jobs:
       - verify-source
       - build
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -210,6 +236,7 @@ jobs:
       - verify-source
       - finalize-and-sign
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

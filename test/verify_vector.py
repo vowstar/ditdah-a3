@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -621,7 +622,7 @@ def main() -> int:
                 "--exe",
                 "--build",
                 "-j",
-                "4",
+                os.environ.get("VERILATOR_JOBS", "4"),
                 "--top-module",
                 "DitDahA3Tb",
                 "-O1",

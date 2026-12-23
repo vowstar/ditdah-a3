@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -917,7 +918,7 @@ def main() -> int:
         waiver = [str(REPO_ROOT / "rtl" / "hardfloat_lint.vlt")] if (rtl_dir / "DitDahA3FloatLibrary.sv").is_file() else []
         subprocess.run(
             [
-                "verilator", "--cc", "--exe", "--build", "-j", "4",
+                "verilator", "--cc", "--exe", "--build", "-j", os.environ.get("VERILATOR_JOBS", "4"),
                 "--top-module", "DitDahA3Tb",
                 "-O1", "-CFLAGS", "-O1",
                 "-Wno-WIDTH", "-Wno-UNUSED", "-Wno-UNOPTFLAT", "-Wno-DECLFILENAME",
