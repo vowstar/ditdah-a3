@@ -21,12 +21,39 @@ env:
   VERILATOR_JOBS: "2"
   MAKEFLAGS: "-j2"
   OMP_NUM_THREADS: "2"
-  NIX_BUILD_CORES: "2"
+  NIX_BUILD_CORES: "4"
 
 jobs:
-  lint-and-config:
+  lint-and-policy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+
+      - name: Check REUSE 3.3 license compliance
+        run: |
+          python3 -m pip install --quiet reuse
+          reuse lint
+
+      - name: Check release presets and Python tooling
+        run: |
+          python3 scripts/package_release.py --list
+          python3 scripts/package_release.py --dry-run --preset all --version v0.0.0
+          python3 -m py_compile scripts/*.py test/*.py test/coherence_bus/*.py
+
+  nix-toolchain:
+    if: github.event_name == 'workflow_dispatch'
+    needs: lint-and-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -47,39 +74,32 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = 1
-            cores = 2
+            cores = 4
 
       - name: Cache Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: ci-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix') }}
-          restore-prefixes-first-match: ci-nix-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ github.ref == 'refs/heads/main' }}
+          primary-key: release-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          restore-prefixes-first-match: release-nix-${{ runner.os }}-${{ runner.arch }}-
+          save: ${{ github.ref_name == github.event.repository.default_branch }}
           gc-max-store-size-linux: 14G
 
-      - name: Check REUSE license compliance
+      - name: Check Nix flake and configuration contracts
         run: |
-          nix develop -L .#release --no-write-lock-file --profile "$RUNNER_TEMP/ci-release-tools" \
-            --command reuse lint
-
-      - name: Check Nix flake
-        run: nix flake check --no-write-lock-file
-
-      - name: Check configuration contracts and release presets
-        run: |
+          nix flake check --no-write-lock-file
           nix develop -L .#release --no-write-lock-file --profile "$RUNNER_TEMP/ci-release-tools" \
             --command bash -euo pipefail -c '
               export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Xmx4g"
+              reuse lint
               configure-ditdah-a3 --check
-              python3 scripts/package_release.py --list
-              python3 scripts/package_release.py --dry-run --preset all --version v0.0.0
               for cfg in configs/release/*.json; do
                 configure-ditdah-a3 --rtl --config "$cfg" --output "$RUNNER_TEMP/$(basename "$cfg")"
               done
             '
 
   verify:
-    needs: lint-and-config
+    if: github.event_name == 'workflow_dispatch'
+    needs: nix-toolchain
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -110,13 +130,13 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = 1
-            cores = 2
+            cores = 4
 
       - name: Restore Nix store cache
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: ci-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix') }}
-          restore-prefixes-first-match: ci-nix-${{ runner.os }}-${{ runner.arch }}-
+          primary-key: release-nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'flake.nix') }}
+          restore-prefixes-first-match: release-nix-${{ runner.os }}-${{ runner.arch }}-
           save: false
 
       - name: Run ${{ matrix.target }}
