@@ -3398,4 +3398,5 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
 
     io.status.trapped := trapFlush
     io.status.busy    := rnDpValid | !rob.io.empty | frontend.io.busy | lsq.io.busy | dcache.io.busy | atomic.io.busy | mdu.io.busy | fpu0.io.busy | fpu1.io.busy | mmu.io.busy | !vecSub.idle | aguPipe0Valid | aguPipe1Valid | amoPrepValid | amoMmuValid
+    io.eccEvent.foreach(_ :<= dcache.io.eccEvent.get)
     wireDvProbe(parameter, rob.io, csr.io, sysExecOut, irqTake, probe)

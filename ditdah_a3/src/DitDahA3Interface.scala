@@ -114,3 +114,4 @@ class DitDahA3Interface(parameter: DitDahA3Parameter) extends HWBundle(parameter
   val debugCtrl        = Option.when(parameter.enableDebug)(Flipped(new DebugHartControl))
   val debugStatus      = Option.when(parameter.enableDebug)(Aligned(new DebugHartStatus))
   val debugReg         = Option.when(parameter.enableDebug)(Flipped(new DebugRegAccess))
+  val eccEvent         = Option.when(parameter.enableEcc)(Aligned(new DitDahA3ReriEvent))

@@ -110,6 +110,11 @@ object DitDahA3Config:
         "enableExternalResetVector" -> p.enableExternalResetVector,
         "enablePerHartReset" -> p.enablePerHartReset,
         "enableSmrnmi" -> p.enableSmrnmi,
+        "enablePlic" -> p.enablePlic,
+        "plicSources" -> p.plicSources,
+        "plicPriorityBits" -> p.plicPriorityBits,
+        "enableEcc" -> p.enableEcc,
+        "reriRecords" -> p.reriRecords,
         "enableTrace" -> p.enableTrace,
         "enableFormalLayers" -> p.enableFormalLayers,
         "isaComplete" -> false
@@ -299,6 +304,27 @@ object DitDahA3Config:
     rejects { DitDahA3Parameter(debugTriggers = 3); () }
     rejects { DitDahA3Parameter(jtagIdcode = BigInt(0)); () }
     rejects { DitDahA3Parameter(rnmiVector = BigInt(1)); () }
+    val plicRasCfg = DitDahA3Parameter(
+      hartCount = 2,
+      l2CacheBytes = 65536,
+      chiInterconnect = true,
+      enablePlic = true,
+      plicSources = 63,
+      plicPriorityBits = 4,
+      enableEcc = true,
+      reriRecords = 4,
+      enableSmrnmi = true,
+      rnmiVector = BigInt("00000100", 16)
+    )
+    plicRasCfg.validateRtl()
+    assert(parameter(document(plicRasCfg)) == plicRasCfg)
+    assert(!defaultCfg.enablePlic && !defaultCfg.enableEcc)
+    rejects { DitDahA3Parameter(plicSources = 0); () }
+    rejects { DitDahA3Parameter(plicSources = 64); () }
+    rejects { DitDahA3Parameter(plicPriorityBits = 0); () }
+    rejects { DitDahA3Parameter(plicPriorityBits = 9); () }
+    rejects { DitDahA3Parameter(reriRecords = 0); () }
+    rejects { DitDahA3Parameter(reriRecords = 17); () }
     println("DitDah-A3 configuration contracts passed")
 
   def main(args: Array[String]): Unit =

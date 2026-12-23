@@ -39,6 +39,7 @@ class DitDahA3L2CacheIO(parameter: DitDahA3Parameter) extends HWBundle(parameter
   val busy          = Aligned(Bool())
   val activeMshrs   = Aligned(UInt(4))
   val fillPassDirty = Option.when(parameter.chiInterconnect)(Flipped(Bool()))
+  val eccEvent      = Option.when(parameter.enableEcc)(Aligned(new DitDahA3ReriEvent))
 
 private class L2Miss(paBits: Int, idBits: Int) extends Bundle:
   val line    = Aligned(UInt(paBits - 6))
@@ -530,10 +531,15 @@ object DitDahA3L2Cache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, 
     val dataIn   = Wire(UInt(512))
     val tags     = Wire(Vec(8, UInt(tagBits)))
     val lines    = Wire(Vec(8, UInt(512)))
+    val eccIn    = Option.when(parameter.enableEcc)(Wire(UInt(64)))
+    val eccLines = Option.when(parameter.enableEcc)(Wire(Vec(8, UInt(64))))
     for w <- ways do
       val selected = writeWay === w.U(3)
       tags(w) := StorageArray(s"l2Tag_w$w", sets, tagBits, set, set, tag, install & selected, readEn, io.clock)
       lines(w) := StorageArray(s"l2Data_w$w", sets, 512, set, set, dataIn, writeEn & selected, readEn, io.clock)
+      eccLines.foreach { el =>
+        el(w) := StorageArray(s"l2Ecc_w$w", sets, 64, set, set, eccIn.get, writeEn & selected, readEn, io.clock)
+      }
 
     // Tree nodes are numbered in breadth-first order, root at bit zero.
     val right   = tree.bit(0)
@@ -570,7 +576,24 @@ object DitDahA3L2Cache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, 
     val evict       = replaceLine & present.andR
     val capture     = evict | (lookup & ((scanning & present.orR) | ((snooping | bypass) & hit)))
     val way         = scanning ? (scanWay, hit ? (hitWay, replace))
-    val line        = lines(way).asBits
+    val rawLine     = lines(way).asBits
+    val (line, l2EccAnySbe, l2EccAnyDbe, l2EccSyn) =
+      if parameter.enableEcc then
+        val rawEcc = eccLines.get(way).asBits
+        val decs = (0 until 8).map { k =>
+          DitDahA3EccCodec.decode64(
+            rawLine.bits(k * 64 + 63, k * 64).asUInt,
+            rawEcc.bits(k * 8 + 7, k * 8).asUInt
+          )
+        }
+        val corrLine = decs.reverse.map[Referable[Bits]](_.data.asBits).reduce(_ ## _)
+        val anySbe   = decs.map(_.sbe).reduce(_ | _)
+        val anyDbe   = decs.map(_.dbe).reduce(_ | _)
+        val firstSbeSyn = decs.reverse.foldLeft[Referable[UInt]](0.U(8))((acc, d) => d.sbe ? (d.syndrome, acc))
+        val firstDbeSyn = decs.reverse.foldLeft[Referable[UInt]](0.U(8))((acc, d) => d.dbe ? (d.syndrome, acc))
+        (corrLine, anySbe, anyDbe, anyDbe ? (firstDbeSyn, firstSbeSyn))
+      else
+        (rawLine, false.B, false.B, 0.U(8))
     when(capture) {
       victimWay   := way
       victimAddr  := (tags(way).asBits ## set.asBits ## 0.B(6)).asUInt
@@ -603,21 +626,34 @@ object DitDahA3L2Cache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, 
     // also supplies a fresh tag comparison on the exact cycle of installation.
     retire  := filling & !evict
     install := replaceLine & !evict
-    val storeHit  = storing & hit
-    val storeDone = (storing & !evict) | (retire & oldest.isWrite) | staleWb
-    val readDone  = (readHit & !olderRead) | (retire & !oldest.isWrite)
-    val error     = filling & fillError
-    val resultId  = filling ? (oldest.id, req.id)
-    val response  = error ? (2.B(2), 0.B(2))
+    val storeHit        = storing & hit
+    val storePartialDbe = storeHit & !whole & l2EccAnyDbe
+    val storeDone       = (storing & !evict) | (retire & oldest.isWrite) | staleWb
+    val readDone        = (readHit & !olderRead) | (retire & !oldest.isWrite)
+    val error           = filling & fillError
+    val resultId        = filling ? (oldest.id, req.id)
+    val wrResponse      = (error | storePartialDbe) ? (2.B(2), 0.B(2))
+    val rdResponse      = (error | (!filling & l2EccAnyDbe)) ? (2.B(2), 0.B(2))
+    io.eccEvent.foreach { e =>
+      val l2CheckActive = (readHit & !olderRead) | capture | storeHit
+      val lineAddr      = (tags(way).asBits ## set.asBits ## 0.B(6)).asUInt
+      e.valid       := l2CheckActive & (l2EccAnySbe | l2EccAnyDbe)
+      e.uncorrected := l2EccAnyDbe
+      e.addrValid   := l2CheckActive & (l2EccAnySbe | l2EccAnyDbe)
+      e.addr        := (if paBits == 64 then lineAddr else (0.B(64 - paBits) ## lineAddr.asBits).asUInt)
+      e.syndrome    := l2EccSyn
+      e.errorCode   := 2.U(8)
+      e.sourceId    := 2.U(8)
+    }
     when(storeDone) {
       bId    := resultId
-      bResp  := response
+      bResp  := wrResponse
       bValid := true.B
       state  := idle
     }
     when(readDone) {
       rId     := resultId
-      rResp   := response
+      rResp   := rdResponse
       rValid  := true.B
       rCache  := true.B
       rLine   := filling ? (oldest.line, lineOf(req.addr))
@@ -635,7 +671,14 @@ object DitDahA3L2Cache extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, 
       }.reduce(_ ## _)
       data(b) := merge ? (io.backInvResp.bits.data(b), storeDone ? (masked.asUInt, source.asUInt))
     dataIn   := (data(3).asBits ## data(2).asBits ## data(1).asBits ## data(0).asBits).asUInt
-    writeEn  := install | storeHit | merge
+    eccIn.foreach { ei =>
+      val dinBits = dataIn.asBits
+      ei := (7 to 0 by -1)
+        .map[Referable[Bits]](k => DitDahA3EccCodec.encodeCheck64(dinBits.bits(k * 64 + 63, k * 64).asUInt).asBits)
+        .reduce(_ ## _)
+        .asUInt
+    }
+    writeEn  := install | (storeHit & !storePartialDbe) | merge
     writeWay := (merge | drop | snoopShared) ? (victimWay, way)
 
     val path = way.asBits

@@ -134,6 +134,11 @@ case class DitDahA3Parameter(
   enablePerHartReset: Boolean = false,
   enableSmrnmi: Boolean = false,
   rnmiVector: BigInt = BigInt(0),
+  enablePlic: Boolean = false,
+  plicSources: Int = 31,
+  plicPriorityBits: Int = 3,
+  enableEcc: Boolean = false,
+  reriRecords: Int = 4,
   enableTrace: Boolean = false,
   enableFormalLayers: Boolean = false,
   memoryRegions: Seq[MemoryRegion] = Seq(
@@ -224,6 +229,9 @@ case class DitDahA3Parameter(
     "rnmiVector must fit physicalAddressBits")
   require((rnmiVector & (if enableC then 1 else 3)) == 0,
     "rnmiVector must match instruction alignment")
+  require(plicSources >= 1 && plicSources <= 63, "plicSources must be between 1 and 63")
+  require(plicPriorityBits >= 1 && plicPriorityBits <= 8, "plicPriorityBits must be between 1 and 8")
+  require(reriRecords >= 1 && reriRecords <= 16, "reriRecords must be between 1 and 16")
   require(resetVector >= 0 && resetVector < (BigInt(1) << physicalAddressBits),
     "resetVector must fit physicalAddressBits")
   require((resetVector & (if enableC then 1 else 3)) == 0,
@@ -465,6 +473,11 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "enablePerHartReset" -> writeJs(p.enablePerHartReset),
       "enableSmrnmi" -> writeJs(p.enableSmrnmi),
       "rnmiVector" -> ujson.Str(p.rnmiVector.toString),
+      "enablePlic" -> writeJs(p.enablePlic),
+      "plicSources" -> writeJs(p.plicSources),
+      "plicPriorityBits" -> writeJs(p.plicPriorityBits),
+      "enableEcc" -> writeJs(p.enableEcc),
+      "reriRecords" -> writeJs(p.reriRecords),
       "enableTrace" -> writeJs(p.enableTrace),
       "enableFormalLayers" -> writeJs(p.enableFormalLayers),
       "memoryRegions" -> writeJs(p.memoryRegions)
@@ -558,6 +571,11 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         enablePerHartReset = get("enablePerHartReset", d.enablePerHartReset),
         enableSmrnmi = get("enableSmrnmi", d.enableSmrnmi),
         rnmiVector = o.get("rnmiVector").map(readBigInt).getOrElse(d.rnmiVector),
+        enablePlic = get("enablePlic", d.enablePlic),
+        plicSources = get("plicSources", d.plicSources),
+        plicPriorityBits = get("plicPriorityBits", d.plicPriorityBits),
+        enableEcc = get("enableEcc", d.enableEcc),
+        reriRecords = get("reriRecords", d.reriRecords),
         enableTrace = get("enableTrace", d.enableTrace),
         enableFormalLayers = get("enableFormalLayers", d.enableFormalLayers),
         memoryRegions = get("memoryRegions", d.memoryRegions)

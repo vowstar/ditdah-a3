@@ -57,6 +57,9 @@ TOP_GENERATORS = {
     "DitDahA3DebugModule": "DitDahA3DebugModule",
     "DitDahA3Triggers": "DitDahA3Triggers",
     "DitDahA3PowerCtrl": "DitDahA3PowerCtrl",
+    "DitDahA3Plic": "DitDahA3Plic",
+    "DitDahA3Ecc": "DitDahA3Ecc",
+    "DitDahA3Reri": "DitDahA3Reri",
 }
 
 CHI_UNIT_TOPS = {

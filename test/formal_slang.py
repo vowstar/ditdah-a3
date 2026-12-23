@@ -65,6 +65,9 @@ FORMAL_UNIT_CONFIG = {
     "debugTriggers": 4,
     "enablePowerCtrl": True,
     "enableSmrnmi": True,
+    "plicSources": 4,
+    "plicPriorityBits": 3,
+    "reriRecords": 2,
     "enableTrace": False,
     "enableFormalLayers": True,
 }
@@ -96,6 +99,9 @@ UNITS = [
     ("DitDahA3DebugModule", 12, 16, "dm_inactive_clears_busy_and_error", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Triggers", 8, 12, "triggers_mte_gates_m_action0", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3PowerCtrl", 10, 12, "qch_no_accept_and_deny", "alwaysOnClock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Plic", 10, 16, "plic_threshold_gating_ctx_0", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Ecc", 4, 4, "ecc_any_single_bit_flip_corrected", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Reri", 10, 16, "reri_capture_severity_0", "clock", False, "smtbmc bitwuzla"),
 ]
 
 SYNC_RESET_SV = """\

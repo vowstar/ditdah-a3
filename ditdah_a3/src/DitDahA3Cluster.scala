@@ -1319,6 +1319,13 @@ class DitDahA3ClusterInterface(parameter: DitDahA3Parameter) extends HWBundle(pa
   val rnmi             = Option.when(parameter.enableSmrnmi)(Flipped(UInt(parameter.hartCount)))
   val coreSleeping     = Option.when(parameter.enablePowerCtrl)(Aligned(UInt(parameter.hartCount)))
   val hartHalted       = Option.when(parameter.enableDebug)(Aligned(UInt(parameter.hartCount)))
+  val plicSourceIrq    = Option.when(parameter.enablePlic)(Flipped(UInt(parameter.plicSources)))
+  val plicEdgeTriggered = Option.when(parameter.enablePlic)(Flipped(UInt(parameter.plicSources)))
+  val eccInject        = Option.when(parameter.enableEcc)(Flipped(new DitDahA3EccInject))
+  val eccCorrected     = Option.when(parameter.enableEcc)(Aligned(UInt(64)))
+  val reriCeIrq        = Option.when(parameter.enableEcc)(Aligned(Bool()))
+  val reriUeFatal      = Option.when(parameter.enableEcc)(Aligned(Bool()))
+  val reriValidSummary = Option.when(parameter.enableEcc)(Aligned(UInt(math.max(1, parameter.reriRecords))))
 
 @generator
 object DitDahA3Cluster
@@ -1597,11 +1604,27 @@ object DitDahA3Cluster
     val dirEntries = if harts >= 4 then 256 else 128
 
     // -------------------------------------------------------------------------
-    // 1. Integrated CLINT
+    // 1. Integrated CLINT, Optional PLIC 1.0, and Optional RERI 1.0 Error Bank
     // -------------------------------------------------------------------------
     val clint = DitDahA3Clint.instantiate(coreParam)
     clint.io.clock := io.clock
     clint.io.reset := io.reset
+
+    val plicOpt = Option.when(parameter.enablePlic) {
+      val plic = DitDahA3Plic.instantiate(coreParam)
+      plic.io.clock         := io.clock
+      plic.io.reset         := io.reset
+      plic.io.sourceIrq     := io.plicSourceIrq.get
+      plic.io.edgeTriggered := io.plicEdgeTriggered.get
+      plic
+    }
+
+    val reriOpt = Option.when(parameter.enableEcc) {
+      val reri = DitDahA3Reri.instantiate(coreParam)
+      reri.io.clock := io.clock
+      reri.io.reset := io.reset
+      reri
+    }
 
     // -------------------------------------------------------------------------
     // 2. Per-Hart Core + Private 8-Way L2 Cache + L2-CHI Adapter
@@ -1643,10 +1666,10 @@ object DitDahA3Cluster
       c.io.timeValue    := clint.io.timeValue
       c.io.irqSoftware  := clint.io.irqSoftware.asBits.bit(h)
       c.io.irqTimer     := clint.io.irqTimer.asBits.bit(h)
-      c.io.irqExternalM := io.irqExternalM.asBits.bit(h)
-      c.io.irqExternalS := io.irqExternalS.asBits.bit(h)
+      c.io.irqExternalM := io.irqExternalM.asBits.bit(h) | plicOpt.map(_.io.meip.asBits.bit(h)).getOrElse(false.B)
+      c.io.irqExternalS := io.irqExternalS.asBits.bit(h) | plicOpt.map(_.io.seip.asBits.bit(h)).getOrElse(false.B)
       c.io.resetVectorStrap.foreach(_ := io.resetVectorStrap.get)
-      c.io.rnmi.foreach(_ := io.rnmi.get.asBits.bit(h))
+      c.io.rnmi.foreach(_ := io.rnmi.get.asBits.bit(h) | (if h == 0 then reriOpt.map(_.io.ueFatal).getOrElse(false.B) else false.B))
       c.io.alwaysOnClock.foreach(_ := io.alwaysOnClock.get)
       c.io.qChannel.foreach { q =>
         q.qreqn       := true.B
@@ -1922,39 +1945,143 @@ object DitDahA3Cluster
     wireChiLink(hnf.io.mem, icn.io.hnfMem0, hasSnp = false, hasSysco = false)
     wireChiLink(icn.io.snf0, snf.io.chi, hasSnp = false, hasSysco = false)
 
+    reriOpt.foreach { reri =>
+      val nRecs = math.max(1, parameter.reriRecords)
+      val inj   = io.eccInject.get
+      val encCw = DitDahA3EccCodec.encode64(inj.data)
+      val corCw = (encCw.asBits ^ inj.flipMask.asBits).asUInt
+      val dec   = DitDahA3EccCodec.decode72(corCw)
+      io.eccCorrected.get := dec.data
+
+      val injEvt = Wire(new DitDahA3ReriEvent)
+      injEvt.valid       := inj.valid & (dec.sbe | dec.dbe)
+      injEvt.uncorrected := dec.dbe
+      injEvt.addrValid   := inj.valid
+      injEvt.addr        := inj.addr
+      injEvt.syndrome    := dec.syndrome
+      injEvt.errorCode   := dec.dbe.?(2.U(8), 1.U(8))
+      injEvt.sourceId    := inj.sourceId
+
+      def pickEvent(evts: Seq[Ref[DitDahA3ReriEvent]])(using Block): Wire[DitDahA3ReriEvent] =
+        val out = Wire(new DitDahA3ReriEvent)
+        out.valid       := false.B
+        out.uncorrected := false.B
+        out.addrValid   := false.B
+        out.addr        := 0.U(64)
+        out.syndrome    := 0.U(8)
+        out.errorCode   := 0.U(8)
+        out.sourceId    := 0.U(8)
+        for e <- evts.reverse do
+          when(e.valid) { out :<= e }
+        out
+
+      // Each hart's L1D and L2 event maps to exactly one RERI record (no double-counting).
+      // Record 2*h owns hart h L1D and 2*h+1 owns hart h L2 when within nRecs; overflow harts fold into 0/1.
+      val rec0L1Evts = (0 until harts).filter(h => h == 0 || (2 * h) >= nRecs).map(h => cores(h).io.eccEvent.get)
+      val rec1L2Evts = (0 until harts).filter(h => h == 0 || (2 * h + 1) >= nRecs).map(h => l2s(h).io.eccEvent.get)
+      val rec0L1     = pickEvent(rec0L1Evts)
+      val rec1L2     = pickEvent(rec1L2Evts)
+
+      for i <- 0 until nRecs do
+        if i == 0 then
+          val r0 = Wire(new DitDahA3ReriEvent)
+          r0.valid       := false.B
+          r0.uncorrected := false.B
+          r0.addrValid   := false.B
+          r0.addr        := 0.U(64)
+          r0.syndrome    := 0.U(8)
+          r0.errorCode   := 0.U(8)
+          r0.sourceId    := 0.U(8)
+          if nRecs == 1 then
+            when(rec1L2.valid) { r0 :<= rec1L2 }
+          when(rec0L1.valid) { r0 :<= rec0L1 }
+          when(injEvt.valid) { r0 :<= injEvt }
+          reri.io.errorIn(0) :<= r0
+        else if i == 1 then
+          reri.io.errorIn(1) :<= rec1L2
+        else if i < 2 * harts then
+          val hIdx = i / 2
+          if (i & 1) == 0 then reri.io.errorIn(i) :<= cores(hIdx).io.eccEvent.get
+          else reri.io.errorIn(i) :<= l2s(hIdx).io.eccEvent.get
+        else
+          reri.io.errorIn(i).valid       := false.B
+          reri.io.errorIn(i).uncorrected := false.B
+          reri.io.errorIn(i).addrValid   := false.B
+          reri.io.errorIn(i).addr        := 0.U(64)
+          reri.io.errorIn(i).syndrome    := 0.U(8)
+          reri.io.errorIn(i).errorCode   := 0.U(8)
+          reri.io.errorIn(i).sourceId    := 0.U(8)
+
+      io.reriCeIrq.get        := reri.io.ceIrq
+      io.reriUeFatal.get      := reri.io.ueFatal
+      io.reriValidSummary.get := reri.io.validSummary
+    }
+
     // -------------------------------------------------------------------------
-    // 4. SN-F Downstream AXI4/AXI5 Splitter (CLINT 0x0200_0000..0x0200_FFFF vs Ext)
+    // 4. SN-F Downstream AXI4/AXI5 Splitter (CLINT, opt PLIC, opt RERI vs Ext)
     // -------------------------------------------------------------------------
+    val tgtExt   = 0.U(2)
+    val tgtClint = 1.U(2)
+    val tgtPlic  = 2.U(2)
+    val tgtReri  = 3.U(2)
+
     def isClintAddr(addr: Referable[UInt])(using Block): Referable[Bool] =
       addr.asBits.bits(axiP.addressBits - 1, 16) === 0x0200.B(axiP.addressBits - 16)
 
+    def isPlicAddr(addr: Referable[UInt])(using Block): Referable[Bool] =
+      if parameter.enablePlic then addr.asBits.bits(axiP.addressBits - 1, 26) === 0x03.B(axiP.addressBits - 26)
+      else false.B
+
+    def isReriAddr(addr: Referable[UInt])(using Block): Referable[Bool] =
+      if parameter.enableEcc then addr.asBits.bits(axiP.addressBits - 1, 12) === 0x02010.B(axiP.addressBits - 12)
+      else false.B
+
+    def decodeTarget(addr: Referable[UInt])(using Block): Referable[UInt] =
+      isClintAddr(addr).?(tgtClint, isPlicAddr(addr).?(tgtPlic, isReriAddr(addr).?(tgtReri, tgtExt)))
+
     // Tiny 8-entry AW target FIFO so W beats strictly follow AW order
-    val wFifoMem  = Seq.fill(8)(RegInit(false.B))
-    val wFifoRd   = RegInit(0.U(3))
-    val wFifoWr   = RegInit(0.U(3))
-    val wFifoCnt  = RegInit(0.U(4))
-    val wFifoFull = wFifoCnt === 8.U(4)
+    val wFifoMem   = Seq.fill(8)(RegInit(0.U(2)))
+    val wFifoRd    = RegInit(0.U(3))
+    val wFifoWr    = RegInit(0.U(3))
+    val wFifoCnt   = RegInit(0.U(4))
+    val wFifoFull  = wFifoCnt === 8.U(4)
     val wFifoEmpty = wFifoCnt === 0.U(4)
-    val wFifoHead = Wire(Bool()); wFifoHead := wFifoMem(0)
+    val wFifoHead  = Wire(UInt(2)); wFifoHead := wFifoMem(0)
     for k <- 1 until 8 do when(wFifoRd === k.U(3)) { wFifoHead := wFifoMem(k) }
 
-    // Track R burst owner so multi-beat ext reads never interleave with CLINT reads
-    val rLock      = RegInit(false.B)
-    val rLockClint = RegInit(false.B)
+    // Record R burst owner so multi-beat ext reads never interleave with MMIO reads
+    val rLock    = RegInit(false.B)
+    val rLockTgt = RegInit(0.U(2))
 
     val snfArValid = snf.io.axi.map(_.ar.valid).getOrElse(snf.io.axi5.get.ar.valid)
     val snfArBits  = snf.io.axi.map(_.ar.bits).getOrElse(snf.io.axi5.get.ar.bits)
     val snfRReady  = snf.io.axi.map(_.r.ready).getOrElse(snf.io.axi5.get.r.ready)
     val snfAwValid = snf.io.axi.map(_.aw.valid).getOrElse(snf.io.axi5.get.aw.valid)
     val snfAwAddr  = snf.io.axi.map(_.aw.bits.addr).getOrElse(snf.io.axi5.get.aw.bits.addr)
+    val snfAwId    = snf.io.axi.map(_.aw.bits.id).getOrElse(snf.io.axi5.get.aw.bits.id)
+    val snfAwLen   = snf.io.axi.map(_.aw.bits.len).getOrElse(snf.io.axi5.get.aw.bits.len)
+    val snfAwSize  = snf.io.axi.map(_.aw.bits.size).getOrElse(snf.io.axi5.get.aw.bits.size)
+    val snfAwBurst = snf.io.axi.map(_.aw.bits.burst).getOrElse(snf.io.axi5.get.aw.bits.burst)
+    val snfAwLock  = snf.io.axi.map(_.aw.bits.lock).getOrElse(snf.io.axi5.get.aw.bits.lock)
+    val snfAwCache = snf.io.axi.map(_.aw.bits.cache).getOrElse(snf.io.axi5.get.aw.bits.cache)
+    val snfAwProt  = snf.io.axi.map(_.aw.bits.prot).getOrElse(snf.io.axi5.get.aw.bits.prot)
+    val snfAwQos   = snf.io.axi.map(_.aw.bits.qos).getOrElse(snf.io.axi5.get.aw.bits.qos)
     val snfWValid  = snf.io.axi.map(_.w.valid).getOrElse(snf.io.axi5.get.w.valid)
     val snfWData   = snf.io.axi.map(_.w.bits.data).getOrElse(snf.io.axi5.get.w.bits.data)
     val snfWStrb   = snf.io.axi.map(_.w.bits.strb).getOrElse(snf.io.axi5.get.w.bits.strb)
     val snfWLast   = snf.io.axi.map(_.w.bits.last).getOrElse(snf.io.axi5.get.w.bits.last)
     val snfBReady  = snf.io.axi.map(_.b.ready).getOrElse(snf.io.axi5.get.b.ready)
 
-    val arToClint = isClintAddr(snfArBits.addr)
-    val awToClint = isClintAddr(snfAwAddr)
+    val arTgt     = decodeTarget(snfArBits.addr)
+    val awTgt     = decodeTarget(snfAwAddr)
+    val arToClint = arTgt === tgtClint
+    val arToPlic  = arTgt === tgtPlic
+    val arToReri  = arTgt === tgtReri
+    val arToExt   = arTgt === tgtExt
+    val awToClint = awTgt === tgtClint
+    val awToPlic  = awTgt === tgtPlic
+    val awToReri  = awTgt === tgtReri
+    val awToExt   = awTgt === tgtExt
 
     val extArReady = io.axi.map(_.ar.ready).getOrElse(io.axi5.get.ar.ready)
     val extAwReady = io.axi.map(_.aw.ready).getOrElse(io.axi5.get.aw.ready)
@@ -1968,38 +2095,60 @@ object DitDahA3Cluster
     val extBId     = io.axi.map(_.b.bits.id).getOrElse(io.axi5.get.b.bits.id)
     val extBResp   = io.axi.map(_.b.bits.resp).getOrElse(io.axi5.get.b.bits.resp)
 
-    clint.io.axi.ar.valid := snfArValid & arToClint
-    clint.io.axi.ar.bits  :<= snfArBits
-    clint.io.axi.aw.valid := snfAwValid & awToClint & !wFifoFull
-    clint.io.axi.aw.bits.id     := snf.io.axi.map(_.aw.bits.id).getOrElse(snf.io.axi5.get.aw.bits.id)
-    clint.io.axi.aw.bits.addr   := snfAwAddr
-    clint.io.axi.aw.bits.len    := snf.io.axi.map(_.aw.bits.len).getOrElse(snf.io.axi5.get.aw.bits.len)
-    clint.io.axi.aw.bits.size   := snf.io.axi.map(_.aw.bits.size).getOrElse(snf.io.axi5.get.aw.bits.size)
-    clint.io.axi.aw.bits.burst  := snf.io.axi.map(_.aw.bits.burst).getOrElse(snf.io.axi5.get.aw.bits.burst)
-    clint.io.axi.aw.bits.lock   := snf.io.axi.map(_.aw.bits.lock).getOrElse(snf.io.axi5.get.aw.bits.lock)
-    clint.io.axi.aw.bits.cache  := snf.io.axi.map(_.aw.bits.cache).getOrElse(snf.io.axi5.get.aw.bits.cache)
-    clint.io.axi.aw.bits.prot   := snf.io.axi.map(_.aw.bits.prot).getOrElse(snf.io.axi5.get.aw.bits.prot)
-    clint.io.axi.aw.bits.qos    := snf.io.axi.map(_.aw.bits.qos).getOrElse(snf.io.axi5.get.aw.bits.qos)
-    clint.io.axi.aw.bits.region.foreach(_ := 0.U(axiP.regionBits))
-    clint.io.axi.aw.bits.user.foreach(_ := 0.U(axiP.userBits))
+    def driveMmioSlaveReq(
+      slave: Ref[AxiBundle],
+      arSel: Referable[Bool],
+      awSel: Referable[Bool],
+      wSel: Referable[Bool]
+    )(using Block): Unit =
+      slave.ar.valid := snfArValid & arSel
+      slave.ar.bits  :<= snfArBits
+      slave.aw.valid       := snfAwValid & awSel & !wFifoFull
+      slave.aw.bits.id     := snfAwId
+      slave.aw.bits.addr   := snfAwAddr
+      slave.aw.bits.len    := snfAwLen
+      slave.aw.bits.size   := snfAwSize
+      slave.aw.bits.burst  := snfAwBurst
+      slave.aw.bits.lock   := snfAwLock
+      slave.aw.bits.cache  := snfAwCache
+      slave.aw.bits.prot   := snfAwProt
+      slave.aw.bits.qos    := snfAwQos
+      slave.aw.bits.region.foreach(_ := 0.U(axiP.regionBits))
+      slave.aw.bits.user.foreach(_ := 0.U(axiP.userBits))
+      slave.w.valid     := snfWValid & wSel
+      slave.w.bits.data := snfWData
+      slave.w.bits.strb := snfWStrb
+      slave.w.bits.last := snfWLast
+      slave.w.bits.user.foreach(_ := 0.U(axiP.userBits))
 
-    val snfArReadyVal = arToClint.?(clint.io.axi.ar.ready, extArReady)
-    val snfAwReadyVal = !wFifoFull & awToClint.?(clint.io.axi.aw.ready, extAwReady)
+    val wRouteExt   = !wFifoEmpty & (wFifoHead === tgtExt)
+    val wRouteClint = !wFifoEmpty & (wFifoHead === tgtClint)
+    val wRoutePlic  = !wFifoEmpty & (wFifoHead === tgtPlic)
+    val wRouteReri  = !wFifoEmpty & (wFifoHead === tgtReri)
+
+    driveMmioSlaveReq(clint.io.axi, arToClint, awToClint, wRouteClint)
+    plicOpt.foreach(p => driveMmioSlaveReq(p.io.axi, arToPlic, awToPlic, wRoutePlic))
+    reriOpt.foreach(r => driveMmioSlaveReq(r.io.axi, arToReri, awToReri, wRouteReri))
+
+    val plicArReady = plicOpt.map(_.io.axi.ar.ready).getOrElse(false.B)
+    val plicAwReady = plicOpt.map(_.io.axi.aw.ready).getOrElse(false.B)
+    val plicWReady  = plicOpt.map(_.io.axi.w.ready).getOrElse(false.B)
+    val reriArReady = reriOpt.map(_.io.axi.ar.ready).getOrElse(false.B)
+    val reriAwReady = reriOpt.map(_.io.axi.aw.ready).getOrElse(false.B)
+    val reriWReady  = reriOpt.map(_.io.axi.w.ready).getOrElse(false.B)
+
+    val snfArReadyVal = arToClint.?(clint.io.axi.ar.ready, arToPlic.?(plicArReady, arToReri.?(reriArReady, extArReady)))
+    val snfAwReadyVal = !wFifoFull & awToClint.?(clint.io.axi.aw.ready, awToPlic.?(plicAwReady, awToReri.?(reriAwReady, extAwReady)))
     val snfAwFire     = snfAwValid & snfAwReadyVal
 
-    val wRouteClint   = !wFifoEmpty & wFifoHead
-    val wRouteExt     = !wFifoEmpty & !wFifoHead
-    clint.io.axi.w.valid     := snfWValid & wRouteClint
-    clint.io.axi.w.bits.data := snfWData
-    clint.io.axi.w.bits.strb := snfWStrb
-    clint.io.axi.w.bits.last := snfWLast
-    clint.io.axi.w.bits.user.foreach(_ := 0.U(axiP.userBits))
-
-    val snfWReadyVal = !wFifoEmpty & wFifoHead.?(clint.io.axi.w.ready, extWReady)
+    val snfWReadyVal = !wFifoEmpty &
+      (wFifoHead === tgtClint).?(clint.io.axi.w.ready,
+        (wFifoHead === tgtPlic).?(plicWReady,
+          (wFifoHead === tgtReri).?(reriWReady, extWReady)))
     val snfWLastFire = snfWValid & snfWReadyVal & snfWLast
 
     when(snfAwFire) {
-      for k <- 0 until 8 do when(wFifoWr === k.U(3)) { wFifoMem(k) := awToClint }
+      for k <- 0 until 8 do when(wFifoWr === k.U(3)) { wFifoMem(k) := awTgt }
       wFifoWr := (wFifoWr + 1.U(3)).asBits.bits(2, 0).asUInt
     }
     when(snfWLastFire) {
@@ -2012,29 +2161,60 @@ object DitDahA3Cluster
       wFifoCnt := (wFifoCnt - 1.U(4)).asBits.bits(3, 0).asUInt
     }
 
-    val pickClintR = rLock.?(rLockClint, clint.io.axi.r.valid)
-    val rOutValid  = pickClintR.?(clint.io.axi.r.valid, extRValid)
-    val rOutId     = pickClintR.?(clint.io.axi.r.bits.id, extRId)
-    val rOutData   = pickClintR.?(clint.io.axi.r.bits.data, extRData)
-    val rOutResp   = pickClintR.?(clint.io.axi.r.bits.resp, extRResp)
-    val rOutLast   = pickClintR.?(clint.io.axi.r.bits.last, extRLast)
-    clint.io.axi.r.ready := pickClintR & snfRReady
-    val extRReadyVal     = !pickClintR & snfRReady
+    val plicRValid = plicOpt.map(_.io.axi.r.valid).getOrElse(false.B)
+    val plicRId    = plicOpt.map(_.io.axi.r.bits.id).getOrElse(0.U(axiP.idBits))
+    val plicRData  = plicOpt.map(_.io.axi.r.bits.data).getOrElse(0.U(axiP.dataBits))
+    val plicRResp  = plicOpt.map(_.io.axi.r.bits.resp).getOrElse(0.U(2))
+    val plicRLast  = plicOpt.map(_.io.axi.r.bits.last).getOrElse(true.B)
+    val reriRValid = reriOpt.map(_.io.axi.r.valid).getOrElse(false.B)
+    val reriRId    = reriOpt.map(_.io.axi.r.bits.id).getOrElse(0.U(axiP.idBits))
+    val reriRData  = reriOpt.map(_.io.axi.r.bits.data).getOrElse(0.U(axiP.dataBits))
+    val reriRResp  = reriOpt.map(_.io.axi.r.bits.resp).getOrElse(0.U(2))
+    val reriRLast  = reriOpt.map(_.io.axi.r.bits.last).getOrElse(true.B)
+
+    val rFreeTgt = clint.io.axi.r.valid.?(tgtClint, plicRValid.?(tgtPlic, reriRValid.?(tgtReri, tgtExt)))
+    val rWinTgt  = rLock.?(rLockTgt, rFreeTgt)
+    val rWinClint = rWinTgt === tgtClint
+    val rWinPlic  = rWinTgt === tgtPlic
+    val rWinReri  = rWinTgt === tgtReri
+    val rWinExt   = rWinTgt === tgtExt
+
+    val rOutValid = rWinClint.?(clint.io.axi.r.valid, rWinPlic.?(plicRValid, rWinReri.?(reriRValid, extRValid)))
+    val rOutId    = rWinClint.?(clint.io.axi.r.bits.id, rWinPlic.?(plicRId, rWinReri.?(reriRId, extRId)))
+    val rOutData  = rWinClint.?(clint.io.axi.r.bits.data, rWinPlic.?(plicRData, rWinReri.?(reriRData, extRData)))
+    val rOutResp  = rWinClint.?(clint.io.axi.r.bits.resp, rWinPlic.?(plicRResp, rWinReri.?(reriRResp, extRResp)))
+    val rOutLast  = rWinClint.?(clint.io.axi.r.bits.last, rWinPlic.?(plicRLast, rWinReri.?(reriRLast, extRLast)))
+    clint.io.axi.r.ready := rWinClint & snfRReady
+    plicOpt.foreach(_.io.axi.r.ready := rWinPlic & snfRReady)
+    reriOpt.foreach(_.io.axi.r.ready := rWinReri & snfRReady)
+    val extRReadyVal     = rWinExt & snfRReady
     when(rOutValid & snfRReady) {
       when(rOutLast) {
         rLock := false.B
       }.otherwise {
-        rLock      := true.B
-        rLockClint := pickClintR
+        rLock    := true.B
+        rLockTgt := rWinTgt
       }
     }
 
-    val pickClintB = clint.io.axi.b.valid
-    val bOutValid  = pickClintB | extBValid
-    val bOutId     = pickClintB.?(clint.io.axi.b.bits.id, extBId)
-    val bOutResp   = pickClintB.?(clint.io.axi.b.bits.resp, extBResp)
-    clint.io.axi.b.ready := pickClintB & snfBReady
-    val extBReadyVal     = !pickClintB & snfBReady
+    val plicBValid = plicOpt.map(_.io.axi.b.valid).getOrElse(false.B)
+    val plicBId    = plicOpt.map(_.io.axi.b.bits.id).getOrElse(0.U(axiP.idBits))
+    val plicBResp  = plicOpt.map(_.io.axi.b.bits.resp).getOrElse(0.U(2))
+    val reriBValid = reriOpt.map(_.io.axi.b.valid).getOrElse(false.B)
+    val reriBId    = reriOpt.map(_.io.axi.b.bits.id).getOrElse(0.U(axiP.idBits))
+    val reriBResp  = reriOpt.map(_.io.axi.b.bits.resp).getOrElse(0.U(2))
+
+    val bWinClint = clint.io.axi.b.valid
+    val bWinPlic  = !bWinClint & plicBValid
+    val bWinReri  = !bWinClint & !plicBValid & reriBValid
+    val bWinExt   = !bWinClint & !plicBValid & !reriBValid
+    val bOutValid = bWinClint | plicBValid | reriBValid | extBValid
+    val bOutId    = bWinClint.?(clint.io.axi.b.bits.id, bWinPlic.?(plicBId, bWinReri.?(reriBId, extBId)))
+    val bOutResp  = bWinClint.?(clint.io.axi.b.bits.resp, bWinPlic.?(plicBResp, bWinReri.?(reriBResp, extBResp)))
+    clint.io.axi.b.ready := bWinClint & snfBReady
+    plicOpt.foreach(_.io.axi.b.ready := bWinPlic & snfBReady)
+    reriOpt.foreach(_.io.axi.b.ready := bWinReri & snfBReady)
+    val extBReadyVal     = bWinExt & snfBReady
 
     if !parameter.externalAxi5 then
       val s = snf.io.axi.get
@@ -2053,9 +2233,9 @@ object DitDahA3Cluster
       s.b.bits.resp  := bOutResp
       s.b.bits.user.foreach(_ := 0.U(axiP.userBits))
 
-      e.ar.valid := s.ar.valid & !arToClint
+      e.ar.valid := s.ar.valid & arToExt
       e.ar.bits  :<= s.ar.bits
-      e.aw.valid := s.aw.valid & !awToClint & !wFifoFull
+      e.aw.valid := s.aw.valid & awToExt & !wFifoFull
       e.aw.bits  :<= s.aw.bits
       e.w.valid  := s.w.valid & wRouteExt
       e.w.bits   :<= s.w.bits
@@ -2079,9 +2259,9 @@ object DitDahA3Cluster
       s.b.bits.resp  := bOutResp
       s.b.bits.user.foreach(_ := 0.U(axiP.userBits))
 
-      e.ar.valid := s.ar.valid & !arToClint
+      e.ar.valid := s.ar.valid & arToExt
       e.ar.bits  :<= s.ar.bits
-      e.aw.valid := s.aw.valid & !awToClint & !wFifoFull
+      e.aw.valid := s.aw.valid & awToExt & !wFifoFull
       e.aw.bits  :<= s.aw.bits
       e.w.valid  := s.w.valid & wRouteExt
       e.w.bits   :<= s.w.bits
@@ -2113,6 +2293,8 @@ object DitDahA3Cluster
       val pwr = DitDahA3PowerCtrl.instantiate(coreParam)
       val allSleep = cores.map[Referable[Bool]](_.io.coreSleeping.get).reduce(_ & _)
       val anyIrq = (io.irqExternalM =/= 0.U(harts)) | (io.irqExternalS =/= 0.U(harts)) |
+        plicOpt.map(p => (p.io.meip =/= 0.U(harts)) | (p.io.seip =/= 0.U(harts))).getOrElse(false.B) |
+        reriOpt.map(r => r.io.ceIrq | r.io.ueFatal).getOrElse(false.B) |
         (clint.io.irqSoftware =/= 0.U(harts)) | (clint.io.irqTimer =/= 0.U(harts))
       val anyRnmi = io.rnmi.map(_ =/= 0.U(harts)).getOrElse(false.B)
       pwr.io.clock          := io.clock
