@@ -1,49 +1,66 @@
 # DitDah-A3
 
-DitDah-A3 is a configurable 4-wide out-of-order superscalar RV64 application processor implementing `RVA23S64` with the Hypervisor (`H`) extension, dual-pipe `RVV 1.0`, `Sv48`/`Sv48x4` virtual memory, and 1 to 16 coherent harts over AMBA 5 CHI Issue E.
+DitDah-A3 is a configurable 64-bit RISC-V application processor with up to sixteen coherent harts.
+It uses a 4-wide out-of-order superscalar pipeline implementing `RVA23S64` with the Hypervisor (`H`) extension and dual-pipe `RVV 1.0`.
 
 ## Architecture
 
-- **Frontend and decode**: Decoupled BTB/TAGE/RAS branch predictor, FTQ, and 4-wide mixed RV64C/RV64I fetch/decode with 16-byte straddle handling.
-- **Out-of-order core**: 4-wide register rename with speculative and architectural map tables, multi-branch checkpoints, age-ordered issue queues, 10R4W physical register file, and 32- to 128-entry ROB.
-- **Scalar, FP, and RVV 1.0 execution**: Out-of-order ALU, BRU, MulDiv, BitManip, and dual-AGU pipes, IEEE-754 `F`/`D`/`Zfhmin`/`Zfa` scalar FPU, and dual-pipe `RVV 1.0` (`VLEN` 128–512, `Zvfh`, `Zvfhmin`, `Zvfbfmin`, `Zvbb`, `Zvkt`).
-- **Memory and privilege**: Speculative LSQ with store-to-load forwarding, non-blocking 4-way writeback L1D with MSHRs, `Sv48`/`Sv48x4` PTW with L1/L2 TLBs, `Svinval`/`Svpbmt`/`Svnapot`/`Ssnpm`, and 16-entry PMP.
-- **Coherent cluster and SoC integration**: 1–16 core AMBA 5 CHI Issue E Crossbar/Ring with 8-way private L2 caches, DCT/DMT, AXI5-L1 downstream bridge, coherent RN-I DMA, integrated CLINT, RISC-V Debug 0.13.2 with `Sdtrig`, Q-Channel power control, DFT hooks, and `Smrnmi`.
-- **Verification layers**: Separate `DV` retirement probe layer and `Formal` (`Assume`, `Safety`, `Liveness`, `Cover`) layers stripped from production RTL under `--no-trace --no-formal-layers`.
+![DitDah-A3 4-wide out-of-order RV64 core and AMBA 5 CHI-E cluster architecture](doc/ditdah_a3_microarchitecture.drawio.svg)
 
-## Release Packages
+## Features
 
-Scenario-based deterministic `.tar.gz` archives are generated from `configs/release/*.json` with `SHA256SUMS` and GPG `.asc` signatures.
+| Component | Current implementation |
+| --- | --- |
+| ISA | RV64I/Zicsr/Zifencei with optional M/A/C/F/D, Zba/Zbb/Zbs, Zicond, Zcb, Zfa, Zfhmin, and RVV 1.0 (V, Zvfh/Zvfhmin, Zvfbfmin, Zvbb, Zvkt) |
+| Execution | 4-wide out-of-order superscalar core (BTB/TAGE/RAS/FTQ, 32 branch checkpoints, 128-entry 4-bank ROB, distributed IQs, 160-Int/128-FP/64-Vec PRFs); optional dual-pipe RVV 1.0 (VLEN 128–512) |
+| Privilege | M, S, U, H (HS/VS/VU), Smrnmi, Sstc, Sscofpmf; Bare, Sv39/Sv48, Svade, Sv39x4/Sv48x4 with 48-entry L1 I/D TLBs and 512-entry 2-cycle L2 STLB |
+| Protection | 0, 16, or 32 PMP entries per hart; optional L1D/L2 Hamming(72,64) SECDED ECC, RERI 1.0 error bank, and per-hart reset isolation |
+| Memory | 32 KiB 4-way L1I, 64-LQ/32-SQ speculative LSQ with STLF, 32 KiB 4-way writeback L1D (4×128b 1RW banks, 8 MSHRs, stride prefetcher), optional 8-way inclusive private L2, and 1–16 core AMBA 5 CHI Issue E Crossbar/Ring (L-Credit, DCT, DMT) |
+| Interfaces | 128-bit AXI4 or AXI5-L1 downstream bridge, optional external CHI-E port, coherent RN-I DMA, integrated CLINT and optional PLIC 1.0, RISC-V Debug 0.13.2 JTAG DTM/DM/SBA, Sdtrig, Q-Channel power, DFT hooks |
 
-| Preset | Top | Harts | Configuration |
-| --- | --- | ---: | --- |
-| `rva23-1c-axi4-v128` | `DitDahA3` | 1 | `RVA23S64` + `Sv48` + `H` + `RVV 1.0` (`VLEN=128`, 2 FMA pipes), 32 KiB L1D, 128-bit AXI4 |
-| `rva23-4c-chi-v128` | `DitDahA3Cluster` | 4 | `RVA23S64` + `Sv48` + `H` + `RVV 1.0` (`VLEN=128`), 128 KiB L2, CHI-E Crossbar (DCT/DMT), AXI5, coherent DMA |
-| `rva23-8c-chi-v256` | `DitDahA3Cluster` | 8 | `RVA23S64` + `Sv48` + `H` + `RVV 1.0` (`VLEN=256`), 256 KiB L2, CHI-E Ring (DCT/DMT), AXI5, coherent DMA |
-| `minimal-1c-rv64gc` | `DitDahA3` | 1 | Compact RV64GC + `Sv48` (no vector or hypervisor), 4 KiB L1D, 128-bit AXI4 |
+See the [core top](ditdah_a3/src/DitDahA3.scala), [cluster](ditdah_a3/src/DitDahA3Cluster.scala), and [parameters](ditdah_a3/src/DitDahA3Parameter.scala).
 
-Each archive contains `rtl/` (for ASIC flows where `StorageArray` modules must be replaced with foundry SRAM compiler wrappers), `rtl_fpga/` (FPGA-safe `READ_FIRST` wrappers tracked in `fpga_memory_manifest.json`), `manifest.json`, and license files.
+## Build
 
-## Quick Start
+Use Nix with flakes enabled from the repository root:
 
 ```bash
 nix develop
 make config
 make check
-make rtl
-make verify-signoff
+configure-ditdah-a3 --rtl --config result/ditdah_a3_config.json --output result/checked.json
+build-ditdah-a3 --config result/checked.json --no-trace --no-formal-layers --output result/rtl
 ```
 
-Package all scenario release archives locally:
+`result/rtl` contains SystemVerilog, `filelist.f`, and `ditdah_a3_config.json`.
+Pass `--no-trace --no-formal-layers` to strip separated `DV` and `Formal` bind layers from production RTL.
+Replace behavioral `StorageArray` modules via [replace_memories_fpga.py](scripts/replace_memories_fpga.py) before FPGA synthesis, or with foundry SRAM wrappers for ASIC flows.
+Pre-packaged SystemVerilog release profiles and publication workflow are documented in [Release RTL](doc/release.md).
+
+## Configuration and integration
+
+Edit the generated configuration's `parameters` object and pass it via `--config`.
+See [Configuration](doc/configuration.md) for supported parameter values, memory region contracts, and integration hooks.
+
+## Verification
 
 ```bash
-python3 scripts/package_release.py --preset all --version v0.1.0 --output result/release
+make verify-sim      # scalar out-of-order RTL suites
+make verify-signoff  # full hardware verification campaign
 ```
+
+The campaign covers simulation, Spike/Sail differential checks, unbounded formal-layer proofs, TLA+/RVWMO coherence, multi-hart SMP, JTAG debug, PLIC/ECC/RERI, and production lint.
+See [Verification](doc/verification.md) for external tool prerequisites (`verify-arch`, `verify-jtag`, `verify-zephyr`), individual gates, and acceptance boundaries.
+Official RVA23 certification and physical signoff are tracked separately from RTL verification.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The vendored IEEE-754 floating-point library under `rtl/ieee754/` is licensed under BSD-3-Clause; see [REUSE.toml](REUSE.toml).
+Project code uses [MIT](LICENSE); the vendored IEEE-754 floating-point library under `rtl/ieee754/` retains BSD-3-Clause notices. See [REUSE.toml](REUSE.toml).
 
 ## Credits
 
-DitDah-A3 uses [Zaozi](https://github.com/xinpian-tech/zaozi), [CIRCT](https://circt.llvm.org/), [Berkeley HardFloat](https://github.com/ucb-bar/berkeley-hardfloat), [Spike](https://github.com/riscv-software-src/riscv-isa-sim), [Verilator](https://www.veripool.org/verilator/), [YosysHQ / SBY](https://yosyshq.net/), [yosys-slang](https://github.com/povik/yosys-slang), [TLA+ / TLC](https://lamport.azurewebsites.net/tla/tla.html), and [OpenSBI](https://github.com/riscv-software-src/opensbi).
+- [Zaozi](https://github.com/xinpian-tech/zaozi): hardware description framework and pinned development tools.
+- [CIRCT](https://circt.llvm.org/) and [YosysHQ](https://yosyshq.net/) / [yosys-slang](https://github.com/povik/yosys-slang): compiler and formal verification tools.
+- [Berkeley HardFloat](https://github.com/ucb-bar/berkeley-hardfloat): IEEE-754 floating-point arithmetic.
+- [Spike](https://github.com/riscv-software-src/riscv-isa-sim), [Sail](https://github.com/riscv/sail-riscv), [RISC-V Architectural Tests](https://github.com/riscv-non-isa/riscv-arch-test), [Verilator](https://www.veripool.org/verilator/), and [TLA+ / TLC](https://lamport.azurewebsites.net/tla/tla.html): differential, simulation, and protocol verification.
+- [OpenSBI](https://github.com/riscv-software-src/opensbi) and [Zephyr](https://github.com/zephyrproject-rtos/zephyr): firmware and RTOS bring-up targets.

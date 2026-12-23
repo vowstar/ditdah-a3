@@ -1,0 +1,237 @@
+<!-- SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com> -->
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 652" width="1160" height="652" font-family="Helvetica, DejaVu Sans, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#3c3836"/>
+    </marker>
+    <marker id="arrow-fb" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#076678"/>
+    </marker>
+    <marker id="arrow-mem" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#427b58"/>
+    </marker>
+    <style>
+      .title { font-size: 18px; font-weight: 700; fill: #282828; }
+      .subtitle { font-size: 11px; fill: #504945; }
+      .frame-title { font-size: 11.5px; font-weight: 700; fill: #282828; }
+      .band-hdr { font-size: 8.6px; font-weight: 700; fill: #3c3836; letter-spacing: 0.3px; }
+      .box-title { font-size: 11px; font-weight: 700; fill: #282828; }
+      .box-sub { font-size: 9.5px; fill: #3c3836; }
+      .wire { stroke: #3c3836; stroke-width: 1.5; fill: none; marker-end: url(#arrow); }
+      .wire-bi { stroke: #3c3836; stroke-width: 1.5; fill: none; marker-start: url(#arrow); marker-end: url(#arrow); }
+      .wire-mem { stroke: #427b58; stroke-width: 1.6; fill: none; marker-start: url(#arrow-mem); marker-end: url(#arrow-mem); }
+      .wire-fb { stroke: #076678; stroke-width: 1.35; stroke-dasharray: 5 3; fill: none; marker-end: url(#arrow-fb); }
+      .lbl-core { font-size: 9px; fill: #3c3836; font-weight: 700; paint-order: stroke; stroke: #fbf1c7; stroke-width: 4px; stroke-linejoin: round; }
+      .lbl-mem { font-size: 9.2px; fill: #427b58; font-weight: 700; paint-order: stroke; stroke: #f9f5d7; stroke-width: 4px; stroke-linejoin: round; }
+      .lbl-fb { font-size: 9.2px; fill: #076678; font-weight: 700; paint-order: stroke; stroke: #f9f5d7; stroke-width: 5px; stroke-linejoin: round; }
+      .legend { font-size: 9.5px; fill: #504945; }
+    </style>
+  </defs>
+
+  <!-- Warm paper canvas -->
+  <rect x="0" y="0" width="1160" height="652" fill="#f9f5d7"/>
+
+  <!-- Header -->
+  <text x="580" y="28" text-anchor="middle" class="title">DitDah-A3 — 4-Wide Out-of-Order RV64 RVA23S64 &amp; Coherent Multi-Hart CHI-E Architecture</text>
+  <text x="580" y="46" text-anchor="middle" class="subtitle">Implemented RTL: 4-wide fetch/decode/rename/retire · 128-ROB · 160-Int/128-FP/64-Vec PRF · 32 KiB 4-way L1I/L1D · 512-entry L2-STLB · 1–16 Core CHI-E</text>
+
+  <!-- Core Outer Frame -->
+  <rect x="28" y="60" width="842" height="432" rx="0" fill="#fbf1c7" stroke="#a89984" stroke-width="1.5"/>
+  <text x="449" y="78" text-anchor="middle" class="frame-title">Core Microarchitecture (1 of 1–16 Harts) — 4-Wide Out-of-Order Superscalar</text>
+
+  <!-- Left Vertical Stage Band Labels (zero wire crossings) -->
+  <rect x="38" y="100" width="18" height="66" rx="0" fill="#ebdbb2" stroke="#a89984" stroke-width="1"/>
+  <text x="47" y="133" text-anchor="middle" dominant-baseline="central" class="band-hdr" transform="rotate(-90 47 133)">FRONTEND</text>
+
+  <rect x="38" y="202" width="18" height="66" rx="0" fill="#ebdbb2" stroke="#a89984" stroke-width="1"/>
+  <text x="47" y="235" text-anchor="middle" dominant-baseline="central" class="band-hdr" transform="rotate(-90 47 235)">DISPATCH</text>
+
+  <rect x="38" y="298" width="18" height="66" rx="0" fill="#ebdbb2" stroke="#a89984" stroke-width="1"/>
+  <text x="47" y="331" text-anchor="middle" dominant-baseline="central" class="band-hdr" transform="rotate(-90 47 331)">EXECUTE</text>
+
+  <rect x="38" y="404" width="18" height="70" rx="0" fill="#ebdbb2" stroke="#a89984" stroke-width="1"/>
+  <text x="47" y="439" text-anchor="middle" dominant-baseline="central" class="band-hdr" transform="rotate(-90 47 439)">MEMORY</text>
+
+  <!-- ROW 1: FRONTEND -->
+  <rect x="64" y="100" width="154" height="66" rx="0" fill="#bcd3d2" stroke="#458588" stroke-width="1.2"/>
+  <text x="141" y="121" text-anchor="middle" class="box-title">BPU</text>
+  <text x="141" y="136" text-anchor="middle" class="box-sub">BTB (1024) · 8×256 TAGE</text>
+  <text x="141" y="150" text-anchor="middle" class="box-sub">uPht (512) · RAS (16)</text>
+
+  <rect x="234" y="100" width="120" height="66" rx="0" fill="#bcd3d2" stroke="#458588" stroke-width="1.2"/>
+  <text x="294" y="121" text-anchor="middle" class="box-title">FTQ (64)</text>
+  <text x="294" y="136" text-anchor="middle" class="box-sub">Fetch Targets &amp;</text>
+  <text x="294" y="150" text-anchor="middle" class="box-sub">Redirect Metadata</text>
+
+  <rect x="370" y="100" width="158" height="66" rx="0" fill="#bcd3d2" stroke="#458588" stroke-width="1.2"/>
+  <text x="449" y="121" text-anchor="middle" class="box-title">L1I Cache &amp; I-TLB</text>
+  <text x="449" y="136" text-anchor="middle" class="box-sub">32 KiB 4-way (128b/cyc)</text>
+  <text x="449" y="150" text-anchor="middle" class="box-sub">48-entry L1 I-TLB</text>
+
+  <rect x="544" y="100" width="150" height="66" rx="0" fill="#bcd3d2" stroke="#458588" stroke-width="1.2"/>
+  <text x="619" y="121" text-anchor="middle" class="box-title">4-Wide Decode</text>
+  <text x="619" y="136" text-anchor="middle" class="box-sub">Mixed RV64I / RV64C</text>
+  <text x="619" y="150" text-anchor="middle" class="box-sub">16B Straddle Buffer</text>
+
+  <rect x="710" y="100" width="146" height="66" rx="0" fill="#bcd3d2" stroke="#458588" stroke-width="1.2"/>
+  <text x="783" y="121" text-anchor="middle" class="box-title">4-Wide Rename</text>
+  <text x="783" y="136" text-anchor="middle" class="box-sub">Int / FP / Vec RATs</text>
+  <text x="783" y="150" text-anchor="middle" class="box-sub">32 Branch Checkpoints</text>
+
+  <line x1="218" y1="133" x2="232" y2="133" class="wire"/>
+  <line x1="354" y1="133" x2="368" y2="133" class="wire"/>
+  <line x1="528" y1="133" x2="542" y2="133" class="wire"/>
+  <line x1="694" y1="133" x2="708" y2="133" class="wire"/>
+
+  <!-- ROW 2: DISPATCH / ISSUE / ROB -->
+  <rect x="64" y="202" width="166" height="66" rx="0" fill="#d9d6a0" stroke="#98971a" stroke-width="1.2"/>
+  <text x="147" y="222" text-anchor="middle" class="box-title">ROB (128 Entries)</text>
+  <text x="147" y="237" text-anchor="middle" class="box-sub">4-Wide Commit &amp; Traps</text>
+  <text x="147" y="251" text-anchor="middle" class="box-sub">4-Bank Retire · 9×9 Fault</text>
+
+  <rect x="244" y="202" width="152" height="66" rx="0" fill="#d9d6a0" stroke="#98971a" stroke-width="1.2"/>
+  <text x="320" y="222" text-anchor="middle" class="box-title">Integer IQs</text>
+  <text x="320" y="237" text-anchor="middle" class="box-sub">3× ALU (24) · 2× BRU</text>
+  <text x="320" y="251" text-anchor="middle" class="box-sub">1× MulDiv · Atomic</text>
+
+  <rect x="410" y="202" width="138" height="66" rx="0" fill="#d9d6a0" stroke="#98971a" stroke-width="1.2"/>
+  <text x="479" y="222" text-anchor="middle" class="box-title">LSU IQs</text>
+  <text x="479" y="237" text-anchor="middle" class="box-sub">2× STA / AGU IQ</text>
+  <text x="479" y="251" text-anchor="middle" class="box-sub">2× STD Data IQ</text>
+
+  <rect x="562" y="202" width="134" height="66" rx="0" fill="#d9d6a0" stroke="#98971a" stroke-width="1.2"/>
+  <text x="629" y="222" text-anchor="middle" class="box-title">FP IQs (2×12)</text>
+  <text x="629" y="237" text-anchor="middle" class="box-sub">Dual OoO FP Issue</text>
+  <text x="629" y="251" text-anchor="middle" class="box-sub">F / D · Zfhmin · Zfa</text>
+
+  <rect x="710" y="202" width="146" height="66" rx="0" fill="#dcc8de" stroke="#8f3f71" stroke-width="1.2"/>
+  <text x="783" y="222" text-anchor="middle" class="box-title">Vector Queue (8)</text>
+  <text x="783" y="237" text-anchor="middle" class="box-sub">Dual-Pipe RVV 1.0</text>
+  <text x="783" y="251" text-anchor="middle" class="box-sub">VLEN 128–512</text>
+
+  <!-- Rename to Dispatch orthogonal bus -->
+  <path d="M 783 166 L 783 184 L 147 184 L 147 200" class="wire"/>
+  <line x1="320" y1="184" x2="320" y2="200" class="wire"/>
+  <line x1="479" y1="184" x2="479" y2="200" class="wire"/>
+  <line x1="629" y1="184" x2="629" y2="200" class="wire"/>
+  <line x1="783" y1="184" x2="783" y2="200" class="wire"/>
+
+  <!-- ROW 3: EXECUTION & REGISTER FILES -->
+  <rect x="64" y="298" width="166" height="66" rx="0" fill="#efdca2" stroke="#d79921" stroke-width="1.2"/>
+  <text x="147" y="318" text-anchor="middle" class="box-title">CSR / PMP / System</text>
+  <text x="147" y="333" text-anchor="middle" class="box-sub">M/S/U/H · 16–32 PMP · Sdtrig</text>
+  <text x="147" y="347" text-anchor="middle" class="box-sub">2-Cycle CSR Write Pipe</text>
+
+  <rect x="244" y="298" width="152" height="66" rx="0" fill="#f2c9a0" stroke="#d65d0e" stroke-width="1.2"/>
+  <text x="320" y="318" text-anchor="middle" class="box-title">Int PRF (160) &amp; Exec</text>
+  <text x="320" y="333" text-anchor="middle" class="box-sub">3× ALU · 2× BRU · MulDiv</text>
+  <text x="320" y="347" text-anchor="middle" class="box-sub">BitManip · Zicond · Zcb</text>
+
+  <rect x="410" y="298" width="138" height="66" rx="0" fill="#e2c2d0" stroke="#b16286" stroke-width="1.2"/>
+  <text x="479" y="318" text-anchor="middle" class="box-title">Dual AGU &amp; LSQ</text>
+  <text x="479" y="333" text-anchor="middle" class="box-sub">64 LQ / 32 SQ · STLF</text>
+  <text x="479" y="347" text-anchor="middle" class="box-sub">Violation Replay · RV64A</text>
+
+  <rect x="562" y="298" width="134" height="66" rx="0" fill="#f2c9a0" stroke="#d65d0e" stroke-width="1.2"/>
+  <text x="629" y="318" text-anchor="middle" class="box-title">FP PRF (128) &amp; 2×FPU</text>
+  <text x="629" y="333" text-anchor="middle" class="box-sub">IEEE-754 FMA / DivSqrt</text>
+  <text x="629" y="347" text-anchor="middle" class="box-sub">Single · Double · FP16</text>
+
+  <rect x="710" y="298" width="146" height="66" rx="0" fill="#dcc8de" stroke="#8f3f71" stroke-width="1.2"/>
+  <text x="783" y="318" text-anchor="middle" class="box-title">VRF (64) &amp; RVV 1.0</text>
+  <text x="783" y="333" text-anchor="middle" class="box-sub">2× FMA · Int · Perm · VLSU</text>
+  <text x="783" y="347" text-anchor="middle" class="box-sub" style="font-size:8.6px">Zvfh · Zvfbfmin · Zvbb · Zvkt</text>
+
+  <!-- Dispatch to Execution vertical wires -->
+  <line x1="147" y1="268" x2="147" y2="296" class="wire-bi"/>
+  <line x1="320" y1="268" x2="320" y2="296" class="wire"/>
+  <line x1="479" y1="268" x2="479" y2="296" class="wire"/>
+  <line x1="629" y1="268" x2="629" y2="296" class="wire"/>
+  <line x1="783" y1="268" x2="783" y2="296" class="wire"/>
+
+  <!-- ROW 4: L1 MEMORY, MMU & PRIVATE L2 -->
+  <rect x="64" y="404" width="222" height="70" rx="0" fill="#e2c2d0" stroke="#b16286" stroke-width="1.2"/>
+  <text x="175" y="425" text-anchor="middle" class="box-title">MMU &amp; Dual PTW (Sv48 / Sv48x4)</text>
+  <text x="175" y="441" text-anchor="middle" class="box-sub">48 L1 D-TLB · 512 2-Cycle L2-STLB</text>
+  <text x="175" y="456" text-anchor="middle" class="box-sub">Svinval · Svpbmt · Svnapot · Ssnpm</text>
+
+  <rect x="310" y="404" width="298" height="70" rx="0" fill="#e2c2d0" stroke="#b16286" stroke-width="1.2"/>
+  <text x="459" y="425" text-anchor="middle" class="box-title">Non-Blocking L1D Cache (32 KiB 4-Way WB)</text>
+  <text x="459" y="441" text-anchor="middle" class="box-sub">4×128b 1RW Sliced Banks · Load-Priority Store Buffer</text>
+  <text x="459" y="456" text-anchor="middle" class="box-sub">8 MSHRs · Stride Prefetch · Opt. SECDED ECC</text>
+
+  <rect x="632" y="404" width="224" height="70" rx="0" fill="#c8debb" stroke="#689d6a" stroke-width="1.2"/>
+  <text x="744" y="425" text-anchor="middle" class="box-title">Private L2 Cache (Optional)</text>
+  <text x="744" y="441" text-anchor="middle" class="box-sub">64–512 KiB 8-Way Inclusive WB</text>
+  <text x="744" y="456" text-anchor="middle" class="box-sub">Back-Inv · Opt. SECDED · AXI4 / CHI</text>
+
+  <!-- Orthogonal Execution to Memory wires (zero diagonals) -->
+  <line x1="479" y1="366" x2="479" y2="402" class="wire-bi"/>
+  <path d="M 783 366 L 783 384 L 560 384 L 560 402" class="wire-bi"/>
+  <text x="672" y="384" text-anchor="middle" dominant-baseline="central" class="lbl-core">VLSU (64–512b)</text>
+  <line x1="288" y1="439" x2="308" y2="439" class="wire-bi"/>
+  <line x1="610" y1="439" x2="630" y2="439" class="wire-mem"/>
+
+  <!-- External Feedback Path routed cleanly around top-left into BPU (zero crossings) -->
+  <path d="M 320 364 L 320 384 L 14 384 L 14 89 L 141 89 L 141 98" class="wire-fb"/>
+  <text x="14" y="242" text-anchor="middle" dominant-baseline="central" class="lbl-fb" transform="rotate(-90 14 242)">Branch Redirect / Commit Update</text>
+
+  <!-- RIGHT PANEL: COHERENT CLUSTER & SYSTEM INTEGRATION -->
+  <rect x="892" y="60" width="244" height="432" rx="0" fill="#fbf1c7" stroke="#a89984" stroke-width="1.5"/>
+  <text x="1014" y="78" text-anchor="middle" class="frame-title">1–16 Core CHI-E Cluster &amp; SoC</text>
+
+  <rect x="908" y="96" width="212" height="74" rx="0" fill="#c8debb" stroke="#689d6a" stroke-width="1.2"/>
+  <text x="1014" y="115" text-anchor="middle" class="box-title">RN-F × 1..16 Harts</text>
+  <text x="1014" y="130" text-anchor="middle" class="box-sub">DitDahA3 Core + Private L2</text>
+  <text x="1014" y="144" text-anchor="middle" class="box-sub">MOESI Coherence · L-Credit</text>
+  <text x="1014" y="158" text-anchor="middle" class="box-sub">Per-Hart Reset Isolation</text>
+
+  <rect x="908" y="192" width="212" height="86" rx="0" fill="#c4dad8" stroke="#427b58" stroke-width="1.3"/>
+  <text x="1014" y="211" text-anchor="middle" class="box-title">AMBA 5 CHI-E Interconnect</text>
+  <text x="1014" y="226" text-anchor="middle" class="box-sub">Crossbar or Ring Topology</text>
+  <text x="1014" y="240" text-anchor="middle" class="box-sub">HN-F Directory · DCT / DMT</text>
+  <text x="1014" y="254" text-anchor="middle" class="box-sub">256b Data · Optional SYSCO</text>
+  <text x="1014" y="268" text-anchor="middle" class="box-sub">External RN-F / Peer / SN-F</text>
+
+  <rect x="908" y="300" width="212" height="62" rx="0" fill="#c8debb" stroke="#689d6a" stroke-width="1.2"/>
+  <text x="1014" y="319" text-anchor="middle" class="box-title">Downstream &amp; Coherent I/O</text>
+  <text x="1014" y="334" text-anchor="middle" class="box-sub">SN-F AXI5-L1 Memory Bridge</text>
+  <text x="1014" y="349" text-anchor="middle" class="box-sub">RN-I Coherent DMA (AXI4)</text>
+
+  <rect x="908" y="378" width="212" height="98" rx="0" fill="#e4d7b4" stroke="#a89984" stroke-width="1.2"/>
+  <text x="1014" y="395" text-anchor="middle" class="box-title">Debug, RAS &amp; System</text>
+  <text x="1014" y="410" text-anchor="middle" class="box-sub">RISC-V Debug 0.13.2 JTAG DTM</text>
+  <text x="1014" y="424" text-anchor="middle" class="box-sub">2-FF CDC DMI · DM · SBA</text>
+  <text x="1014" y="438" text-anchor="middle" class="box-sub">CLINT · PLIC 1.0 · Smrnmi</text>
+  <text x="1014" y="452" text-anchor="middle" class="box-sub">L1D/L2 SECDED ECC · RERI 1.0</text>
+  <text x="1014" y="466" text-anchor="middle" class="box-sub">Q-Channel Power · DFT Hooks</text>
+
+  <line x1="1014" y1="172" x2="1014" y2="190" class="wire-mem"/>
+  <line x1="1014" y1="280" x2="1014" y2="298" class="wire-mem"/>
+  <path d="M 858 439 L 881 439 L 881 235 L 906 235" class="wire-mem"/>
+  <text x="881" y="337" text-anchor="middle" dominant-baseline="central" class="lbl-mem" transform="rotate(-90 881 337)">CHI-E / AXI4</text>
+
+  <!-- BOTTOM BAND: VERIFICATION & TARGET LAYERS -->
+  <rect x="28" y="508" width="1108" height="112" rx="0" fill="#fbf1c7" stroke="#a89984" stroke-width="1.3"/>
+  <rect x="42" y="518" width="1080" height="19" rx="0" fill="#ebdbb2" stroke="#a89984" stroke-width="1"/>
+  <text x="582" y="531" text-anchor="middle" class="band-hdr">SEPARATED VERIFICATION LAYERS &amp; TARGET MEMORY CONTRACTS</text>
+
+  <rect x="42" y="545" width="344" height="64" rx="0" fill="#e4d7b4" stroke="#a89984" stroke-width="1.1"/>
+  <text x="214" y="564" text-anchor="middle" class="box-title">DV &amp; Formal Layers (Stripped in Production)</text>
+  <text x="214" y="580" text-anchor="middle" class="box-sub">Retirement Probe Layer (--no-trace strips DV)</text>
+  <text x="214" y="595" text-anchor="middle" class="box-sub">Formal Assume / Safety / Liveness / Cover (--no-formal-layers)</text>
+
+  <rect x="410" y="545" width="344" height="64" rx="0" fill="#e4d7b4" stroke="#a89984" stroke-width="1.1"/>
+  <text x="582" y="564" text-anchor="middle" class="box-title">StorageArray Memory Replacement</text>
+  <text x="582" y="580" text-anchor="middle" class="box-sub">FPGA: READ_FIRST BRAM wrappers (replace_memories_fpga.py)</text>
+  <text x="582" y="595" text-anchor="middle" class="box-sub">ASIC: 1RW HSSPSRAM / 2PRF compiler wrappers (zero raw RAM)</text>
+
+  <rect x="778" y="545" width="344" height="64" rx="0" fill="#e4d7b4" stroke="#a89984" stroke-width="1.1"/>
+  <text x="950" y="564" text-anchor="middle" class="box-title">Release Presets (configs/release/*.json)</text>
+  <text x="950" y="580" text-anchor="middle" class="box-sub">minimal-1c-rv64gc · rva23-1c-axi4-v128</text>
+  <text x="950" y="595" text-anchor="middle" class="box-sub">rva23-4c-chi-v128 · rva23-8c-chi-v256</text>
+
+  <!-- Legend -->
+  <text x="580" y="639" text-anchor="middle" class="legend">Legend: solid dark (—) datapath · dashed teal (- -) branch redirect / commit update · green (—) memory / AXI4–5 / AMBA 5 CHI-E coherence bus</text>
+</svg>

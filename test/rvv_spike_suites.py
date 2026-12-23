@@ -538,7 +538,7 @@ spec_skip:
   vl1re8.v v2, (s0)           # legal on vill=1
   vs1r.v v2, (s1)             # legal on vill=1
   mv a4, a6                   # expect 0 (no trap)
-  vmv1r.v v3, v2              # RVV 1.0 §16.6: depends on SEW -> traps mcause=2!
+  vmv1r.v v3, v2              # RVV 1.0 sec. 16.6: depends on SEW -> traps mcause=2!
   mv a5, a6                   # expect 2
 
   # Enter VS-mode (V=1) with hstatus.VTVM=1, mstatus.VS=0, vsstatus.VS=1.
