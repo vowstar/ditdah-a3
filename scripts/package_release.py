@@ -152,10 +152,13 @@ RVA23_REQUIRED_FLAGS = (
     "enableD",
     "enableC",
     "enableBitManip",
+    "enableZbc",
     "enableZicond",
     "enableZcb",
     "enableZfa",
     "enableZfhmin",
+    "enableZicbom",
+    "enableZicboz",
     "enableVector",
     "enableZvfhmin",
     "enableZvfh",
@@ -168,6 +171,8 @@ RVA23_REQUIRED_FLAGS = (
     "enableSvpbmt",
     "enableSvnapot",
     "enableSsnpm",
+    "enableSmstateen",
+    "enableSscofpmf",
 )
 
 FORBIDDEN_PATH_TOKENS = (
@@ -284,8 +289,8 @@ def validate_parameters(
     l3 = params.get("l3CacheBytes", 0)
     if l1i not in (0, 4096, 16384, 32768, 65536):
         raise ValueError(f"Preset {preset} l1IBytes must be 0, 4096, 16384, 32768, or 65536 (got {l1i})")
-    if l3 != 0:
-        raise ValueError(f"Preset {preset} requires l3CacheBytes == 0")
+    if l3 not in (0, 8192, 65536, 524288, 1048576, 2097152, 4194304, 8388608):
+        raise ValueError(f"Preset {preset} l3CacheBytes invalid: {l3}")
     if l1d not in (0, 4096, 32768, 65536):
         raise ValueError(f"Preset {preset} l1DBytes must be 0, 4096, 32768, or 65536 (got {l1d})")
     if l2 not in (0, 8192, 65536, 131072, 262144, 524288):
@@ -321,6 +326,8 @@ def validate_parameters(
     if params.get("chiTopology", "Crossbar") not in ("Crossbar", "Ring"):
         raise ValueError(f"Preset {preset} chiTopology must be Crossbar or Ring")
     if not chi:
+        if l3 != 0:
+            raise ValueError(f"Preset {preset} sets l3CacheBytes > 0 without chiInterconnect=true")
         for flag in ("enableChiSysco", "externalAxi5", "enableCoherentDma"):
             if params.get(flag, False):
                 raise ValueError(f"Preset {preset} sets {flag}=true without chiInterconnect=true")

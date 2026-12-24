@@ -21,10 +21,13 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import package_release  # noqa: E402
 
 EXPECTED_PRESETS = (
-    "minimal-1c-rv64gc",
-    "rva23-1c-axi4-v128",
-    "rva23-4c-chi-v128",
-    "rva23-8c-chi-v256",
+    "accel-host",
+    "edge-ai",
+    "embedded-linux",
+    "full",
+    "minimal",
+    "noc-cluster",
+    "quad-linux",
 )
 
 
@@ -126,7 +129,7 @@ class PresetSpecTests(unittest.TestCase):
         self.presets = package_release.discover_presets()
         self.loaded = {name: package_release.load_preset(path) for name, path in self.presets.items()}
 
-    def test_exact_four_presets_and_archive_names(self) -> None:
+    def test_exact_seven_presets_and_archive_names(self) -> None:
         self.assertEqual(tuple(sorted(self.presets)), EXPECTED_PRESETS)
         for name in EXPECTED_PRESETS:
             self.assertEqual(
@@ -162,7 +165,7 @@ class PresetSpecTests(unittest.TestCase):
     def test_rva23_presets_declare_all_mandatory_flags_and_sv48(self) -> None:
         for name, meta in self.loaded.items():
             params = meta["parameters"]
-            if name == "minimal-1c-rv64gc":
+            if name == "minimal":
                 self.assertFalse(meta["expectRva23"])
                 self.assertFalse(params["enableVector"])
                 self.assertFalse(params["enableHypervisor"])
@@ -173,8 +176,8 @@ class PresetSpecTests(unittest.TestCase):
                     self.assertIs(params.get(flag), True, f"{name} missing {flag}=true")
 
     def test_validate_parameters_negative_controls(self) -> None:
-        base = json.loads(json.dumps(self.loaded["rva23-4c-chi-v128"]["parameters"]))
-        package_release.validate_parameters("rva23-4c-chi-v128", "DitDahA3Cluster", base, True)
+        base = json.loads(json.dumps(self.loaded["quad-linux"]["parameters"]))
+        package_release.validate_parameters("quad-linux", "DitDahA3Cluster", base, True)
 
         bad_unknown = dict(base, nonexistentKnob=1)
         with self.assertRaisesRegex(ValueError, "unknown parameter keys"):
@@ -293,8 +296,8 @@ class AuditRtlTreeTests(unittest.TestCase):
 class ArchiveAndManifestTests(unittest.TestCase):
     def setUp(self) -> None:
         presets = package_release.discover_presets()
-        self.minimal = package_release.load_preset(presets["minimal-1c-rv64gc"])
-        self.cluster = package_release.load_preset(presets["rva23-4c-chi-v128"])
+        self.minimal = package_release.load_preset(presets["minimal"])
+        self.cluster = package_release.load_preset(presets["quad-linux"])
 
     def test_deterministic_tar_gz_and_archive_verification(self) -> None:
         files = make_valid_bundle_files(self.minimal, with_hardfloat=True)
@@ -310,7 +313,7 @@ class ArchiveAndManifestTests(unittest.TestCase):
 
             manifest = package_release.verify_archive(p1, "v0.1.0", self.minimal)
             self.assertEqual(manifest["product"], "DitDah-A3")
-            self.assertEqual(manifest["preset"], "minimal-1c-rv64gc")
+            self.assertEqual(manifest["preset"], "minimal")
             self.assertEqual(manifest["top"], "DitDahA3")
             self.assertFalse(manifest["skipFpga"])
             self.assertIn("rtl_fpga/fpga_memory_manifest.json", manifest["files"])
@@ -454,7 +457,7 @@ class PackagingAndChecksumsTests(unittest.TestCase):
             )
 
     def test_package_preset_mocked_pipeline_and_license_bundling(self) -> None:
-        meta = self.loaded["minimal-1c-rv64gc"]
+        meta = self.loaded["minimal"]
         for with_hardfloat in (False, True):
             with self.subTest(with_hardfloat=with_hardfloat), tempfile.TemporaryDirectory() as td:
                 out_dir = Path(td) / "out"

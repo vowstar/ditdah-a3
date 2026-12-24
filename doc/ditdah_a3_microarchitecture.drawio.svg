@@ -229,8 +229,8 @@
 
   <rect x="778" y="545" width="344" height="64" rx="0" fill="#e4d7b4" stroke="#a89984" stroke-width="1.1"/>
   <text x="950" y="564" text-anchor="middle" class="box-title">Release Presets (configs/release/*.json)</text>
-  <text x="950" y="580" text-anchor="middle" class="box-sub">minimal-1c-rv64gc · rva23-1c-axi4-v128</text>
-  <text x="950" y="595" text-anchor="middle" class="box-sub">rva23-4c-chi-v128 · rva23-8c-chi-v256</text>
+  <text x="950" y="580" text-anchor="middle" class="box-sub">minimal · embedded-linux · quad-linux · edge-ai</text>
+  <text x="950" y="595" text-anchor="middle" class="box-sub">noc-cluster · accel-host · full</text>
 
   <!-- Legend -->
   <text x="580" y="639" text-anchor="middle" class="legend">Legend: solid dark (—) datapath · dashed teal (- -) branch redirect / commit update · green (—) memory / AXI4–5 / AMBA 5 CHI-E coherence bus</text>

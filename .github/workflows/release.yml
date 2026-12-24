@@ -41,20 +41,37 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate release version and presets
+      - name: Validate release source, presets, and tag signature
         id: source
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_KEY: 7EFD3BB0CF1513009738D02CAD4E34A8385E3E52
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
             version="$GITHUB_REF_NAME"
+            [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]
+            test "$(git for-each-ref --format='%(objecttype) %(type) %(tag)' "$GITHUB_REF")" = "tag commit $version"
+            test "$(git rev-parse "${GITHUB_REF}^{commit}")" = "$(git rev-parse HEAD)"
+            GNUPGHOME=$(mktemp -d)
+            export GNUPGHOME
+            trap 'rm -rf "$GNUPGHOME"' EXIT
+            gh api "users/$GITHUB_REPOSITORY_OWNER/gpg_keys" \
+              --jq '.[] | select(.key_id == "AD4E34A8385E3E52" and .revoked == false) | .raw_key' \
+              | gpg --batch --import
+            git verify-tag --raw "$GITHUB_REF" 2>"$GNUPGHOME/tag-status"
+            awk -v key="$RELEASE_KEY" '
+              $1 == "[GNUPG:]" && $2 == "VALIDSIG" && $NF == key { valid = 1 }
+              END { exit !valid }
+            ' "$GNUPGHOME/tag-status"
           else
             version="${INPUT_VERSION:-v0.0.0}"
+            [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]
           fi
-          [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]
+          python3 test/test_release.py
           python3 scripts/package_release.py --list
           python3 scripts/package_release.py --dry-run --preset all --version "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -100,10 +117,13 @@ jobs:
       fail-fast: false
       matrix:
         preset:
-          - rva23-1c-axi4-v128
-          - rva23-4c-chi-v128
-          - rva23-8c-chi-v256
-          - minimal-1c-rv64gc
+          - minimal
+          - embedded-linux
+          - quad-linux
+          - edge-ai
+          - noc-cluster
+          - accel-host
+          - full
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -159,7 +179,7 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  finalize-and-sign:
+  finalize:
     needs:
       - verify-source
       - build
@@ -188,39 +208,6 @@ jobs:
             --version "$VERSION" \
             --output "$RUNNER_TEMP/release"
 
-      - name: Sign release artifacts with GPG
-        shell: bash
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${GPG_PRIVATE_KEY:-}" ]]; then
-            if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
-              echo "::error::GPG_PRIVATE_KEY secret is required for tagged releases"
-              exit 1
-            fi
-            echo "::warning::GPG_PRIVATE_KEY not configured; skipping signing for workflow_dispatch"
-            exit 0
-          fi
-
-          GNUPGHOME=$(mktemp -d)
-          chmod 700 "$GNUPGHOME"
-          export GNUPGHOME
-          trap 'rm -rf "$GNUPGHOME"' EXIT
-
-          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
-          cd "$RUNNER_TEMP/release"
-          for asset in SHA256SUMS ditdah-a3-*.tar.gz; do
-            if [[ -n "${GPG_PASSPHRASE:-}" ]]; then
-              printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
-                --passphrase-fd 0 --armor --detach-sign --output "${asset}.asc" "$asset"
-            else
-              gpg --batch --yes --armor --detach-sign --output "${asset}.asc" "$asset"
-            fi
-            gpg --batch --verify "${asset}.asc" "$asset"
-          done
-
       - name: Upload unified release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -234,7 +221,7 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs:
       - verify-source
-      - finalize-and-sign
+      - finalize
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -246,16 +233,12 @@ jobs:
           name: rtl-release
           path: ${{ runner.temp }}/release
 
-      - name: Verify checksums and signature files
+      - name: Verify checksums
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/release"
           sha256sum -c SHA256SUMS
-          test -s SHA256SUMS.asc
-          for archive in ditdah-a3-*.tar.gz; do
-            test -s "${archive}.asc"
-          done
 
       - name: Publish GitHub Release
         env:

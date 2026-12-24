@@ -21,10 +21,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PRESET_DIR = REPO_ROOT / "configs" / "release"
 
 EXPECTED_RELEASE_PRESETS = (
-    "minimal-1c-rv64gc",
-    "rva23-1c-axi4-v128",
-    "rva23-4c-chi-v128",
-    "rva23-8c-chi-v256",
+    "accel-host",
+    "edge-ai",
+    "embedded-linux",
+    "full",
+    "minimal",
+    "noc-cluster",
+    "quad-linux",
 )
 
 FORBIDDEN_PATH_TOKENS = (
