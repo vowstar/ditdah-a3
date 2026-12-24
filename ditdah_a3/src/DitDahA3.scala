@@ -1387,7 +1387,7 @@ private object DitDahA3CoreWiring:
     csrIo.writeData := debugCsrEn.?(debugCsrWdata, csrStageNewReg)
 
     val csrOk       = csrWrIntent.?(csrIo.writeLegal, csrIo.legal)
-    val csrRoTrap   = csrWrIntent & csrIo.legal & !csrIo.writeLegal
+    val csrRoTrap   = csrWrIntent & (csrAddr.asBits.bits(11, 10) === 3.B(2))
     val csrVirtTrap = !csrOk & !csrRoTrap & csrIo.csrVirtual
     val mretOk      = csrIo.mretLegal
     val sretOk      = csrIo.sretLegal
@@ -2857,14 +2857,14 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
       else false.B
     val rnmiTake = rnmiPending & !debugHalted & !debugHaltFlush & !robIo.empty & !robIo.headTrap & !robIo.replayFlush &
       !atomicIo.busy & !robIo.headAtomicDone & !lsqIo.headUncachedActive &
-      !(robIo.headSys.valid & !robIo.headSys.isWfi) & !sysExecOut.pending & !vecAnySent
+      !(robIo.headSys.valid & !robIo.headSys.isWfi) & !sysExecOut.pending & !vecAnySent & !robIo.headIsFence
     rnmiHeld.foreach { h => h := (h | io.rnmi.get) & !rnmiTake }
 
     val stepMaskIrq = stepPending.getOrElse(false.B) & !csrIo.dcsrStepIe.getOrElse(false.B)
     val irqTake = csrIo.interruptPending & !rnmiTake & !debugHalted & !debugHaltFlush & !stepMaskIrq &
       !robIo.empty & !robIo.headTrap & !robIo.replayFlush &
       !atomicIo.busy & !robIo.headAtomicDone & !lsqIo.headUncachedActive &
-      !robIo.headSys.valid & !sysExecOut.pending & !vecAnySent
+      !robIo.headSys.valid & !sysExecOut.pending & !vecAnySent & !robIo.headIsFence
 
     val dbgRegValid = io.debugReg.map(r => debugHalted & r.valid).getOrElse(false.B)
     val dbgRegWrite = io.debugReg.map(_.write).getOrElse(false.B)
@@ -3452,6 +3452,9 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
         DitDahA3Formal.assertActive(
           !discarded | rename.io.restoredFreeMask(intCdbPdsts(i)), s"squashed_prf_write_reclaimed_$i"
         )
+      DitDahA3Formal.assertActive(
+        !((irqTake | rnmiTake) & rob.io.headIsFence), "async_irq_deferred_at_fence"
+      )
     }
     val intWbDatas = Seq(
       dbgGprWr.?(dbgGprWval, alu0Val), alu1Val, alu2Val, br.bru0.result.value, lsuWbValue, lsq.io.wb1.value, wb4IntData

@@ -2152,6 +2152,111 @@ def build_smstateen_hpm_h_ext_suite() -> bytes:
     return bytes(img.buf)
 
 
+def build_vu_ro_csr_illegal_suite() -> bytes:
+    """VU/VS read-only CSR write illegal-instruction (cause=2) vs read virtual-instruction (cause=22) priority."""
+    img = ImageBuilder()
+    m_main_pa = BASE_ADDR + 0x40
+    m_trap_pa = BASE_ADDR + 0x200
+    vu_body_pa = BASE_ADDR + 0x400
+    vs_body_pa = BASE_ADDR + 0x500
+
+    # Boot stub at BASE_ADDR: jump to m_main; HALT at BASE_ADDR + 4.
+    img.write_words(BASE_ADDR, [
+        rv.JAL(0, m_main_pa - BASE_ADDR),
+        rv.JAL(0, 0),
+    ])
+
+    # M-mode trap handler at m_trap_pa:
+    # - mcause == 8 (VU ECALL): clear hcounteren=0 and enter VS-mode at vs_body_pa.
+    # - mcause == 10 (VS ECALL): set mtvec=HALT and ebreak (terminal cause=3).
+    # - otherwise: record mcause in s2 (x18), accumulate s3 = (s3 << 5) | mcause, s1++, mepc += 4, mret.
+    mt: list[int] = []
+    mt.append(pp.csrrs(28, pp.CSR_MCAUSE, 0))      # t3 = mcause
+    mt.append(rv.ADDI(29, 0, 8))
+    br_vu = len(mt); mt.append(rv.BEQ(28, 29, 0))
+    mt.append(rv.ADDI(29, 0, 10))
+    br_vs = len(mt); mt.append(rv.BEQ(28, 29, 0))
+    mt.append(rv.ADDI(18, 28, 0))                  # s2 = last mcause
+    mt.append(rv.SLLI(19, 19, 5))                  # s3 = (s3 << 5) | mcause
+    mt.append(rv.OR(19, 19, 28))
+    mt.append(rv.ADDI(9, 9, 1))                    # s1 += 1
+    mt.append(pp.csrrs(29, pp.CSR_MEPC, 0))
+    mt.append(rv.ADDI(29, 29, 4))
+    mt.append(pp.csrrw(0, pp.CSR_MEPC, 29))
+    mt.append(pp.mret())
+
+    # VU ECALL -> enter VS-mode with hcounteren=0
+    vu_idx = len(mt)
+    mt[br_vu] = rv.BEQ(28, 29, (vu_idx - br_vu) * 4)
+    mt.append(pp.csrrw(0, CSR_HCOUNTEREN, 0))
+    mt += load_const64(29, (1 << 11) | (1 << 39))  # MPP=S(1), MPV=1
+    mt.append(pp.csrrw(0, pp.CSR_MSTATUS, 29))
+    mt += load_const64(29, vs_body_pa)
+    mt.append(pp.csrrw(0, pp.CSR_MEPC, 29))
+    mt.append(pp.mret())
+
+    # VS ECALL -> HALT via EBREAK (cause=3)
+    vs_idx = len(mt)
+    mt[br_vs] = rv.BEQ(28, 29, (vs_idx - br_vs) * 4)
+    mt += load_const64(29, BASE_ADDR + 4)
+    mt.append(pp.csrrw(0, pp.CSR_MTVEC, 29))
+    mt.append(rv.EBREAK())
+    img.write_words(m_trap_pa, mt)
+
+    # M-mode setup: PMP0 full NAPOT RWX, mcounteren=7, hcounteren=7, scounteren=0, menvcfg=0xf0, henvcfg=0xf0, senvcfg=0.
+    mm: list[int] = []
+    mm.append(rv.ADDI(5, 0, 0))
+    mm.append(rv.ADDI(9, 0, 0))
+    mm.append(rv.ADDI(10, 0, 0))
+    mm.append(rv.ADDI(11, 0, 0))
+    mm.append(rv.ADDI(18, 0, 0))
+    mm.append(rv.ADDI(19, 0, 0))
+    mm += load_const64(5, m_trap_pa)
+    mm.append(pp.csrrw(0, pp.CSR_MTVEC, 5))
+    mm.append(rv.ADDI(5, 0, -1))
+    mm.append(pp.csrrw(0, pp.CSR_PMPADDR0, 5))
+    mm.append(rv.ADDI(5, 0, 0x1F))
+    mm.append(pp.csrrw(0, pp.CSR_PMPCFG0, 5))
+    mm.append(rv.ADDI(5, 0, 7))
+    mm.append(pp.csrrw(0, pp.CSR_MCOUNTEREN, 5))
+    mm.append(pp.csrrw(0, CSR_HCOUNTEREN, 5))
+    mm.append(pp.csrrw(0, pp.CSR_SCOUNTEREN, 0))
+    mm.append(rv.ADDI(5, 0, 0xF0))
+    mm.append(pp.csrrw(0, CSR_MENVCFG, 5))
+    mm.append(pp.csrrw(0, CSR_HENVCFG, 5))
+    mm.append(pp.csrrw(0, pp.CSR_SENVCFG, 0))
+    mm += load_const64(8, BASE_ADDR + 0x10000)
+    mm += load_const64(5, 1 << 39)                 # MPP=U(0), MPV=1 (VU-mode)
+    mm.append(pp.csrrw(0, pp.CSR_MSTATUS, 5))
+    mm += load_const64(5, vu_body_pa)
+    mm.append(pp.csrrw(0, pp.CSR_MEPC, 5))
+    mm.append(pp.mret())
+    img.write_words(m_main_pa, mm)
+
+    # VU-mode checks (mcounteren=7, hcounteren=7, scounteren=0, menvcfg=f0, henvcfg=f0, senvcfg=0):
+    vu: list[int] = [
+        pp.csrrw(6, CSR_CYCLE, 10),                # RO write -> Illegal (2)
+        pp.csrrs(6, CSR_CYCLE, 0),                 # read with scounteren=0 -> Virtual (22)
+        pp.csrrw(6, CSR_SCOUNTOVF, 10),            # RO write -> Illegal (2)
+        pp.csrrs(6, CSR_SCOUNTOVF, 0),             # read S CSR in VU -> Virtual (22)
+        pp.csrrw(6, CSR_HGEIP, 10),                # RO write -> Illegal (2)
+        pp.csrrs(6, CSR_HGEIP, 0),                 # read HS CSR in VU -> Virtual (22)
+        cbo_zero(8),                               # senvcfg=0 in VU -> Virtual (22)
+        rv.ECALL(),                                # VU ECALL (8) -> switch to VS
+    ]
+    img.write_words(vu_body_pa, vu)
+
+    # VS-mode checks (mcounteren=7, hcounteren=0):
+    vs_code: list[int] = [
+        pp.csrrw(6, CSR_CYCLE, 10),                # RO write -> Illegal (2)
+        pp.csrrs(6, CSR_CYCLE, 0),                 # read with hcounteren=0 -> Virtual (22)
+        pp.csrrw(6, CSR_HGEIP, 10),                # RO write -> Illegal (2)
+        rv.ECALL(),                                # VS ECALL (10) -> HALT
+    ]
+    img.write_words(vs_body_pa, vs_code)
+    return bytes(img.buf)
+
+
 MMU_SPIKE_SUITES = [
     ("spike_sv48_sv39_asid_napot_pbmt_svinval", build_sv48_sv39_asid_suite),
     ("spike_sv48_spec_pf_suppress_ssnpm", build_speculative_pf_and_ssnpm_suite),
@@ -2160,6 +2265,7 @@ MMU_SPIKE_SUITES = [
     ("spike_zbc_zfh_zfbfmin", build_zbc_zfh_zfbfmin_suite),
     ("spike_zicbo_zawrs", build_zicbo_zawrs_suite),
     ("spike_smstateen_hpm_h_ext", build_smstateen_hpm_h_ext_suite),
+    ("spike_vu_ro_csr_illegal", build_vu_ro_csr_illegal_suite),
 ]
 
 

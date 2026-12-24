@@ -218,7 +218,7 @@ int main(int argc, char **argv) {
   const char *trace_path = argv[2];
   uint64_t max_cycles = std::strtoull(argv[3], nullptr, 10);
   int latency_mode = (argc >= 5) ? std::atoi(argv[4]) : 0;
-  int stop_mode = (argc >= 6) ? std::atoi(argv[5]) : 0; // 0=first trap, 1=cause 3/11, 2=irq+ebreak
+  int stop_mode = (argc >= 6) ? std::atoi(argv[5]) : 0; // 0=first trap, 1=cause 3/11, 2=irq+ebreak, 3=periodic irq+ebreak
 
   constexpr size_t MEM_SIZE = 1048576;
   std::vector<uint8_t> mem(MEM_SIZE, 0);
@@ -280,6 +280,7 @@ int main(int argc, char **argv) {
   uint64_t active_cycles = 0;
   bool saw_stop = false;
   bool irq_t_done = false, irq_s_done = false, irq_e_done = false;
+  bool irq_t_pend = false;
 
   for (uint64_t cyc = 0; cyc < max_cycles; ++cyc) {
     dut->time_value = cyc;
@@ -287,6 +288,9 @@ int main(int argc, char **argv) {
       dut->irq_timer      = (!irq_t_done && cyc >= 120) ? 1 : 0;
       dut->irq_software   = (!irq_s_done && cyc >= 240) ? 1 : 0;
       dut->irq_external_m = (!irq_e_done && cyc >= 360) ? 1 : 0;
+    } else if (stop_mode == 3) {
+      if (cyc >= 40 && ((cyc - 40) % 96) == 0) irq_t_pend = true;
+      dut->irq_timer = irq_t_pend ? 1 : 0;
     }
     // Drive combinational AXI slave ready/valid before posedge.
     bool ar_rdy = (rd_q.size() < 16) && ((latency_mode == 0) || ((cyc % 3) != 1));
@@ -378,6 +382,9 @@ int main(int argc, char **argv) {
             if (cause == 0x8000000000000007ULL) irq_t_done = true;
             if (cause == 0x8000000000000003ULL) irq_s_done = true;
             if (cause == 0x800000000000000bULL) irq_e_done = true;
+            if (cause == 3ULL) saw_stop = true;
+          } else if (stop_mode == 3) {
+            if (cause == 0x8000000000000007ULL) irq_t_pend = false;
             if (cause == 3ULL) saw_stop = true;
           } else if (stop_mode == 1) {
             if (cause == 3ULL || cause == 11ULL) saw_stop = true;
@@ -1168,6 +1175,98 @@ def main() -> int:
             f"PASS {'async_irq_precise_recovery':34s} retired={stats['retired']:4d} cycles={stats['cycles']:4d} "
             f"ipc={stats['ipc']:.3f} max_ret={stats['max_retire_width']} "
             f"(sim={t_sim:.3f}s irqs=MTI+MSI+MEI checksum=0xca837)"
+        )
+
+        # FENCE.I (dirty L1D writeback + I$ invalidate) and FENCE forward progress under rapid periodic MTI (<128 cycles).
+        fi_words: list[int] = [rv.NOP()] * 96
+        fi_words[0] = rv.JAL(0, 0x80)
+        h = 1
+        fi_words[h + 0] = pp.csrrw(2, pp.CSR_MSCRATCH, 2)
+        fi_words[h + 1] = rv.SD(2, 5, 0)
+        fi_words[h + 2] = rv.SD(2, 6, 8)
+        fi_words[h + 3] = pp.csrrs(5, pp.CSR_MCAUSE, 0)
+        fi_words[h + 4] = rv.BGE(5, 0, 24)
+        fi_words[h + 5] = rv.LUI(6, 0x18000)
+        fi_words[h + 6] = rv.LD(5, 6, 0)
+        fi_words[h + 7] = rv.ADDI(5, 5, 1)
+        fi_words[h + 8] = rv.SD(6, 5, 0)
+        fi_words[h + 9] = rv.ADDI(19, 19, 1)
+        fi_words[h + 10] = rv.LD(6, 2, 8)
+        fi_words[h + 11] = rv.LD(5, 2, 0)
+        fi_words[h + 12] = pp.csrrw(2, pp.CSR_MSCRATCH, 2)
+        fi_words[h + 13] = pp.mret()
+        m = 32
+        fi_words[m + 0] = rv.ADDI(19, 0, 0)
+        fi_words[m + 1] = rv.ADDI(29, 0, 0)
+        fi_words[m + 2] = rv.ADDI(5, 0, 4)
+        fi_words[m + 3] = pp.csrrw(0, pp.CSR_MTVEC, 5)
+        fi_words[m + 4] = rv.LUI(5, 0x20000)
+        fi_words[m + 5] = pp.csrrw(0, pp.CSR_MSCRATCH, 5)
+        fi_words[m + 6] = rv.LUI(8, 0x10000)
+        fi_words[m + 7] = rv.LUI(6, 0x12345000)
+        for k in range(8):
+            fi_words[m + 8 + k] = rv.SD(8, 6, 64 * k)
+        fi_words[m + 16] = rv.LUI(5, 0x5A501000)
+        fi_words[m + 17] = rv.ADDI(5, 5, -0x16D)  # 0x5a500e93 = addi x29, x0, 0x5a5
+        fi_words[m + 18] = rv.AUIPC(7, 0)
+        fi_words[m + 19] = rv.SW(7, 5, 32)  # overwrite slot at m+26 (dirty in L1D)
+        fi_words[m + 20] = rv.ADDI(5, 0, 0x88)
+        fi_words[m + 21] = rv.SLLI(5, 5, 4)
+        fi_words[m + 22] = rv.ORI(5, 5, 0x8)
+        fi_words[m + 23] = pp.csrrw(0, pp.CSR_MIE, 5)
+        fi_words[m + 24] = pp.csrrsi(0, pp.CSR_MSTATUS, 8)
+        fi_words[m + 25] = 0x0000100F  # FENCE.I under 96-cycle (<128-set flush) periodic MTI
+        fi_words[m + 26] = rv.ADDI(29, 0, 0)  # patched to addi x29, x0, 0x5a5
+        fi_words[m + 27] = rv.SD(8, 29, 512)
+        fi_words[m + 28] = rv.FENCE()
+        fi_words[m + 29] = pp.csrrci(0, pp.CSR_MSTATUS, 8)
+        fi_words[m + 30] = rv.LUI(6, 0x18000)
+        fi_words[m + 31] = rv.LD(28, 6, 0)
+        fi_words[m + 32] = rv.EBREAK()
+        fi_bin = work / "fence_i_rapid_irq_no_livelock.bin"
+        fi_trace = work / "fence_i_rapid_irq_no_livelock.jsonl"
+        fi_bin.write_bytes(words_to_bytes(fi_words))
+        ts = time.monotonic()
+        proc = subprocess.run(
+            [str(sim_bin), str(fi_bin), str(fi_trace), "10000", "1", "3"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        t_sim = time.monotonic() - ts
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        fi_evs = [json.loads(line) for line in fi_trace.read_text().splitlines() if line.strip()]
+        fi_traps = [e["cause"] for e in fi_evs if e["trap"]]
+        fi_mti_cnt = sum(1 for c in fi_traps if c == 0x8000000000000007)
+        assert fi_traps and fi_traps[-1] == 3, (
+            f"[fence_i_rapid_irq_no_livelock] did not reach terminal EBREAK (cycles={stats['cycles']}, mti={fi_mti_cnt})"
+        )
+        assert fi_mti_cnt >= 1, f"[fence_i_rapid_irq_no_livelock] expected >=1 MTI, got {fi_mti_cnt}"
+        assert any((not e["trap"]) and e["insn"] == 0x0000100F for e in fi_evs), (
+            "[fence_i_rapid_irq_no_livelock] FENCE.I did not retire"
+        )
+        x29_writes = [e["value"] for e in fi_evs if e["rd_write"] and e["rd"] == 29]
+        x28_writes = [e["value"] for e in fi_evs if e["rd_write"] and e["rd"] == 28]
+        assert x29_writes and x29_writes[-1] == 0x5A5, (
+            f"[fence_i_rapid_irq_no_livelock] self-modified slot mismatch: got {hex(x29_writes[-1]) if x29_writes else None}, exp 0x5a5"
+        )
+        assert x28_writes and x28_writes[-1] == fi_mti_cnt, (
+            f"[fence_i_rapid_irq_no_livelock] ISR count mismatch: mem={x28_writes[-1] if x28_writes else None} trace={fi_mti_cnt}"
+        )
+        report["cases"].append({
+            "name": "fence_i_rapid_irq_no_livelock",
+            "retired": stats["retired"],
+            "cycles": stats["cycles"],
+            "ipc": stats["ipc"],
+            "max_retire_width": stats["max_retire_width"],
+            "sim_s": round(t_sim, 3),
+            "check_s": 0.001,
+            "status": "PASS",
+        })
+        print(
+            f"PASS {'fence_i_rapid_irq_no_livelock':34s} retired={stats['retired']:4d} cycles={stats['cycles']:4d} "
+            f"ipc={stats['ipc']:.3f} max_ret={stats['max_retire_width']} "
+            f"(sim={t_sim:.3f}s mti={fi_mti_cnt} patched=0x5a5)"
         )
 
         # Negative self-controls: confirm checker catches corrupted values and skipped commits.
