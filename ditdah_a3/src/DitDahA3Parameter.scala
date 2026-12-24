@@ -69,10 +69,15 @@ case class DitDahA3Parameter(
   enableD: Boolean = true,
   enableC: Boolean = true,
   enableBitManip: Boolean = true,
+  enableZbc: Boolean = true,
   enableZicond: Boolean = true,
   enableZcb: Boolean = true,
   enableZfa: Boolean = true,
   enableZfhmin: Boolean = true,
+  enableZfh: Boolean = true,
+  enableZfbfmin: Boolean = true,
+  enableZicbom: Boolean = true,
+  enableZicboz: Boolean = true,
   enableVector: Boolean = true,
   vectorVlen: Int = 128,
   vectorDlen: Int = 128,
@@ -107,6 +112,8 @@ case class DitDahA3Parameter(
   enableSvpbmt: Boolean = true,
   enableSvnapot: Boolean = true,
   enableSsnpm: Boolean = true,
+  enableSmstateen: Boolean = true,
+  enableSscofpmf: Boolean = true,
   axiDataBits: Int = 128,
   l1IBytes: Int = 32768,
   l1DBytes: Int = 32768,
@@ -164,6 +171,8 @@ case class DitDahA3Parameter(
   require(!enableZcb || enableC, "enableZcb requires enableC")
   require(!enableZfa || enableF, "enableZfa requires enableF")
   require(!enableZfhmin || enableF, "enableZfhmin requires enableF")
+  require(!enableZfh || (enableF && enableZfhmin), "enableZfh requires enableF and enableZfhmin")
+  require(!enableZfbfmin || enableF, "enableZfbfmin requires enableF")
   require(!enableVector || (enableF && enableD), "enableVector requires enableF and enableD")
   require(Set(128, 256, 512).contains(vectorVlen), "vectorVlen must be 128, 256, or 512")
   require(Set(64, 128, 256, 512).contains(vectorDlen), "vectorDlen must be 64, 128, 256, or 512")
@@ -408,10 +417,15 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "enableD" -> writeJs(p.enableD),
       "enableC" -> writeJs(p.enableC),
       "enableBitManip" -> writeJs(p.enableBitManip),
+      "enableZbc" -> writeJs(p.enableZbc),
       "enableZicond" -> writeJs(p.enableZicond),
       "enableZcb" -> writeJs(p.enableZcb),
       "enableZfa" -> writeJs(p.enableZfa),
       "enableZfhmin" -> writeJs(p.enableZfhmin),
+      "enableZfh" -> writeJs(p.enableZfh),
+      "enableZfbfmin" -> writeJs(p.enableZfbfmin),
+      "enableZicbom" -> writeJs(p.enableZicbom),
+      "enableZicboz" -> writeJs(p.enableZicboz),
       "enableVector" -> writeJs(p.enableVector),
       "vectorVlen" -> writeJs(p.vectorVlen),
       "vectorDlen" -> writeJs(p.vectorDlen),
@@ -446,6 +460,8 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       "enableSvpbmt" -> writeJs(p.enableSvpbmt),
       "enableSvnapot" -> writeJs(p.enableSvnapot),
       "enableSsnpm" -> writeJs(p.enableSsnpm),
+      "enableSmstateen" -> writeJs(p.enableSmstateen),
+      "enableSscofpmf" -> writeJs(p.enableSscofpmf),
       "axiDataBits" -> writeJs(p.axiDataBits),
       "l1IBytes" -> writeJs(p.l1IBytes),
       "l1DBytes" -> writeJs(p.l1DBytes),
@@ -486,6 +502,9 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
       val o = v.obj
       val d = DitDahA3Parameter()
       def get[T: upickle.default.Reader](k: String, default: T): T = o.get(k).map(read[T](_)).getOrElse(default)
+      val vEnableF      = get("enableF", d.enableF)
+      val vEnableBm     = get("enableBitManip", d.enableBitManip)
+      val vEnableZfhmin = get("enableZfhmin", d.enableZfhmin)
       DitDahA3Parameter(
         resetVector = o.get("resetVector").map(readBigInt).getOrElse(d.resetVector),
         hartCount = get("hartCount", d.hartCount),
@@ -502,14 +521,19 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         branchCheckpoints = get("branchCheckpoints", d.branchCheckpoints),
         enableM = get("enableM", d.enableM),
         enableA = get("enableA", d.enableA),
-        enableF = get("enableF", d.enableF),
+        enableF = vEnableF,
         enableD = get("enableD", d.enableD),
         enableC = get("enableC", d.enableC),
-        enableBitManip = get("enableBitManip", d.enableBitManip),
+        enableBitManip = vEnableBm,
+        enableZbc = get("enableZbc", d.enableZbc && vEnableBm),
         enableZicond = get("enableZicond", d.enableZicond),
         enableZcb = get("enableZcb", d.enableZcb),
         enableZfa = get("enableZfa", d.enableZfa),
-        enableZfhmin = get("enableZfhmin", d.enableZfhmin),
+        enableZfhmin = vEnableZfhmin,
+        enableZfh = get("enableZfh", d.enableZfh && vEnableF && vEnableZfhmin),
+        enableZfbfmin = get("enableZfbfmin", d.enableZfbfmin && vEnableF),
+        enableZicbom = get("enableZicbom", d.enableZicbom),
+        enableZicboz = get("enableZicboz", d.enableZicboz),
         enableVector = get("enableVector", d.enableVector),
         vectorVlen = get("vectorVlen", d.vectorVlen),
         vectorDlen = get("vectorDlen", d.vectorDlen),
@@ -544,6 +568,8 @@ given upickle.default.ReadWriter[DitDahA3Parameter] =
         enableSvpbmt = get("enableSvpbmt", d.enableSvpbmt),
         enableSvnapot = get("enableSvnapot", d.enableSvnapot),
         enableSsnpm = get("enableSsnpm", d.enableSsnpm),
+        enableSmstateen = get("enableSmstateen", d.enableSmstateen),
+        enableSscofpmf = get("enableSscofpmf", d.enableSscofpmf),
         axiDataBits = get("axiDataBits", d.axiDataBits),
         l1IBytes = get("l1IBytes", d.l1IBytes),
         l1DBytes = get("l1DBytes", d.l1DBytes),

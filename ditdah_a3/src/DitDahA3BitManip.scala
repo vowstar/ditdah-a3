@@ -62,12 +62,22 @@ object DitDahA3BitManip
     for imm <- Seq(false, true); (name, fn7, fn3) <- Seq(("bclr", 0x24, 1), ("bext", 0x24, 5), ("binv", 0x34, 1), ("bset", 0x14, 1)) yield
       if imm then shiftEnc(name + "i", 0x13, fn3, fn7 / 2) else regEnc(name, 0x33, fn3, fn7)
 
+  val zbcEncodings: Seq[(String, Long, Long)] =
+    Seq(regEnc("clmul", 0x33, 1, 0x05), regEnc("clmulr", 0x33, 2, 0x05), regEnc("clmulh", 0x33, 3, 0x05))
+
   val zicondEncodings: Seq[(String, Long, Long)] =
     Seq(regEnc("czero.eqz", 0x33, 5, 0x07), regEnc("czero.nez", 0x33, 7, 0x07))
 
   def enabledEncodings(p: DitDahA3Parameter): Seq[(String, Long, Long)] =
     (if p.enableBitManip then zbaEncodings ++ zbbEncodings ++ zbsEncodings else Seq.empty) ++
+      (if p.enableZbc then zbcEncodings else Seq.empty) ++
       (if p.enableZicond then zicondEncodings else Seq.empty)
+
+  private def xorTree(xs: Seq[Referable[Bits]])(using Arena, Context, Block, InstanceContext): Referable[Bits] =
+    var cur = xs
+    while cur.size > 1 do
+      cur = cur.grouped(2).map(g => if g.size == 2 then g(0) ^ g(1) else g(0)).toSeq
+    cur.head
 
   private def orTree(xs: Seq[Referable[Bits]])(using Arena, Context, Block, InstanceContext): Referable[Bits] =
     if xs.isEmpty then 0.B(64)
@@ -139,6 +149,10 @@ object DitDahA3BitManip
     val hBset  = hit("bset")
     val hBseti = hit("bseti")
 
+    val hClmul  = hit("clmul")
+    val hClmulr = hit("clmulr")
+    val hClmulh = hit("clmulh")
+
     val hCzeroEqz = hit("czero.eqz")
     val hCzeroNez = hit("czero.nez")
 
@@ -148,6 +162,7 @@ object DitDahA3BitManip
       hMax, hMaxu, hMin, hMinu, hSextB, hSextH, hZextH,
       hRol, hRolw, hRor, hRori, hRoriw, hRorw, hOrcB, hRev8,
       hBclr, hBclri, hBext, hBexti, hBinv, hBinvi, hBset, hBseti,
+      hClmul, hClmulr, hClmulh,
       hCzeroEqz, hCzeroNez
     )
     val anyHit  = allHits.reduce(_ | _)
@@ -258,6 +273,16 @@ object DitDahA3BitManip
       pick(hBinv | hBinvi, (a ^ bitMask).asUInt)
       pick(hBext | hBexti, (0.B(63) ## (op1 >> bitIdx).asBits.bit(0).asBits).asUInt)
 
+    if parameter.enableZbc then
+      val clmulProd = (0 until 127).map { k =>
+        val lo = math.max(0, k - 63)
+        val hi = math.min(63, k)
+        xorTree((lo to hi).map(i => (a.bit(i) & b.bit(k - i)).asBits))
+      }.reverse.reduce(_ ## _)
+      pick(hClmul, clmulProd.bits(63, 0).asUInt)
+      pick(hClmulr, clmulProd.bits(126, 63).asUInt)
+      pick(hClmulh, (0.B(1) ## clmulProd.bits(126, 64)).asUInt)
+
     if parameter.enableZicond then
       val bZero = op2 === 0.U(64)
       pick(hCzeroEqz, bZero.?(0.U(64), op1))
@@ -365,6 +390,23 @@ object DitDahA3BitManip
         DitDahA3Formal.assertActive(!isBset | ((io.result.asBits & bitMask) === bitMask), "bm_bset_sets_bit")
         DitDahA3Formal.assertActive(!isBclr | ((io.result.asBits & bitMask) === 0.B(64)), "bm_bclr_clears_bit")
 
+      if parameter.enableZbc then
+        val isClmul  = hit("clmul")
+        val isClmulr = hit("clmulr")
+        val isClmulh = hit("clmulh")
+        val opZero   = (io.op1 === 0.U(64)) | (io.op2 === 0.U(64))
+        DitDahA3Formal.assertActive(!(isClmul & opZero) | (io.result === 0.U(64)), "bm_clmul_zero")
+        DitDahA3Formal.assertActive(!(isClmulr & opZero) | (io.result === 0.U(64)), "bm_clmulr_zero")
+        DitDahA3Formal.assertActive(!(isClmulh & opZero) | (io.result === 0.U(64)), "bm_clmulh_zero")
+        DitDahA3Formal.assertActive(!(isClmul & (io.op2 === 1.U(64))) | (io.result === io.op1), "bm_clmul_by_one")
+        DitDahA3Formal.assertActive(!(isClmulh & (io.op2 === 1.U(64))) | (io.result === 0.U(64)), "bm_clmulh_by_one")
+        DitDahA3Formal.assertActive(
+          !(isClmulr & (io.op2 === 1.U(64))) | (io.result === (0.B(63) ## a.bit(63).asBits).asUInt),
+          "bm_clmulr_by_one"
+        )
+        DitDahA3Formal.assertActive(!isClmulh | !io.result.asBits.bit(63), "bm_clmulh_msb_zero")
+        DitDahA3Formal.assertActive(!(isClmul | isClmulr | isClmulh) | (io.valid & io.usesRs2), "bm_zbc_valid_uses_rs2")
+
       if parameter.enableZicond then
         val isCzeroEqz = hit("czero.eqz")
         val isCzeroNez = hit("czero.nez")
@@ -380,6 +422,10 @@ object DitDahA3BitManip
         DitDahA3Formal.coverActive(hit("rolw") & io.result.asBits.bit(31), "bm_cover_zbb_rolw_neg")
         DitDahA3Formal.coverActive(hit("rev8"), "bm_cover_zbb_rev8")
         DitDahA3Formal.coverActive(hit("bext") & (io.result === 1.U(64)), "bm_cover_zbs_bext_one")
+      if parameter.enableZbc then
+        DitDahA3Formal.coverActive(hit("clmul") & (io.result =/= 0.U(64)), "bm_cover_zbc_clmul")
+        DitDahA3Formal.coverActive(hit("clmulr") & (io.result =/= 0.U(64)), "bm_cover_zbc_clmulr")
+        DitDahA3Formal.coverActive(hit("clmulh") & (io.result =/= 0.U(64)), "bm_cover_zbc_clmulh")
       if parameter.enableZicond then
         DitDahA3Formal.coverActive(hit("czero.eqz") & (io.op2 === 0.U(64)), "bm_cover_zicond_eqz_zero")
         DitDahA3Formal.coverActive(hit("czero.nez") & (io.op2 =/= 0.U(64)), "bm_cover_zicond_nez_nonzero")

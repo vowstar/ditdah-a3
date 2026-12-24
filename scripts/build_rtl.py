@@ -22,6 +22,8 @@ TOP_GENERATORS = {
     "DitDahA3ICache": "DitDahA3ICache",
     "DitDahA3Bpu": "DitDahA3Bpu",
     "DitDahA3Ftq": "DitDahA3Ftq",
+    "DitDahA3Frontend": "DitDahA3Frontend",
+    "DitDahA3DecodeUnit": "DitDahA3DecodeUnit",
     "DitDahA3Rename": "DitDahA3Rename",
     "DitDahA3FpRename": "DitDahA3FpRename",
     "DitDahA3Rob": "DitDahA3Rob",

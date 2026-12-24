@@ -53,8 +53,9 @@ class RobAllocEntry(physBits: Int, fpPhysBits: Int, vecPhysBits: Int = 6) extend
   val imm         = Aligned(UInt(64))
   val trap        = Aligned(Bool())
   val trapCause   = Aligned(UInt(6))
-  val trapTval    = Aligned(UInt(64))
-  val trapGaddr   = Aligned(UInt(64))
+  val trapTval     = Aligned(UInt(64))
+  val trapGaddr    = Aligned(UInt(64))
+  val trapImplicit = Aligned(Bool())
 
 class RobWbPort(robPtrBits: Int) extends Bundle:
   val valid      = Aligned(Bool())
@@ -65,9 +66,10 @@ class RobWbPort(robPtrBits: Int) extends Bundle:
   val nextPc     = Aligned(UInt(64))
   val trap       = Aligned(Bool())
   val trapCause  = Aligned(UInt(6))
-  val trapTval   = Aligned(UInt(64))
-  val trapGaddr  = Aligned(UInt(64))
-  val memValid   = Aligned(Bool())
+  val trapTval     = Aligned(UInt(64))
+  val trapGaddr    = Aligned(UInt(64))
+  val trapImplicit = Aligned(Bool())
+  val memValid     = Aligned(Bool())
   val memWrite   = Aligned(Bool())
   val memAddr    = Aligned(UInt(64))
   val memMask    = Aligned(UInt(8))
@@ -98,9 +100,11 @@ class RobRetireEntry(physBits: Int, fpPhysBits: Int, vecPhysBits: Int = 6) exten
   val trap      = Aligned(Bool())
   val isEbreak  = Aligned(Bool())
   val trapCause = Aligned(UInt(6))
-  val trapTval  = Aligned(UInt(64))
-  val trapGaddr = Aligned(UInt(64))
-  val memValid  = Aligned(Bool())
+  val trapTval     = Aligned(UInt(64))
+  val trapGaddr    = Aligned(UInt(64))
+  val trapImplicit = Aligned(Bool())
+  val isHypMem     = Aligned(Bool())
+  val memValid     = Aligned(Bool())
   val memWrite  = Aligned(Bool())
   val memAddr   = Aligned(UInt(64))
   val memMask   = Aligned(UInt(8))
@@ -233,7 +237,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val keepFullTrace = parameter.enableTrace
     val keepNextPcArr = parameter.enableTrace || parameter.enableDebug
     val keepVaddrArr  = parameter.debugTriggers > 0
-    val keepMemSize   = parameter.enableA || parameter.debugTriggers > 0
+    val keepMemSize   = parameter.enableA || parameter.enableHypervisor || parameter.debugTriggers > 0
     val keepStQueue   = !keepFullTrace && parameter.enableA
 
     def zeroExt(x: Referable[UInt], srcW: Int, dstW: Int)(using Block): Referable[UInt] =
@@ -340,7 +344,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val vecIsStoreArr = Option.when(parameter.enableVector)(Seq.fill(depth)(RegInit(false.B)))
     val isFenceArr    = Seq.fill(depth)(RegInit(false.B))
     val isFenceIArr   = Seq.fill(depth)(RegInit(false.B))
-    val isAtomicArr   = Option.when(parameter.enableA)(Seq.fill(depth)(RegInit(false.B)))
+    val isAtomicArr   = Option.when(parameter.enableA || parameter.enableHypervisor)(Seq.fill(depth)(RegInit(false.B)))
     val isCsrArr      = Seq.fill(depth)(RegInit(false.B))
     val isMretArr     = Seq.fill(depth)(RegInit(false.B))
     val isSretArr     = Option.when(parameter.enableSupervisor)(Seq.fill(depth)(RegInit(false.B)))
@@ -350,7 +354,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val isWfiArr      = Seq.fill(depth)(RegInit(false.B))
     val isSfenceArr   = Option.when(parameter.enableSupervisor)(Seq.fill(depth)(RegInit(false.B)))
     val isBarArr      = Seq.fill(depth)(RegInit(false.B))
-    val amoOpArr      = Option.when(parameter.enableA)(Seq.fill(depth)(RegInit(0.U(5))))
+    val amoOpArr      = Option.when(parameter.enableA || parameter.enableHypervisor)(Seq.fill(depth)(RegInit(0.U(5))))
     val replayArr     = Seq.fill(depth)(RegInit(false.B))
     val memSizeArr    = Option.when(keepMemSize)(Seq.fill(depth)(RegInit(0.U(2))))
     val prs1Arr       = Seq.fill(depth)(RegInit(0.U(physB)))
@@ -378,8 +382,9 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     // True when faultPcReg holds the raw alloc PC (fetch fault), false when the PC is the
     // canonical value already packed in pcArr(faultRobPtrReg) (writeback load/store/exec fault).
     val faultPcIsAllocReg = RegInit(false.B)
-    val faultTvalReg   = RegInit(0.U(64))
-    val faultGaddrReg  = RegInit(0.U(64))
+    val faultTvalReg     = RegInit(0.U(64))
+    val faultGaddrReg    = RegInit(0.U(64))
+    val faultImplicitReg = RegInit(false.B)
 
     // Single oldest-sys instruction side register (every headSysOp flushes the ROB upon retirement).
     val sysValidReg  = Option.when(!keepFullTrace)(RegInit(false.B))
@@ -598,6 +603,13 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         (0.B(64 - paB) ## dw.asBits ## 0.B(3)).asUInt
       else 0.U(64)
 
+    val headAmoOp      = readUIntOpt(amoOpArr, headIdx, 5)
+    val headIsHypMem   = headAtomic & (
+      (headAmoOp === DitDahA3Op.AmoHlvS.U(5)) |
+      (headAmoOp === DitDahA3Op.AmoHlvU.U(5)) |
+      (headAmoOp === DitDahA3Op.AmoHlvx.U(5)) |
+      (headAmoOp === DitDahA3Op.AmoHsv.U(5))
+    )
     val headSysNextPcOut: Referable[UInt] =
       laneNextPcOpt.map(_(0)).getOrElse(headNpcValidReg.get.?(headNpcValReg.get, headSeqNextPc))
 
@@ -609,6 +621,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       val lCause     = if i == 0 then trigTrapFire.?(DitDahA3Op.CauseBreakpoint.U(6), laneTrap(0).?(faultCauseReg, 0.U(6))) else 0.U(6)
       val lTval      = if i == 0 then trigTrapFire.?(io.trigTval.getOrElse(0.U(64)), laneTrap(0).?(faultTvalReg, 0.U(64))) else 0.U(64)
       val lGaddr     = if i == 0 then (laneTrap(0) & !trigTrapFire).?(faultGaddrReg, 0.U(64)) else 0.U(64)
+      val lImplicit  = if i == 0 then laneTrap(0) & !trigTrapFire & faultImplicitReg else false.B
       val lPcOut     = if i == 0 then (laneTrap(0) & faultPcIsAllocReg).?(faultPcReg, lPcUnpack) else lPcUnpack
       val lNpcOut    = laneNextPcOpt.map(_(i)).getOrElse(if i == 0 then headSysNextPcOut else lSeqNextPc)
 
@@ -647,6 +660,8 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       io.retire(i).trapCause    := lCause
       io.retire(i).trapTval     := lTval
       io.retire(i).trapGaddr    := lGaddr
+      io.retire(i).trapImplicit := lImplicit
+      io.retire(i).isHypMem     := (if i == 0 then headIsHypMem else false.B)
       io.retire(i).memValid     := laneMemV(i)
       io.retire(i).memWrite     := laneMemW(i)
       io.retire(i).memAddr      := (if i == 0 then ret0MemAddr else laneMemAddr(i))
@@ -688,7 +703,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
 
     def allocIsBar(i: Int)(using Block): Referable[Bool] =
       io.alloc(i).isFence | io.alloc(i).isFenceI |
-        (if parameter.enableA then io.alloc(i).isAtomic else false.B) |
+        (if parameter.enableA || parameter.enableHypervisor then io.alloc(i).isAtomic else false.B) |
         allocIsSysOp(i) |
         (if parameter.enableVector then io.alloc(i).isVector | io.alloc(i).vecIsStore else false.B)
 
@@ -831,8 +846,9 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val allValid = wbGe4Survs :+ faultSurv
     val allPtr   = Seq.tabulate(WbPorts)(w => io.wb(w).robPtr: Referable[UInt]) :+ (faultRobPtrReg: Referable[UInt])
     val allCause = Seq.tabulate(WbPorts)(w => io.wb(w).trapCause: Referable[UInt]) :+ (faultCauseReg: Referable[UInt])
-    val allTval  = Seq.tabulate(WbPorts)(w => io.wb(w).trapTval: Referable[UInt]) :+ (faultTvalReg: Referable[UInt])
-    val allGaddr = Seq.tabulate(WbPorts)(w => io.wb(w).trapGaddr: Referable[UInt]) :+ (faultGaddrReg: Referable[UInt])
+    val allTval     = Seq.tabulate(WbPorts)(w => io.wb(w).trapTval: Referable[UInt]) :+ (faultTvalReg: Referable[UInt])
+    val allGaddr    = Seq.tabulate(WbPorts)(w => io.wb(w).trapGaddr: Referable[UInt]) :+ (faultGaddrReg: Referable[UInt])
+    val allImplicit = Seq.tabulate(WbPorts)(w => io.wb(w).trapImplicit: Referable[Bool]) :+ (faultImplicitReg: Referable[Bool])
 
     val nCands = WbPorts + 1
     // Compute upper-triangular comparisons once; reuse negation for symmetric pairs.
@@ -874,23 +890,24 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
             io.wb(w).robPtr: Referable[UInt],
             io.wb(w).trapCause: Referable[UInt],
             io.wb(w).trapTval: Referable[UInt],
-            io.wb(w).trapGaddr: Referable[UInt]
+            io.wb(w).trapGaddr: Referable[UInt],
+            io.wb(w).trapImplicit: Referable[Bool]
           )
         )
       }
       pickFirst(items) { (sel, l, r) =>
-        (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4))
+        (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4), sel.?(l._5, r._5))
       }
     }
 
     val lt4Active = Seq.tabulate(4)(k => wbLt4Slots(k)._1 & !laneCanRet(k))
     val lt4Items  = Seq.tabulate(4) { k =>
-      val (_, (ptrK, causeK, tvalK, gaddrK)) = wbLt4Slots(k)
-      (lt4Active(k), (k.U(2): Referable[UInt], ptrK, causeK, tvalK, gaddrK))
+      val (_, (ptrK, causeK, tvalK, gaddrK, impK)) = wbLt4Slots(k)
+      (lt4Active(k), (k.U(2): Referable[UInt], ptrK, causeK, tvalK, gaddrK, impK))
     }
-    val (lt4WinV, (lt4WinAge2, lt4WinPtr, lt4WinCause, lt4WinTval, lt4WinGaddr)) =
+    val (lt4WinV, (lt4WinAge2, lt4WinPtr, lt4WinCause, lt4WinTval, lt4WinGaddr, lt4WinImplicit)) =
       pickFirst(lt4Items) { (sel, l, r) =>
-        (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4), sel.?(l._5, r._5))
+        (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4), sel.?(l._5, r._5), sel.?(l._6, r._6))
       }
 
     val allocTrapItems = Seq.tabulate(4) { i =>
@@ -902,13 +919,14 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
           io.alloc(i).trapCause: Referable[UInt],
           io.alloc(i).pc: Referable[UInt],
           io.alloc(i).trapTval: Referable[UInt],
-          io.alloc(i).trapGaddr: Referable[UInt]
+          io.alloc(i).trapGaddr: Referable[UInt],
+          io.alloc(i).trapImplicit: Referable[Bool]
         )
       )
     }
-    val (allocTrapV, (allocTrapPtr, allocTrapCause, allocTrapPc, allocTrapTval, allocTrapGaddr)) =
+    val (allocTrapV, (allocTrapPtr, allocTrapCause, allocTrapPc, allocTrapTval, allocTrapGaddr, allocTrapImplicit)) =
       pickFirst(allocTrapItems) { (sel, l, r) =>
-        (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4), sel.?(l._5, r._5))
+        (sel.?(l._1, r._1), sel.?(l._2, r._2), sel.?(l._3, r._3), sel.?(l._4, r._4), sel.?(l._5, r._5), sel.?(l._6, r._6))
       }
 
     // Include allocTrap as the 10th one-hot candidate when neither faultSurv nor wbGe4V is valid.
@@ -918,6 +936,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val noLt4Cause     = ohOrUInt(noLt4Flags, allCause :+ allocTrapCause, 6)
     val noLt4Tval      = ohOrUInt(noLt4Flags, allTval  :+ allocTrapTval,  64)
     val noLt4Gaddr     = ohOrUInt(noLt4Flags, allGaddr :+ allocTrapGaddr, 64)
+    val noLt4Implicit  = orTreeBool(noLt4Flags.zip(allImplicit :+ allocTrapImplicit).map { case (f, v) => f & v })
 
     val takeLt4 = lt4WinV & (!faultSurv | faultAgeGe4 | (lt4WinAge2 <= faultAgeLo2))
     val takeGe4 = !lt4WinV & takeGe4Pre
@@ -936,6 +955,7 @@ object DitDahA3Rob extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     faultCauseReg     := takeLt4.?(lt4WinCause, noLt4Cause)
     faultTvalReg      := takeLt4.?(lt4WinTval,  noLt4Tval)
     faultGaddrReg     := takeLt4.?(lt4WinGaddr, noLt4Gaddr)
+    faultImplicitReg  := takeLt4.?(lt4WinImplicit, noLt4Implicit)
     when(takeAllocNoLt4) {
       faultPcReg := allocTrapPc
     }

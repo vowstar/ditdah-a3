@@ -613,7 +613,6 @@ def package_preset(
                 cwd=REPO_ROOT,
                 check=True,
             )
-            audit_rtl_tree(fpga_dir, top, require_fpga_replaced=True)
             fpga_manifest_path = fpga_dir / "fpga_memory_manifest.json"
             fpga_manifest = json.loads(fpga_manifest_path.read_text(encoding="utf-8"))
             fpga_manifest.pop("inputDir", None)
@@ -621,6 +620,7 @@ def package_preset(
                 json.dumps(fpga_manifest, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
+            audit_rtl_tree(fpga_dir, top, require_fpga_replaced=True)
 
         shutil.copy2(REPO_ROOT / "LICENSE", bundle_dir / "LICENSE")
         shutil.copy2(REPO_ROOT / "REUSE.toml", bundle_dir / "REUSE.toml")

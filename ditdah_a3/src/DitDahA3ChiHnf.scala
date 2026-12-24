@@ -3304,6 +3304,15 @@ object DitDahA3ChiHnf
           // Non-backinv snoop never targets the initiating master on its own active request line
           DitDahA3Formal.assertActive(!(fSnpFire & !fSnpWasBackInv) | (io.snpTgt.nodeId =/= fSnpExpNid), "hnf_snp_no_self_snoop")
           if p.enableSysco then
+            for m <- 0 until pocCount do
+              DitDahA3Formal.assertActive(
+                !syscoAllDisconnected | (pocState(m) === pIdle) | !pocIsRnf(m),
+                s"hnf_sysco_no_rnf_poc_when_disconnected_$m"
+              )
+              DitDahA3Formal.assertActive(
+                !syscoAllDisconnected | ((pocState(m) =/= pSnpSend) & (pocState(m) =/= pSnpWait)),
+                s"hnf_sysco_no_snp_poc_when_disconnected_$m"
+              )
             DitDahA3Formal.assertActive(!syscoAllDisconnected | !outSnpNonRet, "hnf_sysco_no_snp_when_disconnected")
             DitDahA3Formal.assertActive(
               !(syscoAllDisconnected & initReady & !sramWrHoldAlloc & rnReqRx.deqValid & !inReqIsLCrdRet & !inReqIsRnf & anyPocFree & !reqHazard) | allocReqFire,

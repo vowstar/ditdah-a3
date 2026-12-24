@@ -23,6 +23,10 @@ class MmuCsrState extends Bundle:
   val pbmte         = Aligned(Bool())
   val hpbmte        = Aligned(Bool())
   val pmm           = Aligned(UInt(2))
+  val spvp          = Aligned(Bool())
+  val vsSum         = Aligned(Bool())
+  val vsMxr         = Aligned(Bool())
+  val hypPmm        = Aligned(UInt(2))
 
 class MmuReq extends Bundle:
   val valid    = Aligned(Bool())
@@ -31,16 +35,20 @@ class MmuReq extends Bundle:
   val isWrite  = Aligned(Bool())
   val isFetch  = Aligned(Bool())
   val isAtomic = Aligned(Bool())
-  val cancel   = Aligned(Bool())
+  val isHypMem  = Aligned(Bool())
+  val isHlvx    = Aligned(Bool())
+  val isCboMgmt = Aligned(Bool())
+  val cancel    = Aligned(Bool())
 
 class MmuResp(paBits: Int) extends Bundle:
-  val hit   = Aligned(Bool())
-  val done  = Aligned(Bool())
-  val paddr = Aligned(UInt(paBits))
-  val pbmt  = Aligned(UInt(2))
-  val fault = Aligned(Bool())
-  val cause = Aligned(UInt(6))
-  val gaddr = Aligned(UInt(64))
+  val hit          = Aligned(Bool())
+  val done         = Aligned(Bool())
+  val paddr        = Aligned(UInt(paBits))
+  val pbmt         = Aligned(UInt(2))
+  val fault        = Aligned(Bool())
+  val cause        = Aligned(UInt(6))
+  val gaddr        = Aligned(UInt(64))
+  val implicitRead = Aligned(Bool())
 
 class MmuMaintReq extends Bundle:
   val valid    = Aligned(Bool())
@@ -83,6 +91,8 @@ private class MmuAccess extends Bundle:
   val size      = Aligned(UInt(3))
   val store     = Aligned(Bool())
   val fetch     = Aligned(Bool())
+  val hlvx      = Aligned(Bool())
+  val cboMgmt   = Aligned(Bool())
   val atomic    = Aligned(Bool())
   val priv      = Aligned(UInt(2))
   val sum       = Aligned(Bool())
@@ -254,23 +264,28 @@ object DitDahA3Mmu
   ): Access =
     val a = Wire(new MmuAccess)
     val fetch = inst.B | req.isFetch
-    val priv = fetch.?(csr.privilege, csr.dataPrivilege)
+    val isHyp = !inst.B & !req.isFetch & p.enableHypervisor.B & req.isHypMem
+    val priv = isHyp.?(csr.spvp.?(1.U(2), 0.U(2)), fetch.?(csr.privilege, csr.dataPrivilege))
     val enabled = (p.virtualAddressBits != 0).B & (priv =/= 3.U(2))
-    val virt = fetch.?(csr.virtualMode, csr.dataVirtualMode)
+    val virt = isHyp.?(true.B, fetch.?(csr.virtualMode, csr.dataVirtualMode))
     val guest = enabled & p.enableHypervisor.B & virt
     val satp = guest.?(csr.vsatp, csr.satp).asBits
     val hg = csr.hgatp.asBits
     val mode = enabled.?(satp.bits(63, 60), 0.B(4))
     val paged = mode =/= 0.B(4)
     val va = req.vaddr.asBits
-    a.va := (if p.enableSsnpm && !inst then fetch.?(va, maskedAddress(va, csr.pmm, paged)) else va)
+    val effPmm = isHyp.?(csr.hypPmm, csr.pmm)
+    val isHlvx = isHyp & req.isHlvx
+    a.va := (if p.enableSsnpm && !inst then (fetch | isHlvx).?(va, maskedAddress(va, effPmm, paged)) else va)
     a.size := req.size
     a.store := req.isWrite | req.isAtomic
     a.fetch := fetch
+    a.hlvx := isHlvx
+    a.cboMgmt := !inst.B & !req.isFetch & req.isCboMgmt
     a.atomic := req.isAtomic
     a.priv := priv
-    a.sum := csr.sum
-    a.mxr := csr.mxr | (guest & csr.hsMxr)
+    a.sum := isHyp.?(csr.vsSum, csr.sum)
+    a.mxr := isHyp.?(csr.vsMxr | csr.hsMxr, csr.mxr | (guest & csr.hsMxr))
     a.hsMxr := csr.hsMxr
     a.root := satp.bits(43, 0)
     a.gRoot := hg.bits(43, 0)
@@ -299,11 +314,13 @@ object DitDahA3Mmu
     Arena, Context, Block, InstanceContext
   ): Flag =
     val user = f.bit(4)
-    val privilegeOk = g.?(user, (a.priv === 0.U(2)).?(user, !user | (a.sum & !a.fetch)))
+    val privilegeOk = g.?(user, (a.priv === 0.U(2)).?(user, !user | (a.sum & !(a.fetch | a.hlvx))))
     val load = f.bit(1) | (f.bit(3) & g.?(a.hsMxr, a.mxr))
     val store = f.bit(2) & f.bit(7)
-    val explicit = a.fetch.?(f.bit(3) & !a.store, a.store.?(store, load))
-    privilegeOk & f.bit(6) & implicitRead.?(load, explicit)
+    val cboOk = f.bit(1) | f.bit(2) | (f.bit(3) & g.?(a.hsMxr, a.mxr))
+    val explicit = (a.fetch | a.hlvx).?(f.bit(3) & !a.store, a.cboMgmt.?(cboOk, a.store.?(store, load)))
+    // Implicit VS-stage PTE reads through G-stage ignore MXR (require R=1, A=1).
+    privilegeOk & f.bit(6) & implicitRead.?(f.bit(1), explicit)
 
   private def cause(a: Access, accessFault: Flag, guestFault: Flag)(using
     Arena, Context, Block, InstanceContext
@@ -687,6 +704,7 @@ object DitDahA3Mmu
   // Per-walker completion latch: decouples the PTW response/step() cone from serve()/PMP/Fill.
   private case class RegWalk(
     done: Reg[Bool], success: Reg[Bool], physicalFault: Reg[Bool], guestFault: Reg[Bool],
+    implicitRead: Reg[Bool],
     owner: Reg[UInt], gpa: Reg[Bits], entry: Reg[MmuEntry], wasNested: Reg[Bool]
   )
 
@@ -702,6 +720,7 @@ object DitDahA3Mmu
     when(complete) { x.pending := false.B }
     val walkAccess = (from(0) & regWs(0).physicalFault) | (from(1) & regWs(1).physicalFault)
     val walkGuest = (from(0) & regWs(0).guestFault) | (from(1) & regWs(1).guestFault)
+    val walkImplicit = (from(0) & regWs(0).implicitRead) | (from(1) & regWs(1).implicitRead)
     val walkFailed = (from(0) & !regWs(0).success) | (from(1) & !regWs(1).success)
     val hit = x.accept & !x.invalid & (x.bare | x.first.hit)
     val done = complete | (x.accept & x.invalid)
@@ -710,7 +729,8 @@ object DitDahA3Mmu
     // Pending L2/PTW completion path: depends only on saved state and the fill entry.
     val compPa = composeEntry(p, fill.ppn, x.saved.va, sizeToMask(fill.effSize))
     val compAllowed = DitDahA3Pmp.checkAllowed(p, io.pmp, compPa.asUInt, x.saved.size, x.saved.store,
-      x.saved.fetch, x.saved.atomic, x.saved.priv, allowFetch16 = true)
+      x.saved.fetch, x.saved.atomic, x.saved.priv, allowFetch16 = true, allowLine64 = true,
+      executeRead = Some(x.saved.hlvx), management = Some(x.saved.cboMgmt))
     val compVsOk = (x.saved.mode === 0.B(4)) | permitted(x.saved, unpackS1Flags(fill.flags),
       false.B, false.B)
     val compGOk = (x.saved.gMode === 0.B(4)) | permitted(x.saved, unpackGFlags(fill.gFlags),
@@ -726,7 +746,8 @@ object DitDahA3Mmu
     val hitPa = x.bare.?(x.now.va,
       composeEntry(p, x.first.entry.ppn, x.now.va, sizeToMask(x.first.entry.effSize)))
     val hitAllowed = DitDahA3Pmp.checkAllowed(p, io.pmp, hitPa.asUInt, x.now.size, x.now.store,
-      x.now.fetch, x.now.atomic, x.now.priv, allowFetch16 = true)
+      x.now.fetch, x.now.atomic, x.now.priv, allowFetch16 = true, allowLine64 = true,
+      executeRead = Some(x.now.hlvx), management = Some(x.now.cboMgmt))
     val hitVsOk = (x.now.mode === 0.B(4)) | permitted(x.now, unpackS1Flags(x.first.entry.flags),
       false.B, false.B)
     val hitGOk = (x.now.gMode === 0.B(4)) | permitted(x.now, unpackGFlags(x.first.entry.gFlags),
@@ -746,6 +767,7 @@ object DitDahA3Mmu
     out.cause := x.pending.?(compFault.?(compCause, 0.U(6)), hitFault.?(hitCause, 0.U(6)))
     out.gaddr := x.pending.?((compFault & compGuestFault).?(0.B(2) ## compGuestAddr.bits(63, 2),
       0.B(64)), (hitFault & hitGuestFault).?(0.B(2) ## x.now.va.bits(63, 2), 0.B(64))).asUInt
+    out.implicitRead := x.pending & compFault & compGuestFault & walkImplicit
     // L1 refill is decoupled from the final physical PMP check: every later hit re-runs
     // checkAllowed on the exact access address/size/type/priv, and the current access still
     // raises the PMP fault through compFault/out.fault. Never fill on page/guest/PTW fault.
@@ -769,6 +791,7 @@ object DitDahA3Mmu
     // conflict. serve() and the L2 refill read only these flops, never the step() cone.
     val regWs = Seq.fill(2)(RegWalk(
       RegInit(false.B), RegInit(false.B), RegInit(false.B), RegInit(false.B),
+      RegInit(false.B),
       RegInit(0.U(2)), RegInit(0.B(64)), Reg(newEntry(p)), RegInit(false.B)
     ))
     for i <- 0 until 2 do
@@ -778,6 +801,7 @@ object DitDahA3Mmu
         regWs(i).success       := rs(i).success
         regWs(i).physicalFault := rs(i).physicalFault
         regWs(i).guestFault    := rs(i).guestFault
+        regWs(i).implicitRead  := ws(i).implicitRead
         regWs(i).owner         := ws(i).owner
         regWs(i).gpa           := ws(i).gpa
         regWs(i).entry         :<= rs(i).entry
@@ -1013,7 +1037,9 @@ object DitDahA3Mmu
     DitDahA3Formal.assume(p):
       assumeActive(io.csr.privilege =/= 2.U(2), "mmu_fetch_privilege")
       assumeActive(io.csr.dataPrivilege =/= 2.U(2), "mmu_data_privilege")
-      assumeActive(!io.instReq.valid | (!io.instReq.isAtomic & !io.instReq.isWrite), "mmu_fetch_read_only")
+      assumeActive(!io.instReq.valid | (!io.instReq.isAtomic & !io.instReq.isWrite & !io.instReq.isHypMem & !io.instReq.isHlvx & !io.instReq.isCboMgmt), "mmu_fetch_read_only")
+      assumeActive(!io.mem0Req.valid | !io.mem0Req.isHlvx | (io.mem0Req.isHypMem & !io.mem0Req.isWrite & !io.mem0Req.isAtomic & !io.mem0Req.isCboMgmt), "mmu_mem0_hlvx_read_only")
+      assumeActive(!io.mem1Req.valid | !io.mem1Req.isHlvx | (io.mem1Req.isHypMem & !io.mem1Req.isWrite & !io.mem1Req.isAtomic & !io.mem1Req.isCboMgmt), "mmu_mem1_hlvx_read_only")
 
     DitDahA3Formal.safety(p):
       for (x, i) <- ports.zipWithIndex do
@@ -1059,6 +1085,11 @@ object DitDahA3Mmu
         val issued = io.ptwReq.valid & (io.ptwReq.bits.walkerId === tag)
         val launched = d.ptwLaunch & (if i == 1 then d.ptwLaunchOne else !d.ptwLaunchOne)
         val returned = io.ptwResp.valid & io.ptwResp.ready & (io.ptwResp.bits.walkerId === tag)
+        val pteB = io.ptwResp.bits.rdata.asBits
+        val wKill = io.maint.valid | (0 until 3).map(j => (w.owner === j.U(2)) & ports(j).kill).reduce(_ | _)
+        val impExecOnlyMxr = w.active & !wKill & w.waiting & !issued & returned & !io.ptwResp.bits.busError &
+          w.guest & w.implicitRead & w.access.hsMxr & pteB.bit(0) & !pteB.bit(1) & !pteB.bit(2) & pteB.bit(3)
+        assertActive(!impExecOnlyMxr | (rs(i).done & rs(i).guestFault & !rs(i).success), s"mmu_implicit_guest_ignores_mxr_$i")
         assertActive(!w.active | (w.owner <= 2.U(2)), s"mmu_owner_$i")
         assertActive(!w.active | (w.address.bits(2, 0) === 0.B(3)), s"mmu_aligned_$i")
         assertActive(!(w.active & w.implicitRead) | (w.guest & (w.gpa.bits(2, 0) === 0.B(3))),
@@ -1068,7 +1099,7 @@ object DitDahA3Mmu
         assertActive(!returned | (w.waiting & !issued), s"mmu_response_$i")
         assertActive(!rs(i).success | (returned & !io.ptwResp.bits.busError &
           io.ptwResp.bits.rdata.asBits.bit(6)), s"mmu_leaf_accessed_$i")
-        assertActive(!(rs(i).success & w.access.store) | io.ptwResp.bits.rdata.asBits.bit(7),
+        assertActive(!(rs(i).success & w.access.store & !w.access.cboMgmt) | io.ptwResp.bits.rdata.asBits.bit(7),
           s"mmu_leaf_dirty_$i")
       val prevPtwValid = RegInit(false.B)
       val prevPtwReady = RegInit(false.B)

@@ -18,12 +18,14 @@ class PmpState(parameter: DitDahA3Parameter) extends Bundle:
   val anyActive   = Aligned(Bool())
 
 class PmpCheckReq extends Bundle:
-  val address   = Aligned(UInt(64))
-  val size      = Aligned(UInt(3))
-  val write     = Aligned(Bool())
-  val fetch     = Aligned(Bool())
-  val atomic    = Aligned(Bool())
-  val privilege = Aligned(UInt(2))
+  val address     = Aligned(UInt(64))
+  val size        = Aligned(UInt(3))
+  val write       = Aligned(Bool())
+  val fetch       = Aligned(Bool())
+  val atomic      = Aligned(Bool())
+  val executeRead = Aligned(Bool())
+  val management  = Aligned(Bool())
+  val privilege   = Aligned(UInt(2))
 
 class DitDahA3PmpIO(parameter: DitDahA3Parameter) extends HWBundle(parameter):
   val clock       = Flipped(Clock())
@@ -155,9 +157,15 @@ object DitDahA3Pmp
           val torFull     = lastBelow & (if i == 0 then true.B else !comps(i - 1)._1)
           val hit         = (tor & torHit) | (aligned & alignedHit)
           val full        = aligned.?(alignedFull, torFull)
-          val perm = req.atomic.?(
-            cfg.bit(0) & cfg.bit(1),
-            req.fetch.?(cfg.bit(2), req.write.?(cfg.bit(1), cfg.bit(0)))
+          val perm = req.executeRead.?(
+            cfg.bit(0) & cfg.bit(2),
+            req.management.?(
+              cfg.bit(0) | cfg.bit(1),
+              req.atomic.?(
+                cfg.bit(0) & cfg.bit(1),
+                req.fetch.?(cfg.bit(2), req.write.?(cfg.bit(1), cfg.bit(0)))
+              )
+            )
           )
           val grant = full & ((machine & !cfg.bit(7)) | perm)
           (hit, full, grant)
@@ -191,15 +199,19 @@ object DitDahA3Pmp
     atomic: Referable[Bool],
     privilege: Referable[UInt],
     allowFetch16: Boolean = false,
-    allowLine64: Boolean = false
+    allowLine64: Boolean = false,
+    executeRead: Option[Referable[Bool]] = None,
+    management: Option[Referable[Bool]] = None
   )(using Arena, Context, Block, InstanceContext): Referable[Bool] =
     val req = Wire(new PmpCheckReq)
-    req.address   := addr
-    req.size      := size
-    req.write     := write
-    req.fetch     := fetch
-    req.atomic    := atomic
-    req.privilege := privilege
+    req.address     := addr
+    req.size        := size
+    req.write       := write
+    req.fetch       := fetch
+    req.atomic      := atomic
+    req.executeRead := executeRead.getOrElse(false.B)
+    req.management  := management.getOrElse(false.B)
+    req.privilege   := privilege
     evalPort(parameter, stateOpt, req, allowFetch16, allowLine64).allowed
 
   def architecture(parameter: DitDahA3Parameter) =
@@ -268,7 +280,12 @@ object DitDahA3Pmp
           (io.mem0.write === io.mem1.write) &
           (io.mem0.fetch === io.mem1.fetch) &
           (io.mem0.atomic === io.mem1.atomic) &
+          (io.mem0.executeRead === io.mem1.executeRead) &
+          (io.mem0.management === io.mem1.management) &
           (io.mem0.privilege === io.mem1.privilege)
+        val napotCrossMem0 = (cfg0.bits(4, 3) === 3.B(2)) & mem0Eval.hits(0) & !mem0Eval.fulls(0)
+        // Entry 0 denying access overrides any higher-index matching entry (lowest-index priority).
+        val entry0DenyS = mem0Eval.hits(0) & (io.mem0.privilege =/= 3.U(2)) & (cfg0.bits(2, 0) === 0.B(3))
         // M-mode unlocked matching entry 0 with full containment allows access.
         DitDahA3Formal.assertActive(
           !(mem0Eval.hits(0) & mem0Eval.fulls(0) & !cfg0.bit(7) & (io.mem0.privilege === 3.U(2)) & mem0Eval.rangeOk) |
@@ -298,9 +315,16 @@ object DitDahA3Pmp
           !(allOff & (io.mem1.privilege =/= 3.U(2))) | !io.mem1Allowed,
           "pmp_su_all_off_denies_mem1"
         )
-        // Cross-boundary accesses spanning out of an NA4 or TOR region must be denied.
+        // Cross-boundary accesses spanning out of an NA4, TOR, or NAPOT region must be denied.
         DitDahA3Formal.assertActive(!na4CrossMem0 | !io.mem0Allowed, "pmp_na4_cross_boundary_denies")
         DitDahA3Formal.assertActive(!torCrossMem1 | !io.mem1Allowed, "pmp_tor_cross_boundary_denies")
+        DitDahA3Formal.assertActive(!napotCrossMem0 | !io.mem0Allowed, "pmp_napot_cross_boundary_denies")
+        // Lowest-index PMP entry takes strict priority over higher-index entries.
+        DitDahA3Formal.assertActive(!entry0DenyS | !io.mem0Allowed, "pmp_lowest_index_priority")
+        // Execute-read (HLVX) requires both R and X; management (Zicbom) allows R or W.
+        val hlvxNoR = mem0Eval.hits(0) & mem0Eval.fulls(0) & (io.mem0.privilege =/= 3.U(2)) &
+          io.mem0.executeRead & !cfg0.bit(0) & cfg0.bit(2)
+        DitDahA3Formal.assertActive(!hlvxNoR | !io.mem0Allowed, "pmp_hlvx_requires_r_and_x")
         // Identical requests on mem0 and mem1 produce identical results.
         DitDahA3Formal.assertActive(!sameMemReq | (io.mem0Allowed === io.mem1Allowed), "pmp_mem_ports_consistent")
 

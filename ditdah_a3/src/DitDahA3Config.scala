@@ -36,10 +36,16 @@ object DitDahA3Config:
       (if p.enableC then Seq("C", "Zcmop") else Seq.empty) ++
       Seq("Zimop", "Zawrs") ++
       (if p.enableBitManip then Seq("Zba", "Zbb", "Zbs") else Seq.empty) ++
+      (if p.enableZbc then Seq("Zbc") else Seq.empty) ++
       (if p.enableZicond then Seq("Zicond") else Seq.empty) ++
       (if p.enableZcb then Seq("Zcb") else Seq.empty) ++
       (if p.enableZfa then Seq("Zfa") else Seq.empty) ++
       (if p.enableZfhmin then Seq("Zfhmin") else Seq.empty) ++
+      (if p.enableZfh then Seq("Zfh") else Seq.empty) ++
+      (if p.enableZfbfmin then Seq("Zfbfmin") else Seq.empty) ++
+      (if p.enableZicbom then Seq("Zicbom") else Seq.empty) ++
+      (if p.enableZicboz then Seq("Zicboz") else Seq.empty) ++
+      (if p.enableZicbom || p.enableZicboz then Seq("Zic64b") else Seq.empty) ++
       (if p.enableVector then Seq("V") else Seq.empty) ++
       (if p.enableZvfhmin then Seq("Zvfhmin") else Seq.empty) ++
       (if p.enableZvfh then Seq("Zvfh") else Seq.empty) ++
@@ -48,6 +54,8 @@ object DitDahA3Config:
       (if p.enableZvbb then Seq("Zvbb") else Seq.empty) ++
       (if p.enableZvkt then Seq("Zvkt") else Seq.empty) ++
       (if p.enableHypervisor then Seq("H") else Seq.empty) ++
+      (if p.enableSmstateen then Seq("Smstateen") ++ (if p.enableSupervisor then Seq("Sstateen") else Seq.empty) else Seq.empty) ++
+      (if p.enableSscofpmf then Seq("Zihpm") ++ (if p.enableSupervisor then Seq("Sscofpmf") else Seq.empty) else Seq.empty) ++
       (if p.virtualAddressBits != 0 then
          Seq("Svade") ++
            (if p.enableSvinval then Seq("Svinval") else Seq.empty) ++
@@ -248,8 +256,41 @@ object DitDahA3Config:
     rejects { DitDahA3Parameter(enableC = false, enableZcb = true); () }
     rejects { DitDahA3Parameter(pmpEntries = 8); () }
     val defaultExts = document(defaultCfg)("implementation")("extensions").arr.map(_.str).toSet
-    for ext <- Seq("V", "Zvfhmin", "Zvfh", "Zvfbfmin", "Zvbb", "Zvkt") do
+    for ext <- Seq(
+      "Zbc", "Zfh", "Zfbfmin", "Zicbom", "Zicboz", "Zic64b",
+      "Zihpm", "Sscofpmf", "Smstateen", "Sstateen",
+      "V", "Zvfhmin", "Zvfh", "Zvfbfmin", "Zvbb", "Zvkt"
+    ) do
       assert(defaultExts.contains(ext), s"Default configuration missing extension $ext")
+    rejects { DitDahA3Parameter(enableZfhmin = false, enableZfh = true); () }
+    rejects {
+      DitDahA3Parameter(
+        enableF = false, enableD = false, enableZfa = false,
+        enableZfhmin = false, enableZfh = false, enableZfbfmin = true,
+        enableVector = false, enableZvfhmin = false, enableZvfh = false,
+        enableZvfbfmin = false, enableZvfbfwma = false, enableZvbb = false, enableZvkt = false
+      ); ()
+    }
+    val legacyJson = ujson.Obj(
+      "enableBitManip" -> false,
+      "enableZfhmin" -> false
+    )
+    val legacyCfg = parameter(legacyJson)
+    assert(!legacyCfg.enableZbc && !legacyCfg.enableZfh && legacyCfg.enableZfbfmin)
+    val scalarToggleOff = DitDahA3Parameter(
+      enableZbc = false,
+      enableZfh = false,
+      enableZfbfmin = false,
+      enableZicbom = false,
+      enableZicboz = false,
+      enableSmstateen = false,
+      enableSscofpmf = false
+    )
+    scalarToggleOff.validateRtl()
+    assert(parameter(document(scalarToggleOff)) == scalarToggleOff)
+    val toggleOffExts = document(scalarToggleOff)("implementation")("extensions").arr.map(_.str).toSet
+    for ext <- Seq("Zbc", "Zfh", "Zfbfmin", "Zicbom", "Zicboz", "Zic64b", "Zihpm", "Sscofpmf", "Smstateen", "Sstateen") do
+      assert(!toggleOffExts.contains(ext), s"Disabled extension $ext still advertised")
     for (vlen, dlen, memBits, pipes, vprf) <- Seq(
       (128, 128, 128, 2, 64),
       (256, 128, 128, 2, 96),

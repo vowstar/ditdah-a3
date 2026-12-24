@@ -11,10 +11,12 @@ import org.llvm.mlir.scalalib.capi.ir.{Block, Context}
 
 private class FetchMeta(parameter: DitDahA3Parameter) extends Bundle:
   val isStraddle   = Aligned(Bool())
-  val itlbFault    = Aligned(Bool())
-  val faultCause   = Aligned(UInt(6))
-  val faultGaddr   = Aligned(UInt(64))
-  val uncached     = Aligned(Bool())
+  val itlbFault     = Aligned(Bool())
+  val faultCause    = Aligned(UInt(6))
+  val faultGaddr    = Aligned(UInt(64))
+  val faultImplicit = Aligned(Bool())
+  val uncached      = Aligned(Bool())
+  val isIo          = Aligned(Bool())
   val linePa       = Aligned(UInt(parameter.physicalAddressBits))
   val startPc      = Aligned(UInt(64))
   val ftqPtr       = Aligned(UInt(parameter.ftqPtrBits))
@@ -29,10 +31,11 @@ private class FetchMeta(parameter: DitDahA3Parameter) extends Bundle:
 private class FetchLineEntry(parameter: DitDahA3Parameter) extends Bundle:
   val data         = Aligned(Bits(128))
   val busErr       = Aligned(Bool())
-  val itlbFault    = Aligned(Bool())
-  val faultCause   = Aligned(UInt(6))
-  val faultGaddr   = Aligned(UInt(64))
-  val linePa       = Aligned(UInt(parameter.physicalAddressBits))
+  val itlbFault     = Aligned(Bool())
+  val faultCause    = Aligned(UInt(6))
+  val faultGaddr    = Aligned(UInt(64))
+  val faultImplicit = Aligned(Bool())
+  val linePa        = Aligned(UInt(parameter.physicalAddressBits))
   val curPc        = Aligned(UInt(64))
   val curHalf      = Aligned(UInt(4))
   val ftqPtr       = Aligned(UInt(parameter.ftqPtrBits))
@@ -52,9 +55,10 @@ private class PreDecSlot(ftqPtrBits: Int) extends Bundle:
   val is32       = Aligned(Bool())
   val slotFault  = Aligned(Bool())
   val slotCause  = Aligned(UInt(6))
-  val slotTval   = Aligned(UInt(64))
-  val slotGaddr  = Aligned(UInt(64))
-  val predHit    = Aligned(Bool())
+  val slotTval     = Aligned(UInt(64))
+  val slotGaddr    = Aligned(UInt(64))
+  val slotImplicit = Aligned(Bool())
+  val predHit      = Aligned(Bool())
   val predTarget = Aligned(UInt(64))
   val ftqPtr     = Aligned(UInt(ftqPtrBits))
   val ftqEnd     = Aligned(Bool())
@@ -86,9 +90,17 @@ class DitDahA3FrontendIO(parameter: DitDahA3Parameter) extends HWBundle(paramete
   val bruRes         = Flipped(Vec(2, new FtqResEntry))
   val ftqCommitValid = Flipped(Bool())
   val dispFire       = Flipped(Bool())
+  val nonSpecReady   = Flipped(Bool())
 
   val privilege        = Flipped(UInt(2))
   val virtualMode      = Flipped(Bool())
+  val hstatusHu        = Flipped(Bool())
+  val cboInvalLegal    = Flipped(Bool())
+  val cboInvalVirtual  = Flipped(Bool())
+  val cboCleanLegal    = Flipped(Bool())
+  val cboCleanVirtual  = Flipped(Bool())
+  val cboZeroLegal     = Flipped(Bool())
+  val cboZeroVirtual   = Flipped(Bool())
   val fpEnabled        = Flipped(Bool())
   val csrFrm           = Flipped(UInt(3))
   val pmpState         = Option.when(parameter.pmpEntries > 0)(Flipped(new PmpState(parameter)))
@@ -236,6 +248,7 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     val straddleHiItlbFault = RegInit(false.B)
     val straddleHiCause     = RegInit(0.U(6))
     val straddleHiGaddr     = RegInit(0.U(64))
+    val straddleHiImplicit  = RegInit(false.B)
     val straddleHiPa        = RegInit(0.U(paB))
 
     // F3 -> F4 pre-decode pipeline register feeding 4 parallel expand+decode lanes.
@@ -437,9 +450,10 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
 
     val hiHalf8       = canSpliceNext.?(nextEntry.data.bits(15, 0), straddleHiHalf)
     val hiItlbFault8  = canSpliceNext.?(nextEntry.itlbFault, straddleHiItlbFault)
-    val hiFaultCause8 = canSpliceNext.?(nextEntry.faultCause, straddleHiCause)
-    val hiFaultGaddr8 = canSpliceNext.?(nextEntry.faultGaddr, straddleHiGaddr)
-    val hiBusErr8     = canSpliceNext.?(nextEntry.busErr, straddleHiBusErr)
+    val hiFaultCause8    = canSpliceNext.?(nextEntry.faultCause, straddleHiCause)
+    val hiFaultGaddr8    = canSpliceNext.?(nextEntry.faultGaddr, straddleHiGaddr)
+    val hiFaultImplicit8 = canSpliceNext.?(nextEntry.faultImplicit, straddleHiImplicit)
+    val hiBusErr8        = canSpliceNext.?(nextEntry.busErr, straddleHiBusErr)
 
     // Precompute PMP/region execute checks for head line, next line, and carry halfword in parallel.
     val halfExecOk = Seq.tabulate(8) { k =>
@@ -478,6 +492,11 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     val scanNextPredHit = new Array[Referable[Bool]](4)
     val scanUsedNext    = new Array[Referable[Bool]](4)
     val scanFault       = new Array[Referable[Bool]](4)
+    val scanIsStraddle  = new Array[Referable[Bool]](4)
+    val scanLoFault     = new Array[Referable[Bool]](4)
+    val scanHiFault     = new Array[Referable[Bool]](4)
+    val scanIs32        = new Array[Referable[Bool]](4)
+    val scanByte14      = new Array[Referable[Bool]](4)
     scanIdx(0) = headEntry.curHalf
     scanPc(0)  = headEntry.curPc
 
@@ -515,9 +534,10 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
         is32.?((idx < 7.U(4)) | ((idx === 7.U(4)) & (loFault | hasHiHalf)), true.B)
       )
       val useHiFault = !loFault & hiFault
-      val slotCause  = (useHiFault & isStraddleS & hiItlbFault8).?(hiFaultCause8, DitDahA3Op.CauseInsnAccessFault.U(6))
-      val slotTval   = useHiFault.?((pcS + 2.U(64)).asBits.bits(63, 0).asUInt, pcS)
-      val slotGaddr  = (useHiFault & isStraddleS & hiItlbFault8).?(hiFaultGaddr8, 0.U(64))
+      val slotCause    = (useHiFault & isStraddleS & hiItlbFault8).?(hiFaultCause8, DitDahA3Op.CauseInsnAccessFault.U(6))
+      val slotTval     = useHiFault.?((pcS + 2.U(64)).asBits.bits(63, 0).asUInt, pcS)
+      val slotGaddr    = (useHiFault & isStraddleS & hiItlbFault8).?(hiFaultGaddr8, 0.U(64))
+      val slotImplicit = useHiFault & isStraddleS & hiItlbFault8 & hiFaultImplicit8
 
       // Exact lightweight branch pre-classification on raw 16b/32b bits for BPU predHit matching.
       val opcode = lo16.bits(6, 0)
@@ -549,9 +569,10 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       ps.is32       := keepSlot.?(is32, true.B)
       ps.slotFault  := keepSlot & slotFault
       ps.slotCause  := keepSlot.?(slotCause, 0.U(6))
-      ps.slotTval   := keepSlot.?(slotTval, 0.U(64))
-      ps.slotGaddr  := keepSlot.?(slotGaddr, 0.U(64))
-      ps.predHit    := predHit
+      ps.slotTval     := keepSlot.?(slotTval, 0.U(64))
+      ps.slotGaddr    := keepSlot.?(slotGaddr, 0.U(64))
+      ps.slotImplicit := keepSlot & slotImplicit
+      ps.predHit      := predHit
       ps.predTarget := predHit.?(predTargetS, 0.U(64))
       ps.ftqPtr     := keepSlot.?(ftqPtrS, 0.U(ftqPtrB))
       ps.ftqEnd     := false.B
@@ -562,6 +583,11 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       scanNextPredHit(s) = nextPredHit
       scanUsedNext(s)    = keepSlot & isStraddleS & !loFault & canSpliceNext
       scanFault(s)       = keepSlot & slotFault
+      scanIsStraddle(s)  = isStraddleS
+      scanLoFault(s)     = loFault
+      scanHiFault(s)     = hiFault
+      scanIs32(s)        = is32
+      scanByte14(s)      = !inNext & (idx === 7.U(4))
 
       val halfStep = is32.?(2.U(4), 1.U(4))
       val byteStep = is32.?(4.U(64), 2.U(64))
@@ -593,9 +619,10 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     zeroPreDec.is32       := true.B
     zeroPreDec.slotFault  := false.B
     zeroPreDec.slotCause  := 0.U(6)
-    zeroPreDec.slotTval   := 0.U(64)
-    zeroPreDec.slotGaddr  := 0.U(64)
-    zeroPreDec.predHit    := false.B
+    zeroPreDec.slotTval     := 0.U(64)
+    zeroPreDec.slotGaddr    := 0.U(64)
+    zeroPreDec.slotImplicit := false.B
+    zeroPreDec.predHit      := false.B
     zeroPreDec.predTarget := 0.U(64)
     zeroPreDec.ftqPtr     := 0.U(ftqPtrB)
     zeroPreDec.ftqEnd     := false.B
@@ -608,9 +635,10 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     headItlbFaultPreDec.is32       := true.B
     headItlbFaultPreDec.slotFault  := true.B
     headItlbFaultPreDec.slotCause  := headEntry.faultCause
-    headItlbFaultPreDec.slotTval   := headEntry.curPc
-    headItlbFaultPreDec.slotGaddr  := headEntry.faultGaddr
-    headItlbFaultPreDec.predHit    := false.B
+    headItlbFaultPreDec.slotTval     := headEntry.curPc
+    headItlbFaultPreDec.slotGaddr    := headEntry.faultGaddr
+    headItlbFaultPreDec.slotImplicit := headEntry.faultImplicit
+    headItlbFaultPreDec.predHit      := false.B
     headItlbFaultPreDec.predTarget := 0.U(64)
     headItlbFaultPreDec.ftqPtr     := headFtqP
     headItlbFaultPreDec.ftqEnd     := true.B
@@ -643,7 +671,11 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
         parameter, ps.valid, ps.pc, decInsn, ps.slotFault,
         io.privilege, io.virtualMode, io.fpEnabled, io.csrFrm,
         Some(repInsn), Some(!ps.is32),
-        Some(ps.slotCause), Some(ps.slotTval), Some(ps.slotGaddr)
+        Some(ps.slotCause), Some(ps.slotTval), Some(ps.slotGaddr),
+        Some(ps.slotImplicit), Some(io.hstatusHu),
+        Some(io.cboInvalLegal), Some(io.cboInvalVirtual),
+        Some(io.cboCleanLegal), Some(io.cboCleanVirtual),
+        Some(io.cboZeroLegal), Some(io.cboZeroVirtual)
       )
       val u = Wire(new DecodedUop(ftqPtrB))
       u :<= rawDec
@@ -725,27 +757,38 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     io.instReq.isWrite  := false.B
     io.instReq.isFetch  := true.B
     io.instReq.isAtomic := false.B
-    io.instReq.cancel   := redirect | feRedirectReg | straddleUnblockReg
+    io.instReq.isHypMem  := false.B
+    io.instReq.isHlvx    := false.B
+    io.instReq.isCboMgmt := false.B
+    io.instReq.cancel    := redirect | feRedirectReg | straddleUnblockReg
 
     val respPa64       = padPa64(io.instResp.paddr)
     val respRegOk      = regionExecCheck(parameter, respPa64, 2.U(64))
     val respLinePa64   = (respPa64.asBits.bits(63, 6) ## 0.B(6)).asUInt
     val respLineExecOk = regionExecCheck(parameter, respLinePa64, 64.U(64))
+    val respLinePmpOk  = DitDahA3Pmp.checkAllowed(
+      parameter, io.pmpState, respLinePa64, 6.U(3),
+      false.B, true.B, false.B, io.privilege, allowFetch16 = false, allowLine64 = true
+    )
     val respOk         = !io.instResp.fault & respRegOk
-    val respUncached   = !respLineExecOk | (io.instResp.pbmt =/= 0.U(2))
+    val respUncached   = !respLineExecOk | !respLinePmpOk | (io.instResp.pbmt =/= 0.U(2))
+    val respIsIo       = io.instResp.pbmt === 2.U(2)
     val respCause      = io.instResp.fault.?(io.instResp.cause, DitDahA3Op.CauseInsnAccessFault.U(6))
     val respGaddr      = io.instResp.fault.?(io.instResp.gaddr, 0.U(64))
+    val respImplicit   = io.instResp.fault & io.instResp.implicitRead
     val respReady      = io.instResp.hit | io.instResp.done
     val alignedRespPa  = (io.instResp.paddr.asBits.bits(paB - 1, 4) ## 0.B(4)).asUInt
 
     val f0Complete = !redirect & !feRedirectReg & !straddleUnblockReg & respReady & (itlbWait | launchF0)
     val f0Meta     = Wire(new FetchMeta(parameter))
     val f0IsStr    = itlbWait.?(itlbWaitIsStraddle, doStraddleF0)
-    f0Meta.isStraddle   := f0IsStr
-    f0Meta.itlbFault    := !respOk
-    f0Meta.faultCause   := respCause
-    f0Meta.faultGaddr   := respGaddr
+    f0Meta.isStraddle    := f0IsStr
+    f0Meta.itlbFault     := !respOk
+    f0Meta.faultCause    := respCause
+    f0Meta.faultGaddr    := respGaddr
+    f0Meta.faultImplicit := respImplicit
     f0Meta.uncached     := respUncached
+    f0Meta.isIo         := respIsIo
     f0Meta.linePa       := alignedRespPa
     f0Meta.startPc      := itlbWait.?(itlbWaitPc, f0LaunchPc)
     f0Meta.ftqPtr       := itlbWait.?(itlbWaitFtqPtr, f0LaunchFtqPtr)
@@ -757,8 +800,26 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     f0Meta.predRasTos   := itlbWait.?(itlbWaitEntry.predRasTos, f0Entry.predRasTos)
     f0Meta.predRasCount := itlbWait.?(itlbWaitEntry.predRasCount, f0Entry.predRasCount)
 
+    // Gate PBMT=2 (non-idempotent IO) fetches until all older frontend and backend uops retire.
+    val f1StrForHead   = flbHasWork & (headFtqP === f1HeadEntry.ftqPtr)
+    val f1StrForNext   = flbHasNext & (nextFtqP === f1HeadEntry.ftqPtr)
+    val f1StrForThird  = (flbCount >= 3.U(3)) & (flb(flbHeadPlus2).ftqPtr === f1HeadEntry.ftqPtr)
+    val f1StrForFourth = (flbCount === 4.U(3)) & (flb(flbHeadPlus3).ftqPtr === f1HeadEntry.ftqPtr)
+    val f1StrOwned     = f1StrForHead | f1StrForNext | f1StrForThird | f1StrForFourth
+    val f1IoOrphanDrop = !redirect & !feRedirectReg & !straddleUnblockReg & f1HasEntry &
+      !f1HeadEntry.itlbFault & f1HeadEntry.isIo & f1HeadEntry.isStraddle & !f1StrOwned
+    val f1IoStraddleNeed = (flbCount === 1.U(3)) & !headEntry.itlbFault & !headEntry.predTaken &
+      (headEntry.curHalf === 7.U(4)) & headHalf7Is32 & (f1HeadEntry.startPc === headLineNext)
+    val f1IoNonSpecOk  = io.nonSpecReady & (fifoCount === 0.U(4)) & !preDecValid & !f2HasEntry &
+      f1HeadEntry.isStraddle.?(
+        f1StrForHead & !headEntry.itlbFault & (headEntry.curHalf === 7.U(4)) & headHalf7Is32,
+        (flbCount === 0.U(3)) | f1IoStraddleNeed
+      )
+    val f1IoBlocked    = f1HeadEntry.isIo & !f1IoNonSpecOk
+
     // Only registered translations can issue to L1I.
-    val f1ReqValid = !redirect & !feRedirectReg & !straddleUnblockReg & f1HasEntry & !f1HeadEntry.itlbFault & f2CanPush
+    val f1ReqValid = !redirect & !feRedirectReg & !straddleUnblockReg & f1HasEntry &
+      !f1HeadEntry.itlbFault & !f1IoBlocked & f2CanPush
 
     icache.io.flush             := redirect | feRedirectReg | straddleUnblockReg
     icache.io.invalidate        := io.icacheInvalidate
@@ -784,7 +845,7 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       f1HeadEntry.isStraddle.?(!straddleHiValid, flbCanPush)
 
     val f1Push = f0Complete
-    val f1Pop  = f1ReqFire | f1ItlbBypass
+    val f1Pop  = f1ReqFire | f1ItlbBypass | f1IoOrphanDrop
     val f2Push = f1ReqFire
     val f2Pop  = icacheRespFire
 
@@ -796,9 +857,10 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
     pushMeta :<= icacheRespFire.?(f2HeadMeta, f1HeadEntry)
     flbPushEntry.data         := icacheRespFire.?(icache.io.resp.bits.data, 0.B(128))
     flbPushEntry.busErr       := icacheRespFire.?(icache.io.resp.bits.busError, false.B)
-    flbPushEntry.itlbFault    := icacheRespFire.?(false.B, true.B)
-    flbPushEntry.faultCause   := pushMeta.faultCause
-    flbPushEntry.faultGaddr   := pushMeta.faultGaddr
+    flbPushEntry.itlbFault     := icacheRespFire.?(false.B, true.B)
+    flbPushEntry.faultCause    := pushMeta.faultCause
+    flbPushEntry.faultGaddr    := pushMeta.faultGaddr
+    flbPushEntry.faultImplicit := pushMeta.faultImplicit
     flbPushEntry.linePa       := pushMeta.linePa
     flbPushEntry.curPc        := pushMeta.startPc
     flbPushEntry.curHalf      := (0.B(1) ## pushMeta.startPc.asBits.bits(3, 1)).asUInt
@@ -1060,6 +1122,7 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
               straddleHiItlbFault := icacheRespFire.?(false.B, true.B)
               straddleHiCause     := icacheRespFire.?(0.U(6), f1HeadEntry.faultCause)
               straddleHiGaddr     := icacheRespFire.?(0.U(64), f1HeadEntry.faultGaddr)
+              straddleHiImplicit  := !icacheRespFire & f1HeadEntry.faultImplicit
               straddleHiPa        := icacheRespFire.?(f2HeadMeta.linePa, f1HeadEntry.linePa)
             }
 
@@ -1073,7 +1136,7 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
             }
             when(flbPop1) {
               flbHead := flbHeadNext
-              when(!headEntry.itlbFault & canSpliceNext & (scanIdx(4) > 8.U(4))) {
+              when(!headEntry.itlbFault & !anyFault & !nextEntry.itlbFault & canSpliceNext & (scanIdx(4) > 8.U(4))) {
                 flb(flbHeadNext).curHalf := (scanIdx(4) - 8.U(4)).asBits.bits(3, 0).asUInt
                 flb(flbHeadNext).curPc   := scanPc(4)
               }
@@ -1119,3 +1182,78 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
             .reduce((a, b) => (a + b).asBits.bits(2, 0).asUInt)
         val fits = (count(outIsBr) <= branchLimit.U(3)) & (count(outIsMdu) <= 2.U(3))
         DitDahA3Formal.assertActive(io.fbUops(s).valid === (outHas(s) & fits), s"dispatch_prefix_$s")
+      // Unbounded RVC cross-page/cross-line straddling invariants.
+      for s <- 0 until 4 do
+        val scanLive = flbScanFire & !headEntry.itlbFault & scanOk(s)
+        val pcS      = scanPc(s)
+        val pcPlus2  = (pcS + 2.U(64)).asBits.bits(63, 0).asUInt
+        val hiStrFlt = scanLive & scanIsStraddle(s) & !scanLoFault(s) & scanHiFault(s)
+        val expCause = hiItlbFault8.?(hiFaultCause8, DitDahA3Op.CauseInsnAccessFault.U(6))
+        val expGaddr = hiItlbFault8.?(hiFaultGaddr8, 0.U(64))
+        val expImpl  = hiItlbFault8 & hiFaultImplicit8
+        val youngerDead =
+          if s == 3 then true.B
+          else ((s + 1) until 4).map[Referable[Bool]](k => !outPreDec(k).valid).reduce(_ & _)
+        DitDahA3Formal.assertActive(
+          !hiStrFlt | (
+            outPreDec(s).slotFault & (outPreDec(s).pc === pcS) & (outPreDec(s).slotTval === pcPlus2) &
+            (outPreDec(s).slotCause === expCause) & (outPreDec(s).slotGaddr === expGaddr) &
+            (outPreDec(s).slotImplicit === expImpl) & youngerDead
+          ),
+          s"fe_rvc_straddle_hi_fault_metadata_$s"
+        )
+        DitDahA3Formal.assertActive(
+          !(scanLive & scanLoFault(s)) | (
+            outPreDec(s).slotFault & (outPreDec(s).slotTval === pcS) &
+            (outPreDec(s).slotCause === DitDahA3Op.CauseInsnAccessFault.U(6)) &
+            (outPreDec(s).slotGaddr === 0.U(64)) & !outPreDec(s).slotImplicit
+          ),
+          s"fe_rvc_p0_fault_priority_$s"
+        )
+        DitDahA3Formal.assertActive(
+          !(scanLive & scanByte14(s) & !scanIs32(s) & !scanLoFault(s)) | !outPreDec(s).slotFault,
+          s"fe_rvc_16b_byte14_no_hi_fault_leak_$s"
+        )
+      for s <- 0 until 3 do
+        val pairLive = flbScanFire & !headEntry.itlbFault & outPreDec(s).valid & outPreDec(s + 1).valid
+        val nextExp  = (outPreDec(s).pc + outPreDec(s).is32.?(4.U(64), 2.U(64))).asBits.bits(63, 0).asUInt
+        DitDahA3Formal.assertActive(!pairLive | (outPreDec(s + 1).pc === nextExp), s"fe_rvc_scan_pc_monotonic_$s")
+      val prevAnyRedirect   = RegInit(false.B)
+      val prevCoreOrBrRedir = RegInit(false.B)
+      val prevPopFaultNext  = RegInit(false.B)
+      val prevNextCurPc     = RegInit(0.U(64))
+      prevAnyRedirect   := redirect | feRedirectReg | straddleUnblockReg
+      prevCoreOrBrRedir := redirect
+      prevPopFaultNext  := !redirect & !feRedirectReg & !straddleUnblockReg & flbPop1 & flbHasNext & (anyFault | nextEntry.itlbFault)
+      prevNextCurPc     := nextEntry.curPc
+      DitDahA3Formal.assertActive(
+        !prevAnyRedirect | (!straddleHiValid & !f0StraddleNext & !itlbWait & (f1Count === 0.U(2)) & (f2Count === 0.U(2))),
+        "fe_rvc_flush_clears_straddle_state"
+      )
+      DitDahA3Formal.assertActive(
+        !prevCoreOrBrRedir | (!fallbackStraddlePendReg & !straddleUnblockReg),
+        "fe_rvc_redirect_clears_fallback_straddle"
+      )
+      DitDahA3Formal.assertActive(flbCount <= 4.U(3), "fe_flb_count_bounded")
+      DitDahA3Formal.assertActive(
+        (flbTail - flbHead).asBits.bits(1, 0) === flbCount.asBits.bits(1, 0),
+        "fe_flb_ptr_consistent"
+      )
+      DitDahA3Formal.assertActive(f1Count <= 2.U(2), "fe_f1_count_bounded")
+      DitDahA3Formal.assertActive((f1Tail - f1Head).asBits.bit(0) === f1Count.asBits.bit(0), "fe_f1_ptr_consistent")
+      DitDahA3Formal.assertActive(!itlbWait | (f1Count < 2.U(2)), "fe_itlb_wait_has_f1_space")
+      DitDahA3Formal.assertActive(f2Count <= 2.U(2), "fe_f2_count_bounded")
+      DitDahA3Formal.assertActive((f2Tail - f2Head).asBits.bit(0) === f2Count.asBits.bit(0), "fe_f2_ptr_consistent")
+      DitDahA3Formal.assertActive(
+        !prevPopFaultNext | (flb(flbHead).curPc === prevNextCurPc),
+        "fe_rvc_no_mutate_faulting_next"
+      )
+      DitDahA3Formal.assertActive(!(f0Complete & !respLinePmpOk) | f0Meta.uncached, "fe_pmp_line_boundary_uncached")
+      DitDahA3Formal.assertActive(!(f1ReqFire & f1HeadEntry.isIo) | f1IoNonSpecOk, "fe_pbmt_io_non_speculative")
+
+    DitDahA3Formal.cover(parameter):
+      DitDahA3Formal.coverActive(f1Push, "cov_fe_f1_push")
+      DitDahA3Formal.coverActive(f2Push, "cov_fe_f2_push")
+      DitDahA3Formal.coverActive(io.fbValid, "cov_fe_dispatch_valid")
+      DitDahA3Formal.coverActive(flbScanFire & !headEntry.itlbFault & scanOk(0) & scanIsStraddle(0) & !scanLoFault(0) & scanHiFault(0), "cov_fe_rvc_straddle_hi_fault")
+      DitDahA3Formal.coverActive(flbScanFire & !headEntry.itlbFault & scanOk(0) & scanByte14(0) & !scanIs32(0) & hiItlbFault8, "cov_fe_rvc_16b_byte14_ignore_hi_fault")

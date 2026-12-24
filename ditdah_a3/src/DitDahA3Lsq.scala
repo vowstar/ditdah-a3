@@ -43,9 +43,10 @@ class LsqAguInput(idxBits: Int) extends Bundle:
   val vaddr       = Aligned(UInt(64))
   val misaligned  = Aligned(Bool())
   val accessFault = Aligned(Bool())
-  val faultCause  = Aligned(UInt(6))
-  val trapGaddr   = Aligned(UInt(64))
-  val uncached    = Aligned(Bool())
+  val faultCause   = Aligned(UInt(6))
+  val trapGaddr    = Aligned(UInt(64))
+  val trapImplicit = Aligned(Bool())
+  val uncached     = Aligned(Bool())
 
 class LsqStDataIn(sqIdxBits: Int) extends Bundle:
   val valid = Aligned(Bool())
@@ -61,9 +62,10 @@ class LsqWbOut(robPtrBits: Int, physBits: Int) extends Bundle:
   val value     = Aligned(UInt(64))
   val trap      = Aligned(Bool())
   val trapCause = Aligned(UInt(6))
-  val trapTval  = Aligned(UInt(64))
-  val trapGaddr = Aligned(UInt(64))
-  val memValid  = Aligned(Bool())
+  val trapTval     = Aligned(UInt(64))
+  val trapGaddr    = Aligned(UInt(64))
+  val trapImplicit = Aligned(Bool())
+  val memValid     = Aligned(Bool())
   val memWrite  = Aligned(Bool())
   val memAddr   = Aligned(UInt(64))
   val memMask   = Aligned(UInt(8))
@@ -249,9 +251,10 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val lqValue     = Seq.fill(lqN)(RegInit(0.U(64)))
     val lqTrap      = Seq.fill(lqN)(RegInit(false.B))
     val lqTrapCause = Seq.fill(lqN)(RegInit(0.U(6)))
-    val lqTrapTval  = Seq.fill(lqN)(RegInit(0.U(64)))
-    val lqTrapGaddr = Seq.fill(lqN)(RegInit(0.U(64)))
-    val lqWbSent    = Seq.fill(lqN)(RegInit(false.B))
+    val lqTrapTval     = Seq.fill(lqN)(RegInit(0.U(64)))
+    val lqTrapGaddr    = Seq.fill(lqN)(RegInit(0.U(64)))
+    val lqTrapImplicit = Seq.fill(lqN)(RegInit(false.B))
+    val lqWbSent       = Seq.fill(lqN)(RegInit(false.B))
     // In-flight tracking persists across squash/flush until the memory response drains.
     val lqInFlight  = Seq.fill(lqN)(RegInit(false.B))
     val lqKilled    = Seq.fill(lqN)(RegInit(false.B))
@@ -284,9 +287,10 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
     val sqUncached  = Seq.fill(sqN)(RegInit(false.B))
     val sqTrap      = Seq.fill(sqN)(RegInit(false.B))
     val sqTrapCause = Seq.fill(sqN)(RegInit(0.U(6)))
-    val sqTrapTval  = Seq.fill(sqN)(RegInit(0.U(64)))
-    val sqTrapGaddr = Seq.fill(sqN)(RegInit(0.U(64)))
-    val sqWbSent    = Seq.fill(sqN)(RegInit(false.B))
+    val sqTrapTval     = Seq.fill(sqN)(RegInit(0.U(64)))
+    val sqTrapGaddr    = Seq.fill(sqN)(RegInit(0.U(64)))
+    val sqTrapImplicit = Seq.fill(sqN)(RegInit(false.B))
+    val sqWbSent       = Seq.fill(sqN)(RegInit(false.B))
 
     // Registered memory request buffers guarantee Decoupled stability across squashes.
     val reqValidReg  = RegInit(false.B)
@@ -935,9 +939,10 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
       out.value     := pickLoad.?(ldVal, 0.U(64))
       out.trap      := pickLoad.?(ldTrap, stTrap)
       out.trapCause := pickLoad.?(readUIntSeq(lqTrapCause, ldIdx, lqIdxB, 6), readUIntSeq(sqTrapCause, stIdx, sqIdxB, 6))
-      out.trapTval  := pickLoad.?(readUIntSeq(lqTrapTval, ldIdx, lqIdxB, 64), readUIntSeq(sqTrapTval, stIdx, sqIdxB, 64))
-      out.trapGaddr := pickLoad.?(readUIntSeq(lqTrapGaddr, ldIdx, lqIdxB, 64), readUIntSeq(sqTrapGaddr, stIdx, sqIdxB, 64))
-      out.memValid  := pickLoad.?(!ldTrap, !stTrap)
+      out.trapTval     := pickLoad.?(readUIntSeq(lqTrapTval, ldIdx, lqIdxB, 64), readUIntSeq(sqTrapTval, stIdx, sqIdxB, 64))
+      out.trapGaddr    := pickLoad.?(readUIntSeq(lqTrapGaddr, ldIdx, lqIdxB, 64), readUIntSeq(sqTrapGaddr, stIdx, sqIdxB, 64))
+      out.trapImplicit := pickLoad.?(readBoolSeq(lqTrapImplicit, ldIdx, lqIdxB), readBoolSeq(sqTrapImplicit, stIdx, sqIdxB))
+      out.memValid     := pickLoad.?(!ldTrap, !stTrap)
       out.memWrite  := !pickLoad
       out.memAddr   := pickLoad.?(ldAddr, stAddr)
       out.memMask   := sizeMask8(pickLoad.?(readUIntSeq(lqSize, ldIdx, lqIdxB, 2), readUIntSeq(sqSize, stIdx, sqIdxB, 2)))
@@ -1059,7 +1064,8 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
               DitDahA3Op.CauseLoadAddrMisaligned.U(6),
               effCause
             )
-            lqTrapGaddr(e) := io.agu(p).misaligned.?(0.U(64), io.agu(p).trapGaddr)
+            lqTrapGaddr(e)    := io.agu(p).misaligned.?(0.U(64), io.agu(p).trapGaddr)
+            lqTrapImplicit(e) := !io.agu(p).misaligned & io.agu(p).trapImplicit
           }
         }
 
@@ -1082,8 +1088,9 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
         lqDone(e)      := true.B
         lqValue(e)     := memRespLdVal
         lqTrap(e)      := io.memResp.bits.busError
-        lqTrapCause(e) := DitDahA3Op.CauseLoadAccessFault.U(6)
-        lqTrapGaddr(e) := 0.U(64)
+        lqTrapCause(e)    := DitDahA3Op.CauseLoadAccessFault.U(6)
+        lqTrapGaddr(e)    := 0.U(64)
+        lqTrapImplicit(e) := false.B
       }.otherwise {
         when(resp1HitE & lqLive(e) & lqIssued(e) & !lqDone(e) & !lqKilled(e)) {
           when(io.memResp1.bits.miss) {
@@ -1177,7 +1184,8 @@ object DitDahA3Lsq extends Generator[DitDahA3Parameter, DitDahA3UnitLayers, DitD
               DitDahA3Op.CauseStoreAddrMisaligned.U(6),
               effCause
             )
-            sqTrapGaddr(s) := io.agu(p).misaligned.?(0.U(64), io.agu(p).trapGaddr)
+            sqTrapGaddr(s)    := io.agu(p).misaligned.?(0.U(64), io.agu(p).trapGaddr)
+            sqTrapImplicit(s) := !io.agu(p).misaligned & io.agu(p).trapImplicit
           }
         }
 

@@ -53,8 +53,8 @@ object DitDahA3FpuBlackBox
       FLEN = if parameter.enableD then 64 else if parameter.enableF then 32 else 0,
       ZFA = if parameter.enableZfa then 1 else 0,
       ZFHMIN = if parameter.enableZfhmin then 1 else 0,
-      ZFH = 0,
-      ZFBFMIN = 0
+      ZFH = if parameter.enableZfh then 1 else 0,
+      ZFBFMIN = if parameter.enableZfbfmin then 1 else 0
     )
 
 class FpuPipeReq(robPtrBits: Int, pdstBits: Int) extends Bundle:
@@ -166,6 +166,7 @@ object DitDahA3Fpu
       DitDahA3Formal.safety(parameter):
         DitDahA3Formal.assertActive(!(io.flush & io.resp.valid), "fpu_flush_suppresses_resp")
         DitDahA3Formal.assertActive(!(!inflight & io.resp.valid), "fpu_no_spurious_resp")
+        DitDahA3Formal.assertActive(!(io.busy & io.req.ready), "fpu_no_accept_when_busy")
       DitDahA3Formal.cover(parameter):
         DitDahA3Formal.coverActive(doAccept, "cov_fpu_accept")
         DitDahA3Formal.coverActive(doResp, "cov_fpu_resp")

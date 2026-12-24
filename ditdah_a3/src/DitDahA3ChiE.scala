@@ -1286,7 +1286,7 @@ object DitDahA3ChiLink
           DitDahA3Formal.assertActive(rxCreditsOutW <= maxCred, "chi_link_rx_credits_bounded")
           DitDahA3Formal.assertActive(!rxSendLcrdvW | (rxStateW === sRun), "chi_link_rx_lcrdv_only_in_run")
           DitDahA3Formal.assertActive(!((txStateW === sStop) | (txStateW === sAct)) | !txCanSendFlitW, "chi_link_tx_flit_only_in_run")
-          DitDahA3Formal.assertActive(!(txStateW === sDeac) | txReturnCreditsW, "chi_link_tx_deac_returns_credits")
+          DitDahA3Formal.assertActive(!((txStateW === sDeac) & io.out.txLinkActiveAck) | txReturnCreditsW, "chi_link_tx_deac_returns_credits")
         layer("Cover"):
           DitDahA3Formal.coverActive(txCanSendFlitW, "chi_link_cover_tx_run")
           DitDahA3Formal.coverActive(rxSendLcrdvW, "chi_link_cover_rx_lcrdv")

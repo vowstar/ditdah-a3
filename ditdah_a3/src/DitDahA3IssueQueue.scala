@@ -95,7 +95,7 @@ private[a3] class SlimIqPayload(parameter: DitDahA3Parameter, kind: String) exte
   private val s2Bits  = if hasFpS2 then math.max(pb, fpb) else pb
   private val pcRange = DitDahA3IssueQueueImpl.pcBounds(parameter)
   private val pcW     = pcRange._2 - pcRange._1 + 1
-  private val hasBm   = parameter.enableBitManip || parameter.enableZicond
+  private val hasBm   = parameter.enableBitManip || parameter.enableZicond || parameter.enableZbc
 
   val robPtr       = Aligned(UInt(rpb))
   val pc           = Option.when(isFull || isAlu || isBr)(Aligned(UInt(if isFull then 64 else pcW)))
