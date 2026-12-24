@@ -13,7 +13,7 @@ The [release workflow](../.github/workflows/release.yml) builds seven determinis
 | `edge-ai` | `DitDahA3Cluster` | 4 | 4-core `RVA23S64` + `RVV 1.0` (`VLEN=512`, `DLEN=256`, FP16/BF16), 256 KiB L2, 512 KiB L3, CHI-E Crossbar, AXI5, DMA |
 | `noc-cluster` | `DitDahA3Cluster` | 4 | 4-core `RVA23S64` + `RVV 1.0` (`VLEN=256`), 256 KiB L2, CHI-E Crossbar (`ExposeRnf`) + `CHI-SYSCO` for external NoC |
 | `accel-host` | `DitDahA3Cluster` | 4 | 4-core `RVA23S64` + `RVV 1.0` (`VLEN=256`), 256 KiB L2, 512 KiB L3, CHI-E Crossbar (`ExposeCoherentPeer`), AXI5, DMA |
-| `full` | `DitDahA3Cluster` | 8 | 8-core `RVA23S64` + `RVV 1.0` (`VLEN=256`, FP16/BF16), 64 KiB L1I, 256 KiB L2, 1 MiB L3, CHI-E Ring, SYSCO, AXI5, DMA, PLIC |
+| `full` | `DitDahA3Cluster` | 16 | 16-core `RVA23S64` + `RVV 1.0` (`VLEN=256`, FP16/BF16), 64 KiB L1I, 256 KiB L2, 1 MiB L3, CHI-E Ring, SYSCO, AXI5, DMA, PLIC |
 
 ## Archive Contents and Memory Contract
 

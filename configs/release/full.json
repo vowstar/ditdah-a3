@@ -2,10 +2,10 @@
   "preset": "full",
   "top": "DitDahA3Cluster",
   "expectRva23": true,
-  "description": "8-core 4-wide OoO RVA23S64 + Sv48 CHI-E Ring cluster, RVV 256/256, FP16/BF16, 256 KiB L2, 1 MiB L3, SYSCO, AXI5, DMA, PLIC",
+  "description": "16-core 4-wide OoO RVA23S64 + Sv48 CHI-E Ring cluster, RVV 256/256, FP16/BF16, 256 KiB L2, 1 MiB L3, SYSCO, AXI5, DMA, PLIC",
   "parameters": {
     "resetVector": "4096",
-    "hartCount": 8,
+    "hartCount": 16,
     "fetchWidth": 4,
     "decodeWidth": 4,
     "renameWidth": 4,

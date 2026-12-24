@@ -2228,7 +2228,7 @@ def main() -> int:
                 run_neg=False,
             )
         )
-        # 8-core CHI-E Ring VLEN=256 AXI5 smoke matching full preset
+        # 8-core CHI-E Ring VLEN=256 AXI5 smoke
         suites.append(
             run_suite_for_harts(
                 build_root,
