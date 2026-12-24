@@ -239,7 +239,7 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     val normalLegal = (isUnitNormal | isFof | isStrided) & !vill & !mew & emulEncLegal &
       segCountOk & vdAligned & vdNoWrap & maskNoOverlap
     val indexedLegal = isIndexed & !vill & !mew & emulEncLegal &
-      segCountOk & vdAligned & vs2Aligned & vdNoWrap & maskNoOverlap & (vm | (vs2 =/= 0.U(5))) & idxOverlapLegal
+      segCountOk & vdAligned & vs2Aligned & vdNoWrap & maskNoOverlap & idxOverlapLegal
     val legal = isLsuOp & (wholeLegal | maskLegal | normalLegal | indexedLegal)
 
     val req = Wire(new VectorLsuReq(parameter))

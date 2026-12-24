@@ -851,13 +851,9 @@ object DitDahA3VectorTop extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     val vdAlWFp = regGroupAligned(cVd, d0WideLmulFp)
     val vs2AlWFp = regGroupAligned(cVs2, d0WideLmulFp)
 
-    // Aligned wide groups cover two narrow groups, or one register for fractional LMUL.
-    val mixedVs = (cVs1 === cVs2) | (lmulGe1 & (vs1_6 === vs2End6))
-    val vs1InVs2 = (vs1_6 >= vs2_6) & (vs1_6 < vs2End6)
+    // Source-dest overlap rules (RVV 1.0 Section 5.2); read-only sources may freely overlap.
     val vs1HighVd = lmulGe1 & (vs1_6 === vdEnd6)
     val vs2HighVd = lmulGe1 & (vs2_6 === vdEnd6)
-    val maskVs1 = !cVm & (cVs1 === 0.U(5))
-    val maskVs2 = !cVm & (cVs2 === 0.U(5))
     val intLegal = balancedAnd(Seq(
       d0IntValid, !cOldVill, d0VstartZero,
       !(intWidReg | intNarReg) | d0WideEmulOk,
@@ -865,8 +861,6 @@ object DitDahA3VectorTop extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
       intMaskDestReg | intWidReg.?(vdAlW, vdAlL),
       !intNeedsVs2Reg | (intWideVs2Reg | intNarReg).?(vs2AlW, (intExtShiftReg =/= 0.U(2)).?(true.B, vs2AlL)),
       !intNeedsVs1Reg | vs1AlL,
-      !(intNeedsVs1Reg & maskVs1), !(intNeedsVs2Reg & maskVs2),
-      !((intWideVs2Reg | intNarReg) & intNeedsVs1Reg & mixedVs),
       cVm | intMaskDestReg | (cVd =/= 0.U(5)),
       !(intWidReg & !intWideVs2Reg & intNeedsVs2Reg & (cVs2 === cVd)),
       !(intWidReg & intNeedsVs1Reg & (cVs1 === cVd)),
@@ -886,8 +880,6 @@ object DitDahA3VectorTop extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
       fpIsRed | fpIsMvFS | fpIsMvSF | fpWrMaskReg | fpWidReg.?(vdAlWFp, vdAlL),
       !fpRdVs2Reg | fpIsMvFS | (fpWideVs2Reg | fpNarReg).?(vs2AlWFp, vs2AlL),
       !fpRdVs1Reg | fpIsRed | vs1AlL,
-      !(fpRdVs1Reg & maskVs1), !(fpRdVs2Reg & maskVs2),
-      !(fpWideVs2Reg & fpRdVs1Reg & mixedVs), !(fpWidenRedReg & vs1InVs2),
       !(fpWidReg & fpRdVdReg & (vs2HighVd | (fpRdVs1Reg & vs1HighVd))),
       !(!cVm & !fpWrMaskReg & !fpIsRed & (cVd === 0.U(5))),
       !(fpIsSl1U & (cVd === cVs2)),
@@ -903,10 +895,6 @@ object DitDahA3VectorTop extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     val vs2InVd = (vs2_6 >= vd6) & (vs2_6 < vdEnd6)
     val vs1InVd = (vs1_6 >= vd6) & (vs1_6 < vdEnd6)
     val vdVs1E16Ov = (vd6 < vs1E16End6) & (vs1_6 < vdEnd6)
-    val indexDataOverlap = (vs2_6 < vs1E16End6) & (vs1_6 < vs2End6)
-    val dataMaskOk = maskDestOk & !maskVs2
-    val gatherMaskOk = dataMaskOk & !maskVs1
-    val redSourcesOk = vs2AlL & !maskVs1 & !maskVs2
     val permCatOk = muxTreeBool(d0PermCat, Seq(
       cVm,
       true.B,
@@ -916,14 +904,13 @@ object DitDahA3VectorTop extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
       cVm & !cVd.asBits.bit(0) & !cVs2.asBits.bit(0),
       cVm & (cVd.asBits.bits(1, 0) === 0.B(2)) & (cVs2.asBits.bits(1, 0) === 0.B(2)),
       cVm & (cVd.asBits.bits(2, 0) === 0.B(3)) & (cVs2.asBits.bits(2, 0) === 0.B(3)),
-      vdAlL & vs2AlL & (cVd =/= cVs2) & dataMaskOk,
-      vdAlL & vs2AlL & dataMaskOk,
-      vdAlL & vs2AlL & vs1AlL & (cVd =/= cVs2) & (cVd =/= cVs1) & gatherMaskOk,
-      d0Emul16Ok & vdAlL & vs2AlL & regGroupAligned(cVs1, d0Emul16U3) & (cVd =/= cVs2) & !vdVs1E16Ov &
-        ((cSew === 1.U(2)) | !indexDataOverlap) & gatherMaskOk,
-      cVm & vdAlL & vs2AlL & (cVd =/= cVs2) & !vs1InVd & !vs1InVs2,
-      redSourcesOk,
-      (cSew < 3.U(2)) & redSourcesOk & !vs1InVs2,
+      vdAlL & vs2AlL & (cVd =/= cVs2) & maskDestOk,
+      vdAlL & vs2AlL & maskDestOk,
+      vdAlL & vs2AlL & vs1AlL & (cVd =/= cVs2) & (cVd =/= cVs1) & maskDestOk,
+      d0Emul16Ok & vdAlL & vs2AlL & regGroupAligned(cVs1, d0Emul16U3) & (cVd =/= cVs2) & !vdVs1E16Ov & maskDestOk,
+      cVm & vdAlL & vs2AlL & (cVd =/= cVs2) & !vs1InVd,
+      vs2AlL,
+      (cSew < 3.U(2)) & vs2AlL,
       false.B
     ))
     val permLegal = d0PermMatched & !cOldVill & d0VstartZero & permCatOk
@@ -949,7 +936,7 @@ object DitDahA3VectorTop extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
       (cVd.asBits & (0.B(2) ## lsuNfReg.asBits)).asUInt === 0.U(5)))
     val maskMemLegal = balancedAnd(Seq(lsuMaskMemReg, !cOldVill, !lsuMew, lsuNfReg === 0.U(3), cVm, d0LsuEncEew === 0.U(2)))
     val normalLegal = (d0LsuIsUnitNorm | lsuFofReg | lsuStrideS2Reg) & lsuCommonOk
-    val indexedLegal = balancedAnd(Seq(d0LsuIsIndexed, lsuCommonOk, !maskVs2, regGroupAligned2(cVs2, d0LsuEmulEncLog2), idxOvLegal))
+    val indexedLegal = balancedAnd(Seq(d0LsuIsIndexed, lsuCommonOk, regGroupAligned2(cVs2, d0LsuEmulEncLog2), idxOvLegal))
     val lsuLegal = d0LsuIsOp & balancedOr(Seq(wholeLegal, maskMemLegal, normalLegal, indexedLegal))
 
     val idxEmulLt1Ov = d0LsuIsOp & d0LsuIsIndexed & !lsuIsStoreReg & (cSew > d0LsuEncEew) & idxOverlaps & !d0LsuEmulEncGe1

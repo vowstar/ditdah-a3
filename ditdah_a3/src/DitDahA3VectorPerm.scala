@@ -229,59 +229,54 @@ object VectorPermOp:
       }
     }
 
-    val dataMaskOk = maskDestOk & (vm | (vs2 =/= 0.U(5)))
-
     // 6. Integer slides (6)
     when((isOpiVx | isOpiVi) & (f6 === 0x0e.B(6))) {
       matched := true.B; op := isOpiVx.?(VslideupVx.U(6), VslideupVi.U(6))
-      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & dataMaskOk
+      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & maskDestOk
     }
     when((isOpiVx | isOpiVi) & (f6 === 0x0f.B(6))) {
       matched := true.B; op := isOpiVx.?(VslidedownVx.U(6), VslidedownVi.U(6))
-      legal := baseOk & vdAlign & vs2Align & dataMaskOk
+      legal := baseOk & vdAlign & vs2Align & maskDestOk
     }
     when(isOpmVx & (f6 === 0x0e.B(6))) {
       matched := true.B; op := Vslide1upVx.U(6)
-      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & dataMaskOk
+      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & maskDestOk
     }
     when(isOpmVx & (f6 === 0x0f.B(6))) {
       matched := true.B; op := Vslide1downVx.U(6)
-      legal := baseOk & vdAlign & vs2Align & dataMaskOk
+      legal := baseOk & vdAlign & vs2Align & maskDestOk
     }
 
     // 7. Gather & compress (5)
-    val gatherMaskOk = dataMaskOk & (vm | (vs1 =/= 0.U(5)))
     when(isOpiVv & (f6 === 0x0c.B(6))) {
       matched := true.B; op := VrgatherVv.U(6)
-      legal := baseOk & vdAlign & vs2Align & vs1Align & (vd =/= vs2) & (vd =/= vs1) & gatherMaskOk
+      legal := baseOk & vdAlign & vs2Align & vs1Align & (vd =/= vs2) & (vd =/= vs1) & maskDestOk
     }
     when((isOpiVx | isOpiVi) & (f6 === 0x0c.B(6))) {
       matched := true.B; op := isOpiVx.?(VrgatherVx.U(6), VrgatherVi.U(6))
-      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & dataMaskOk
+      legal := baseOk & vdAlign & vs2Align & (vd =/= vs2) & maskDestOk
     }
     when(isOpiVv & (f6 === 0x0e.B(6))) {
       matched := true.B; op := Vrgatherei16Vv.U(6)
       legal := baseOk & emul16Ok & vdAlign & vs2Align & regAligned(vs1, emul16U3) &
-        (vd =/= vs2) & !groupsOverlap(vd, lmul, vs1, emul16U3) & gatherMaskOk &
-        ((sew === 1.U(2)) | !groupsOverlap(vs2, lmul, vs1, emul16U3))
+        (vd =/= vs2) & !groupsOverlap(vd, lmul, vs1, emul16U3) & maskDestOk
     }
     when(isOpmVv & (f6 === 0x17.B(6))) {
       matched := true.B; op := VcompressVm.U(6)
-      legal := baseOk & vm & vdAlign & vs2Align & (vd =/= vs2) & !regInGroup(vs1, vd, lmul) & !regInGroup(vs1, vs2, lmul)
+      legal := baseOk & vm & vdAlign & vs2Align & (vd =/= vs2) & !regInGroup(vs1, vd, lmul)
     }
 
     // 8. Integer reductions (10)
-    val redSourcesOk = vs2Align & (vm | ((vs1 =/= 0.U(5)) & (vs2 =/= 0.U(5))))
     when(isOpmVv & (f6.asUInt <= 0x07.U(6))) {
       matched := true.B
       op := (Vredsum.U(6) + f6.asUInt).asBits.bits(5, 0).asUInt
-      legal := baseOk & redSourcesOk
+      legal := baseOk & vs2Align
     }
     when(isOpiVv & ((f6 === 0x30.B(6)) | (f6 === 0x31.B(6)))) {
       matched := true.B
       op := (f6 === 0x30.B(6)).?(Vwredsumu.U(6), Vwredsum.U(6))
       widening := true.B
-      legal := baseOk & (sew < 3.U(2)) & redSourcesOk & !regInGroup(vs1, vs2, lmul)
+      legal := baseOk & (sew < 3.U(2)) & vs2Align
     }
 
     DecodeResult(matched, legal, op, widening, ordered, !vm, isFpRed)

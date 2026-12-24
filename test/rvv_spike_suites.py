@@ -2044,6 +2044,182 @@ vs_gstage_entry:
     return assemble_rvv(asm)
 
 
+def build_rvv_src_overlap() -> bytes:
+    """Legal RVV 1.0 source-source overlap (.wv int/FP, wred, vrgatherei16, vcompress, v0-as-src) vs Spike."""
+    w_vnsrl_lo = _opv(0x2C, 1, 16, 16, 0, 2)      # vnsrl.wv v2, v16, v16
+    w_vnclip_hi = _opv(0x2F, 1, 16, 18, 0, 2)     # vnclip.wv v2, v16, v18
+    w_vnclipu_lo = _opv(0x2E, 1, 16, 16, 0, 4)    # vnclipu.wv v4, v16, v16
+    w_vnsra_hi = _opv(0x2D, 1, 16, 18, 0, 6)      # vnsra.wv v6, v16, v18
+    w_vnsrl_self = _opv(0x2C, 1, 16, 16, 0, 16)   # vnsrl.wv v16, v16, v16 (legal vd==vs2==vs1)
+    w_vnsrl_bad = _opv(0x2C, 1, 16, 16, 0, 18)    # vnsrl.wv v18, v16, v16 (illegal vd in hi vs2)
+    w_vwadd_lo = _opv(0x35, 1, 16, 16, 2, 4)      # vwadd.wv v4, v16, v16
+    w_vwsub_hi = _opv(0x37, 1, 16, 18, 2, 4)      # vwsub.wv v4, v16, v18
+    w_vfwadd_lo = _opv(0x34, 1, 16, 16, 1, 4)     # vfwadd.wv v4, v16, v16
+    w_vfwsub_hi = _opv(0x36, 1, 16, 18, 1, 4)     # vfwsub.wv v4, v16, v18
+    w_vfwredo_lo = _opv(0x33, 1, 16, 16, 1, 2)    # vfwredosum.vs v2, v16, v16
+    w_vfwredu_hi = _opv(0x31, 1, 16, 17, 1, 2)    # vfwredusum.vs v2, v16, v17
+    w_vrg16_e64_0 = _opv(0x0E, 1, 24, 24, 0, 8)   # vrgatherei16.vv v8, v24, v24 (e64/m8)
+    w_vrg16_e64_2 = _opv(0x0E, 1, 24, 26, 0, 8)   # vrgatherei16.vv v8, v24, v26 (e64/m8)
+    w_vrg16_e32 = _opv(0x0E, 1, 16, 16, 0, 8)     # vrgatherei16.vv v8, v16, v16 (e32/m4)
+    w_vrg16_e8 = _opv(0x0E, 1, 16, 16, 0, 4)      # vrgatherei16.vv v4, v16, v16 (e8/m2)
+    w_vcomp_lo = _opv(0x17, 1, 16, 16, 2, 4)      # vcompress.vm v4, v16, v16
+    w_vcomp_hi = _opv(0x17, 1, 16, 17, 2, 4)      # vcompress.vm v4, v16, v17
+    w_vwred_lo = _opv(0x31, 1, 16, 16, 0, 2)      # vwredsum.vs v2, v16, v16
+    w_vwredu_hi = _opv(0x30, 1, 16, 17, 0, 2)     # vwredsumu.vs v2, v16, v17
+    w_vadd_v0_s2 = _opv(0x00, 0, 0, 2, 0, 4)      # vadd.vv v4, v0, v2, v0.t
+    w_vadd_v0_s1 = _opv(0x00, 0, 2, 0, 0, 6)      # vadd.vv v6, v2, v0, v0.t
+    w_vfadd_v0 = _opv(0x00, 0, 0, 2, 1, 8)        # vfadd.vv v8, v0, v2, v0.t
+    w_vrg_v0 = _opv(0x0C, 0, 0, 2, 0, 10)         # vrgather.vv v10, v0, v2, v0.t
+    w_vred_v0 = _opv(0x00, 0, 0, 2, 2, 12)        # vredsum.vs v12, v0, v2, v0.t
+    w_vlux_v0 = _vlsu(False, 1, 0, 1, 0, 0, 8, 6, 14)  # vluxei32.v v14, (s0), v0, v0.t
+
+    asm = PROLOGUE + f"""\
+  li s0, 0x80010000
+  li s1, 0
+  li s2, 0
+  la t0, ill_handler
+  csrw mtvec, t0
+
+  # 1. Int narrowing/widening .wv with vs1 overlapping low/high half of vs2 (e16/m2 -> wide e32/m4).
+  vsetivli x0, 16, e32, m4, ta, ma
+  vid.v v16
+  li t0, 0x10003
+  vmul.vx v16, v16, t0
+  li t0, 0x70005
+  vadd.vx v16, v16, t0
+  vsetivli x0, 16, e16, m2, ta, ma
+  {w_vnsrl_lo}
+  vse16.v v2, (s0); ld a0, 0(s0); ld a1, 8(s0); ld a2, 16(s0); ld a3, 24(s0)
+  {w_vnclip_hi}
+  csrr t1, vxsat
+  vse16.v v2, (s0); ld a4, 0(s0); ld a5, 8(s0); ld a6, 16(s0); ld a7, 24(s0)
+  {w_vnclipu_lo}
+  vse16.v v4, (s0); ld t2, 0(s0); ld t3, 16(s0)
+  {w_vnsra_hi}
+  vse16.v v6, (s0); ld t4, 0(s0); ld t5, 16(s0)
+  {w_vwadd_lo}
+  vsetivli x0, 16, e32, m4, ta, ma
+  vse32.v v4, (s0); ld a0, 0(s0); ld a1, 16(s0); ld a2, 32(s0); ld a3, 48(s0)
+  vsetivli x0, 16, e16, m2, ta, ma
+  {w_vwsub_hi}
+  vsetivli x0, 16, e32, m4, ta, ma
+  vse32.v v4, (s0); ld a4, 0(s0); ld a5, 16(s0); ld a6, 32(s0); ld a7, 48(s0)
+  # Legal narrowing vd==vs2==vs1 and negative control illegal vd in hi vs2:
+  vsetivli x0, 16, e16, m2, ta, ma
+  {w_vnsrl_self}
+  vse16.v v16, (s0); ld t2, 0(s0); ld t3, 16(s0)
+  {w_vnsrl_bad}         # MUST trap illegal (cause=2), s1 becomes 1
+  mv s3, s1
+
+  # 2. FP widening .wv & FP widening reduction with vs1 overlapping vs2 (e32/m2 -> wide e64/m4).
+  vsetivli x0, 8, e32, m2, ta, ma
+  li t0, 0x3fc00000              # 1.5f
+  vsetivli x0, 8, e64, m4, ta, ma
+  li t1, 0x3ff4000000000000      # 1.25d
+  vmv.v.x v16, t1
+  # Overwrite lower 32 bits of v16..v17 with finite floats while keeping v16..v19 valid doubles
+  li t1, 0x400800003f800000      # double ~3.0000005, low/hi f32 = 1.0f, 2.125f
+  vmv.v.x v16, t1
+  li t1, 0x4014000040000000      # double ~5.0, low/hi f32 = 2.0f, 2.3125f
+  vsetivli x0, 4, e64, m2, ta, ma
+  vmv.v.x v18, t1
+  vsetivli x0, 8, e32, m2, ta, ma
+  {w_vfwadd_lo}
+  vsetivli x0, 8, e64, m4, ta, ma
+  vse64.v v4, (s0); ld a0, 0(s0); ld a1, 16(s0); ld a2, 32(s0); ld a3, 48(s0)
+  vsetivli x0, 8, e32, m2, ta, ma
+  {w_vfwsub_hi}
+  vsetivli x0, 8, e64, m4, ta, ma
+  vse64.v v4, (s0); ld a4, 0(s0); ld a5, 16(s0); ld a6, 32(s0); ld a7, 48(s0)
+  vsetivli x0, 8, e32, m2, ta, ma
+  {w_vfwredo_lo}
+  vsetivli x0, 2, e64, m1, ta, ma
+  vse64.v v2, (s0); ld t2, 0(s0)
+  vsetivli x0, 8, e32, m2, ta, ma
+  {w_vfwredu_hi}
+  vsetivli x0, 2, e64, m1, ta, ma
+  vse64.v v2, (s0); ld t3, 0(s0)
+
+  # 3. vrgatherei16.vv with index vs1 overlapping data vs2 at e64/m8, e32/m4, e8/m2.
+  vsetivli x0, 16, e64, m8, ta, ma
+  vid.v v24
+  li t0, 3
+  vadd.vx v24, v24, t0           # small non-zero indices in low 16b of v24..v31
+  {w_vrg16_e64_0}
+  vse64.v v8, (s0); ld a0, 0(s0); ld a1, 32(s0); ld a2, 64(s0); ld a3, 96(s0)
+  {w_vrg16_e64_2}
+  vse64.v v8, (s0); ld a4, 0(s0); ld a5, 32(s0); ld a6, 64(s0); ld a7, 96(s0)
+  vsetivli x0, 16, e32, m4, ta, ma
+  vid.v v16
+  {w_vrg16_e32}
+  vse32.v v8, (s0); ld t2, 0(s0); ld t3, 32(s0)
+  li t0, 32
+  vsetvli x0, t0, e8, m2, ta, ma
+  vid.v v16
+  {w_vrg16_e8}
+  vse8.v v4, (s0); ld t4, 0(s0); ld t5, 16(s0)
+
+  # 4. vcompress.vm and vwredsum[u].vs with vs1 inside vs2 (e32/m2).
+  vsetivli x0, 8, e32, m2, ta, ma
+  vid.v v16
+  vadd.vi v16, v16, 5
+  vmv.v.i v4, 0
+  {w_vcomp_lo}
+  vse32.v v4, (s0); ld a0, 0(s0); ld a1, 16(s0)
+  vmv.v.i v4, 0
+  {w_vcomp_hi}
+  vse32.v v4, (s0); ld a2, 0(s0); ld a3, 16(s0)
+  {w_vwred_lo}
+  vsetivli x0, 2, e64, m1, ta, ma
+  vse64.v v2, (s0); ld a4, 0(s0)
+  vsetivli x0, 8, e32, m2, ta, ma
+  {w_vwredu_hi}
+  vsetivli x0, 2, e64, m1, ta, ma
+  vse64.v v2, (s0); ld a5, 0(s0)
+
+  # 5. Masked ops (v0.t) reading v0 as vs1/vs2/index (e32/m1).
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 0x00000004              # byte offset 4 & low mask bits 0b0100
+  vmv.v.x v0, t0
+  li t0, 0x3f800000              # 1.0f
+  vmv.v.x v2, t0
+  vmv.v.i v4, 1
+  vmv.v.i v6, 2
+  vmv.v.i v8, 3
+  vmv.v.i v10, 4
+  vmv.v.i v12, 5
+  vmv.v.i v14, 6
+  {w_vadd_v0_s2}
+  {w_vadd_v0_s1}
+  {w_vfadd_v0}
+  {w_vrg_v0}
+  {w_vred_v0}
+  {w_vlux_v0}
+  vse32.v v4, (s0); ld a0, 0(s0); ld a1, 8(s0)
+  vse32.v v6, (s0); ld a2, 0(s0); ld a3, 8(s0)
+  vse32.v v8, (s0); ld a4, 0(s0); ld a5, 8(s0)
+  vse32.v v10, (s0); ld a6, 0(s0); ld a7, 8(s0)
+  vse32.v v12, (s0); ld t2, 0(s0)
+  vse32.v v14, (s0); ld t3, 0(s0); ld t4, 8(s0)
+  mv s4, s1                      # expect still 1 (only w_vnsrl_bad trapped)
+
+  la t0, halt
+  csrw mtvec, t0
+  ecall
+
+.balign 4
+ill_handler:
+  csrr t0, mcause
+  mv s2, t0
+  addi s1, s1, 1
+  csrr t0, mepc
+  addi t0, t0, 4
+  csrw mepc, t0
+  mret
+"""
+    return assemble_rvv(asm)
+
+
 RVV_SPIKE_SUITES = [
     ("spike_rvv_int_zvbb_perm", build_rvv_int_zvbb_perm, 11),
     ("spike_rvv_fp_zvfh_zvfbfmin", build_rvv_fp_zvfh_zvfbfmin, 11),
@@ -2053,4 +2229,5 @@ RVV_SPIKE_SUITES = [
     ("spike_rvv_gather16_seg_lsu", build_rvv_gather16_seg_lsu, 11),
     ("spike_rvv_illegal_decode_matrix", build_rvv_illegal_decode_matrix, 11),
     ("spike_rvv_h_gstage_vstart", build_rvv_h_gstage_vstart, 3),
+    ("spike_rvv_src_overlap", build_rvv_src_overlap, 11),
 ]
