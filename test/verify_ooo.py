@@ -919,8 +919,9 @@ def main() -> int:
         subprocess.run(
             [
                 "verilator", "--cc", "--exe", "--build", "-j", os.environ.get("VERILATOR_JOBS", "4"),
+                "--output-groups", "16",
                 "--top-module", "DitDahA3Tb",
-                "-O1", "-CFLAGS", "-O1",
+                "-O1", "-CFLAGS", "-O1", "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0",
                 "-Wno-WIDTH", "-Wno-UNUSED", "-Wno-UNOPTFLAT", "-Wno-DECLFILENAME",
                 *waiver,
                 "-I" + str(rtl_dir / "dv"),

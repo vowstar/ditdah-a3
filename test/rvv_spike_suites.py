@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 # SPDX-License-Identifier: MIT
-"""RVV 1.0 + Zvfh + Zvfbfmin + Zvbb + Zvkt + Zcmop Spike tandem test builders."""
+"""RVV 1.0 + Zvfh + Zvfbfmin + Zvfbfwma + Zvbb + Zvkt + Zcmop Spike tandem test builders."""
 
 from __future__ import annotations
 
@@ -9,7 +9,46 @@ import tempfile
 from pathlib import Path
 
 BASE_ADDR = 0x80000000
-GCC_MARCH = "rv64gcvh_zba_zbb_zbs_zicond_zcb_zcmop_zfa_zfhmin_zvfh_zvfbfmin_zvbb_zvkt"
+GCC_MARCH = "rv64gcvh_zba_zbb_zbs_zicond_zcb_zcmop_zfa_zfhmin_zvfh_zvfbfmin_zvfbfwma_zvbb_zvkt"
+
+
+def _opv(funct6: int, vm: int, vs2: int, vs1: int, funct3: int, vd: int) -> str:
+    word = (
+        ((funct6 & 0x3F) << 26)
+        | ((vm & 1) << 25)
+        | ((vs2 & 0x1F) << 20)
+        | ((vs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | ((vd & 0x1F) << 7)
+        | 0x57
+    )
+    return f".word 0x{word:08x}"
+
+
+def _vlsu(
+    is_store: bool,
+    nf_fields: int,
+    mew: int,
+    mop: int,
+    vm: int,
+    rs2_or_vs2: int,
+    rs1: int,
+    width_f3: int,
+    vd_or_vs3: int,
+) -> str:
+    opcode = 0x27 if is_store else 0x07
+    word = (
+        (((nf_fields - 1) & 0x7) << 29)
+        | ((mew & 1) << 28)
+        | ((mop & 0x3) << 26)
+        | ((vm & 1) << 25)
+        | ((rs2_or_vs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((width_f3 & 0x7) << 12)
+        | ((vd_or_vs3 & 0x1F) << 7)
+        | opcode
+    )
+    return f".word 0x{word:08x}"
 
 
 def assemble_rvv(asm_src: str) -> bytes:
@@ -57,6 +96,9 @@ start:
   csrw mtvec, t3
   li t0, 0x2200
   csrs mstatus, t0
+  li t0, 0xfe
+  slli t0, t0, 56
+  csrw 0x30c, t0
 """
 
 
@@ -737,8 +779,1278 @@ s_entry:
     return assemble_rvv(asm)
 
 
+def build_rvv_sew_lmul_fixed_point() -> bytes:
+    """Full SEW x LMUL matrix, ta/tu/ma/mu policies, carry/borrow, saturating, averaging, fixed-point."""
+    lines = [PROLOGUE, "  li s0, 0x80010000\n"]
+
+    # 1. All 22 legal (SEW, LMUL) pairs at VLEN=128, ELEN=64 with VLMAX & partial vl checks.
+    legal_pairs = [
+        (8, "mf8", 2, 1, "e8"),
+        (8, "mf4", 4, 3, "e8"),
+        (8, "mf2", 8, 5, "e8"),
+        (8, "m1", 16, 11, "e8"),
+        (8, "m2", 32, 23, "e8"),
+        (8, "m4", 64, 45, "e8"),
+        (8, "m8", 128, 97, "e8"),
+        (16, "mf4", 2, 1, "e16"),
+        (16, "mf2", 4, 3, "e16"),
+        (16, "m1", 8, 5, "e16"),
+        (16, "m2", 16, 11, "e16"),
+        (16, "m4", 32, 21, "e16"),
+        (16, "m8", 64, 43, "e16"),
+        (32, "mf2", 2, 1, "e32"),
+        (32, "m1", 4, 3, "e32"),
+        (32, "m2", 8, 5, "e32"),
+        (32, "m4", 16, 11, "e32"),
+        (32, "m8", 32, 21, "e32"),
+        (64, "m1", 2, 1, "e64"),
+        (64, "m2", 4, 3, "e64"),
+        (64, "m4", 8, 5, "e64"),
+        (64, "m8", 16, 11, "e64"),
+    ]
+    for sew, lmul, vlmax, partial, e_tok in legal_pairs:
+        nbytes = (vlmax * sew) // 8
+        last_off = max(0, nbytes - 8)
+        lines.append(
+            f"""\
+  vsetvli a0, x0, {e_tok}, {lmul}, ta, ma
+  csrr a1, vtype
+  vid.v v8
+  vadd.vi v16, v8, 5
+  vsub.vv v24, v16, v8
+  vse{sew}.v v16, (s0)
+  ld a2, 0(s0)
+  ld a3, {last_off}(s0)
+  li t0, {partial}
+  vsetvli a4, t0, {e_tok}, {lmul}, tu, mu
+  csrr a5, vtype
+  vadd.vi v8, v16, 3
+  vse{sew}.v v8, (s0)
+  ld a6, 0(s0)
+"""
+        )
+
+    # 2. Explicit ta/tu x ma/mu policy verification across e8/e16/e32/e64 with partial vl & mask v0.
+    lines.append(
+        """\
+  li t0, 0x5555
+  vsetivli x0, 1, e16, m1, ta, ma
+  vmv.s.x v0, t0
+"""
+    )
+    for sew, lmul, vlmax, partial, e_tok in [
+        (8, "m1", 16, 9, "e8"),
+        (16, "m1", 8, 5, "e16"),
+        (32, "m1", 4, 3, "e32"),
+        (32, "m2", 8, 5, "e32"),
+        (64, "m2", 4, 3, "e64"),
+    ]:
+        nbytes = (vlmax * sew) // 8
+        for pol in ("tu, mu", "tu, ma", "ta, mu", "ta, ma"):
+            mid_loads = "  ld a3, 8(s0)\n  ld a4, 16(s0)\n" if nbytes >= 32 else ""
+            lines.append(
+                f"""\
+  vsetvli t0, x0, {e_tok}, {lmul}, ta, ma
+  vid.v v12
+  li t1, 0x5a
+  vmv.v.x v8, t1
+  vadd.vv v8, v8, v12
+  vsetivli t2, {partial}, {e_tok}, {lmul}, {pol}
+  csrr a0, vtype
+  vadd.vi v8, v12, 7, v0.t
+  vsetvli t0, x0, {e_tok}, {lmul}, ta, ma
+  vse{sew}.v v8, (s0)
+  ld a1, 0(s0)
+{mid_loads}  ld a2, {max(0, nbytes - 8)}(s0)
+"""
+            )
+
+    # 3. Carry / borrow matrix: vadc, vmadc (with/without carry-in), vsbc, vmsbc across SEW=8/16/32/64.
+    lines.append(
+        """\
+  # SEW=32 carry/borrow with wrap and borrow boundary values
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 0xffffffff
+  sw t0, 0(s0)
+  li t0, 0x7fffffff
+  sw t0, 4(s0)
+  li t0, 0x00000000
+  sw t0, 8(s0)
+  li t0, 0x80000000
+  sw t0, 12(s0)
+  vle32.v v2, (s0)
+  li t0, 0x00000001
+  sw t0, 16(s0)
+  li t0, 0x00000001
+  sw t0, 20(s0)
+  li t0, 0x00000001
+  sw t0, 24(s0)
+  li t0, 0x80000000
+  sw t0, 28(s0)
+  addi s1, s0, 16
+  vle32.v v3, (s1)
+  li t0, 0x0a                 # carry/borrow mask v0 = 0b1010
+  vmv.s.x v0, t0
+
+  vadc.vvm  v4, v2, v3, v0
+  vadc.vxm  v5, v2, t0, v0
+  vadc.vim  v6, v2, 1, v0
+  vmadc.vvm v7, v2, v3, v0
+  vmadc.vxm v8, v2, t0, v0
+  vmadc.vim v9, v2, 1, v0
+  vmadc.vv  v10, v2, v3
+  vmadc.vx  v11, v2, t0
+  vmadc.vi  v12, v2, 1
+  vsbc.vvm  v13, v2, v3, v0
+  vsbc.vxm  v14, v2, t0, v0
+  vmsbc.vvm v15, v2, v3, v0
+  vmsbc.vxm v16, v2, t0, v0
+  vmsbc.vv  v17, v2, v3
+  vmsbc.vx  v18, v2, t0
+  vse32.v v4, (s0)
+  ld a0, 0(s0)
+  ld a1, 8(s0)
+  vse32.v v5, (s0)
+  ld a2, 0(s0)
+  vse32.v v6, (s0)
+  ld a3, 0(s0)
+  vse32.v v13, (s0)
+  ld a4, 0(s0)
+  ld a5, 8(s0)
+  vse32.v v14, (s0)
+  ld a6, 0(s0)
+  vsm.v v7, (s0)
+  lbu s2, 0(s0)
+  vsm.v v8, (s0)
+  lbu s3, 0(s0)
+  vsm.v v9, (s0)
+  lbu s4, 0(s0)
+  vsm.v v10, (s0)
+  lbu s5, 0(s0)
+  vsm.v v15, (s0)
+  lbu s6, 0(s0)
+  vsm.v v17, (s0)
+  lbu s7, 0(s0)
+  vsm.v v18, (s0)
+  lbu s8, 0(s0)
+
+  # SEW=8 and SEW=64 carry/borrow checks
+  vsetivli x0, 16, e8, m1, ta, ma
+  li t0, 0xff
+  vmv.v.x v2, t0
+  vid.v v3
+  li t1, 0x55aa
+  vmv.s.x v0, t1
+  vadc.vvm v4, v2, v3, v0
+  vmadc.vvm v5, v2, v3, v0
+  vsbc.vvm v6, v3, v2, v0
+  vmsbc.vvm v7, v3, v2, v0
+  vse8.v v4, (s0)
+  ld a0, 0(s0)
+  ld a1, 8(s0)
+  vsm.v v5, (s0)
+  lhu a2, 0(s0)
+  vsm.v v7, (s0)
+  lhu a3, 0(s0)
+
+  vsetivli x0, 2, e64, m1, ta, ma
+  li t0, -1
+  vmv.v.x v2, t0
+  li t1, 1
+  vmv.v.x v3, t1
+  vmv.s.x v0, t1
+  vadc.vvm v4, v2, v3, v0
+  vmadc.vvm v5, v2, v3, v0
+  vsbc.vvm v6, v3, v2, v0
+  vmsbc.vvm v7, v3, v2, v0
+  vse64.v v4, (s0)
+  ld a4, 0(s0)
+  ld a5, 8(s0)
+  vsm.v v5, (s0)
+  lbu a6, 0(s0)
+  vsm.v v7, (s0)
+  lbu a7, 0(s0)
+
+  # 4. Saturating add/sub: vsaddu, vsadd, vssubu, vssub (vv/vx/vi) + vxsat verification.
+  vsetivli x0, 8, e16, m1, ta, ma
+  li t0, 0x7fff
+  sh t0, 0(s0)
+  li t0, 0x8000
+  sh t0, 2(s0)
+  li t0, 0xffff
+  sh t0, 4(s0)
+  li t0, 0x0000
+  sh t0, 6(s0)
+  li t0, 0x0005
+  sh t0, 8(s0)
+  li t0, 0xfffb
+  sh t0, 10(s0)
+  li t0, 0x4000
+  sh t0, 12(s0)
+  li t0, 0xc000
+  sh t0, 14(s0)
+  vle16.v v2, (s0)
+  li t0, 0x0010
+  sh t0, 16(s0)
+  li t0, 0xfff0
+  sh t0, 18(s0)
+  li t0, 0x0003
+  sh t0, 20(s0)
+  li t0, 0x0007
+  sh t0, 22(s0)
+  li t0, 0x000a
+  sh t0, 24(s0)
+  li t0, 0x7ff0
+  sh t0, 26(s0)
+  li t0, 0x4001
+  sh t0, 28(s0)
+  li t0, 0x8000
+  sh t0, 30(s0)
+  addi s1, s0, 16
+  vle16.v v3, (s1)
+
+  csrw vxsat, x0
+  vsaddu.vv v4, v2, v3
+  csrr s2, vxsat
+  csrw vxsat, x0
+  li t0, 12
+  vsaddu.vx v5, v2, t0
+  vsaddu.vi v6, v2, 7
+  csrr s3, vxsat
+  csrw vxsat, x0
+  vsadd.vv  v7, v2, v3
+  vsadd.vx  v8, v2, t0
+  vsadd.vi  v9, v2, -8
+  csrr s4, vxsat
+  csrw vxsat, x0
+  vssubu.vv v10, v2, v3
+  vssubu.vx v11, v2, t0
+  csrr s5, vxsat
+  csrw vxsat, x0
+  vssub.vv  v12, v2, v3
+  vssub.vx  v13, v2, t0
+  csrr s6, vxsat
+  vse16.v v4, (s0)
+  ld a0, 0(s0)
+  ld a1, 8(s0)
+  vse16.v v7, (s0)
+  ld a2, 0(s0)
+  ld a3, 8(s0)
+  vse16.v v10, (s0)
+  ld a4, 0(s0)
+  ld a5, 8(s0)
+  vse16.v v12, (s0)
+  ld a6, 0(s0)
+  ld a7, 8(s0)
+"""
+    )
+
+    # 5. Averaging add/sub, vsmul, vssrl, vssra, vnclipu, vnclip across all 4 vxrm modes (0..3).
+    for vxrm in range(4):
+        lines.append(
+            f"""\
+  li t0, {vxrm}
+  csrw vxrm, t0
+  csrw vxsat, x0
+  vsetivli x0, 8, e16, m1, ta, ma
+  li t1, 5
+  vaaddu.vv v14, v2, v3
+  vaaddu.vx v15, v2, t1
+  vaadd.vv  v16, v2, v3
+  vaadd.vx  v17, v2, t1
+  vasubu.vv v18, v2, v3
+  vasubu.vx v19, v2, t1
+  vasub.vv  v20, v2, v3
+  vasub.vx  v21, v2, t1
+  vsmul.vv  v22, v2, v3
+  vsmul.vx  v23, v2, t1
+  csrr s7, vxsat
+  vssrl.vv  v24, v2, v3
+  vssrl.vx  v25, v2, t1
+  vssrl.vi  v26, v2, 3
+  vssra.vv  v27, v2, v3
+  vssra.vx  v28, v2, t1
+  vssra.vi  v29, v2, 3
+  # Build wide e32 m2 source in v4..v5 for vnclipu/vnclip (wv/wx/wi)
+  vwmul.vv  v4, v2, v3
+  csrw vxsat, x0
+  vnclipu.wv v30, v4, v3
+  vnclipu.wx v31, v4, t1
+  vnclipu.wi v24, v4, 2
+  csrr s8, vxsat
+  csrw vxsat, x0
+  vnclip.wv  v25, v4, v3
+  vnclip.wx  v26, v4, t1
+  vnclip.wi  v27, v4, 2
+  csrr s9, vcsr
+  vse16.v v14, (s0)
+  ld a0, 0(s0)
+  vse16.v v16, (s0)
+  ld a1, 0(s0)
+  vse16.v v18, (s0)
+  ld a2, 0(s0)
+  vse16.v v20, (s0)
+  ld a3, 0(s0)
+  vse16.v v22, (s0)
+  ld a4, 0(s0)
+  vse16.v v26, (s0)
+  ld a5, 0(s0)
+  vse16.v v27, (s0)
+  ld a6, 0(s0)
+  vse16.v v30, (s0)
+  ld a7, 0(s0)
+"""
+        )
+
+    lines.append("  ecall\n")
+    return assemble_rvv("".join(lines))
+
+
+def build_rvv_fp_cmp_cvt_wred_bf16() -> bytes:
+    """Vector FP compares, full convert matrix, widening FP reductions, frm modes, Zvfbfmin, Zvfbfwma."""
+    lines = [
+        PROLOGUE,
+        """\
+  li s0, 0x80010000
+  csrw fcsr, x0
+
+  # 1. FP32 vectors including -0.0, +0.0, qNaN, +Inf, -Inf, normal values for compares & converts.
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 0x80000000           # -0.0f
+  sw t0, 0(s0)
+  li t0, 0x3fc00000           # 1.5f
+  sw t0, 4(s0)
+  li t0, 0x7fc00000           # qNaN
+  sw t0, 8(s0)
+  li t0, 0xc0a00000           # -5.0f
+  sw t0, 12(s0)
+  vle32.v v2, (s0)
+
+  li t0, 0x00000000           # +0.0f
+  sw t0, 16(s0)
+  li t0, 0x40200000           # 2.5f
+  sw t0, 20(s0)
+  li t0, 0x3f800000           # 1.0f
+  sw t0, 24(s0)
+  li t0, 0xff800000           # -Inf
+  sw t0, 28(s0)
+  addi s1, s0, 16
+  vle32.v v3, (s1)
+  flw f1, 4(s0)               # f1 = 1.5f
+
+  # All FP compare opcodes (vv + vf) + fflags check (qNaN triggers NV on lt/le/gt/ge, not eq/ne).
+  csrw fflags, x0
+  vmfeq.vv v4, v2, v3
+  vmfeq.vf v5, v2, f1
+  vmfne.vv v6, v2, v3
+  vmfne.vf v7, v2, f1
+  csrr s2, fflags             # expect 0 for qNaN eq/ne
+  vmflt.vv v8, v2, v3
+  vmflt.vf v9, v2, f1
+  vmfle.vv v10, v2, v3
+  vmfle.vf v11, v2, f1
+  vmfgt.vf v12, v2, f1
+  vmfge.vf v13, v2, f1
+  csrr s3, fflags             # expect NV bit set
+  vsm.v v4, (s0);  lbu a0, 0(s0)
+  vsm.v v5, (s0);  lbu a1, 0(s0)
+  vsm.v v6, (s0);  lbu a2, 0(s0)
+  vsm.v v8, (s0);  lbu a3, 0(s0)
+  vsm.v v10, (s0); lbu a4, 0(s0)
+  vsm.v v12, (s0); lbu a5, 0(s0)
+  vsm.v v13, (s0); lbu a6, 0(s0)
+
+  # 2. Full FP convert matrix: single-width, widening (e16->e32, e32->e64), narrowing (e32->e16, e64->e32).
+  li t0, 0x3fc00000           # 1.5f
+  sw t0, 0(s0)
+  li t0, 0xc0200000           # -2.5f
+  sw t0, 4(s0)
+  li t0, 0x41280000           # 10.5f
+  sw t0, 8(s0)
+  li t0, 0x42c88000           # 100.25f
+  sw t0, 12(s0)
+  vle32.v v2, (s0)
+  csrw fcsr, x0
+  vfcvt.xu.f.v     v4, v2
+  vfcvt.x.f.v      v5, v2
+  vfcvt.rtz.xu.f.v v6, v2
+  vfcvt.rtz.x.f.v  v7, v2
+  vfcvt.f.xu.v     v8, v4
+  vfcvt.f.x.v      v9, v5
+  vse32.v v5, (s0); ld a0, 0(s0); ld a1, 8(s0)
+  vse32.v v7, (s0); ld a2, 0(s0); ld a3, 8(s0)
+  vse32.v v9, (s0); ld a4, 0(s0); ld a5, 8(s0)
+
+  # Widening e32 -> e64 converts (dest even-aligned m2 in v10..v11, v12..v13, etc.)
+  vfwcvt.xu.f.v     v10, v2
+  vfwcvt.x.f.v      v12, v2
+  vfwcvt.rtz.xu.f.v v14, v2
+  vfwcvt.rtz.x.f.v  v16, v2
+  vfwcvt.f.xu.v     v18, v4
+  vfwcvt.f.x.v      v20, v5
+  vfwcvt.f.f.v      v22, v2
+  # Narrowing e64 -> e32 converts (source even-aligned m2)
+  vfncvt.xu.f.w     v24, v22
+  vfncvt.x.f.w      v25, v22
+  vfncvt.rtz.xu.f.w v26, v22
+  vfncvt.rtz.x.f.w  v27, v22
+  vfncvt.f.xu.w     v28, v10
+  vfncvt.f.x.w      v29, v12
+  vfncvt.f.f.w      v30, v22
+  vfncvt.rod.f.f.w  v31, v22
+  vse32.v v25, (s0); ld a6, 0(s0)
+  vse32.v v30, (s0); ld a7, 0(s0)
+  vse32.v v31, (s0); ld s4, 0(s0)
+
+  # Widening/narrowing between FP16 and FP32 (e16 m1)
+  vsetivli x0, 4, e16, m1, ta, ma
+  vfncvt.f.f.w      v6, v2    # e32 m2 (v2..v3) -> e16 m1
+  vfncvt.rod.f.f.w  v7, v2
+  vfwcvt.f.f.v      v10, v6   # e16 m1 -> e32 m2
+  vfwcvt.x.f.v      v12, v6
+  vfwcvt.xu.f.v     v14, v6
+  vse16.v v6, (s0); ld s5, 0(s0)
+  vse16.v v7, (s0); ld s6, 0(s0)
+
+  # 3. Widening FP reductions: vfwredusum.vs & vfwredosum.vs at SEW=16 (FP16->FP32) and SEW=32 (FP32->FP64).
+  # Disjoint registers for vs2 (v6), vs1 seed (v16), vd (v18), mask (v0).
+  li t0, 0x0b                 # mask = 0b1011
+  vmv.s.x v0, t0
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 0x3f800000           # 1.0f seed
+  vmv.s.x v16, t0
+  vsetivli x0, 4, e16, m1, ta, ma
+  vfwredusum.vs v18, v6, v16
+  vfwredosum.vs v19, v6, v16
+  vfwredusum.vs v20, v6, v16, v0.t
+  vfwredosum.vs v21, v6, v16, v0.t
+  vsetivli x0, 1, e32, m1, ta, ma
+  vfmv.f.s f2, v18
+  vfmv.f.s f3, v19
+  vfmv.f.s f4, v20
+  vfmv.f.s f5, v21
+
+  # SEW=32 -> FP64 widening reductions
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 0x3ff00000           # 1.0d high word
+  slli t0, t0, 32
+  vsetivli x0, 1, e64, m1, ta, ma
+  vmv.s.x v16, t0
+  vsetivli x0, 4, e32, m1, ta, ma
+  vfwredusum.vs v18, v2, v16
+  vfwredosum.vs v19, v2, v16
+  vfwredusum.vs v20, v2, v16, v0.t
+  vfwredosum.vs v21, v2, v16, v0.t
+  vsetivli x0, 1, e64, m1, ta, ma
+  vfmv.f.s f6, v18
+  vfmv.f.s f7, v19
+  vfmv.f.s f8, v20
+  vfmv.f.s f9, v21
+""",
+    ]
+
+    # 4. All 5 valid frm rounding modes (0=rne, 1=rtz, 2=rdn, 3=rup, 4=rmm).
+    lines.append(
+        """\
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 0x3f800000           # 1.0f
+  sw t0, 0(s0)
+  li t0, 0xbf800000           # -1.0f
+  sw t0, 4(s0)
+  li t0, 0x3fc00000           # 1.5f
+  sw t0, 8(s0)
+  li t0, 0xbfc00000           # -1.5f
+  sw t0, 12(s0)
+  vle32.v v2, (s0)
+  li t0, 0x33800000           # 2^-24 (inexact when added to 1.0f)
+  sw t0, 16(s0)
+  li t0, 0xb3800000           # -2^-24
+  sw t0, 20(s0)
+  li t0, 0x3eaaaaab           # ~1/3
+  sw t0, 24(s0)
+  li t0, 0xbeaaaaab           # ~-1/3
+  sw t0, 28(s0)
+  addi s1, s0, 16
+  vle32.v v3, (s1)
+"""
+    )
+    for frm in range(5):
+        lines.append(
+            f"""\
+  li t0, {frm}
+  csrw frm, t0
+  csrw fflags, x0
+  vfadd.vv  v4, v2, v3
+  vfmul.vv  v5, v2, v3
+  vmv.v.v   v6, v2
+  vfmacc.vv v6, v2, v3
+  vfcvt.x.f.v v7, v2
+  csrr s7, fflags
+  vse32.v v4, (s0); ld a0, 0(s0); ld a1, 8(s0)
+  vse32.v v5, (s0); ld a2, 0(s0); ld a3, 8(s0)
+  vse32.v v6, (s0); ld a4, 0(s0); ld a5, 8(s0)
+  vse32.v v7, (s0); ld a6, 0(s0); ld a7, 8(s0)
+"""
+        )
+
+    # 5. Zvfbfmin (special values + ties across frm) and Zvfbfwma (vfwmaccbf16.vv / .vf).
+    lines.append(
+        """\
+  csrw fcsr, x0
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 0x3fc08000           # BF16 tie-to-even boundary
+  sw t0, 0(s0)
+  li t0, 0xc0208000           # negative BF16 tie
+  sw t0, 4(s0)
+  li t0, 0x00400000           # FP32 subnormal-near BF16 normal
+  sw t0, 8(s0)
+  li t0, 0x7f800000           # +Inf
+  sw t0, 12(s0)
+  vle32.v v4, (s0)
+  li t0, 0x3f800000           # 1.0f
+  sw t0, 16(s0)
+  li t0, 0x40000000           # 2.0f
+  sw t0, 20(s0)
+  li t0, 0xbf000000           # -0.5f
+  sw t0, 24(s0)
+  li t0, 0x40400000           # 3.0f
+  sw t0, 28(s0)
+  addi s1, s0, 16
+  vle32.v v6, (s1)
+
+  vsetivli x0, 4, e16, m1, ta, ma
+  vfncvtbf16.f.f.w v20, v4    # FP32 -> BF16 (even source v4..v5)
+  vfncvtbf16.f.f.w v21, v6    # FP32 -> BF16 (even source v6..v7)
+  vfwcvtbf16.f.f.v v22, v20   # BF16 -> FP32 (even dest v22..v23)
+  vse16.v v20, (s0); ld s8, 0(s0)
+  vsetivli x0, 4, e32, m2, ta, ma
+  vse32.v v22, (s0); ld s9, 0(s0); ld s10, 8(s0)
+
+  # Zvfbfwma: vfwmaccbf16.vv and vfwmaccbf16.vf with local trap guard so both
+  # Zvfbfwma-enabled and Zvfbfwma-disabled configs stay exact against Spike.
+  li t0, 0x4000               # BF16 2.0
+  sh t0, 32(s0)
+  flh f1, 32(s0)              # NaN-boxed 16-bit scalar in f1
+  la t0, bf16_wma_trap
+  csrw mtvec, t0
+  li t5, 0
+  vsetivli x0, 4, e16, m1, ta, ma
+  vfwmaccbf16.vv v22, v21, v20
+  vfwmaccbf16.vf v22, f1, v20
+  la t0, halt
+  csrw mtvec, t0
+  mv s11, t5
+  vsetivli x0, 4, e32, m2, ta, ma
+  vse32.v v22, (s0)
+  ld a0, 0(s0)
+  ld a1, 8(s0)
+  csrr a2, fflags
+  ecall
+
+bf16_wma_trap:
+  csrr t5, mcause
+  csrr t6, mepc
+  addi t6, t6, 4
+  csrw mepc, t6
+  mret
+"""
+    )
+    return assemble_rvv("".join(lines))
+
+
+def build_rvv_gather16_seg_lsu() -> bytes:
+    """vrgatherei16.vv across SEW/LMUL and Segment LSU nf=3..8 (unit, strided, indexed)."""
+    lines = [
+        PROLOGUE,
+        """\
+  li s0, 0x80010000
+  li s1, 0x80012000
+
+  # -------------------------------------------------------------------------
+  # Part A: vrgatherei16.vv across SEW=8/16/32/64 and LMUL=mf2..m8.
+  # Pre-fill 16-bit index table at s1: reverse & out-of-range (>= VLMAX -> 0).
+  # -------------------------------------------------------------------------
+  li t0, 32
+  vsetvli x0, t0, e16, m4, ta, ma
+  vid.v v4
+  li t0, 31
+  vrsub.vx v4, v4, t0         # [31, 30, ..., 0] (mix of in-range and OOB depending on VLMAX)
+  vse16.v v4, (s1)
+  li t0, 0x0001
+  sh t0, 0(s1)
+  li t0, 0x0000
+  sh t0, 2(s1)
+  li t0, 0x0003
+  sh t0, 4(s1)
+  li t0, 0x00ff               # out-of-range index -> must produce 0!
+  sh t0, 6(s1)
+  li t0, 0x0002
+  sh t0, 8(s1)
+  li t0, 0x0007
+  sh t0, 10(s1)
+  li t0, 0x0005
+  sh t0, 12(s1)
+  li t0, 0x0004
+  sh t0, 14(s1)
+
+  # Mask v0 = 0x5a5a for masked vrgatherei16 checks
+  li t0, 0x5a5a
+  vsetivli x0, 1, e16, m1, ta, ma
+  vmv.s.x v0, t0
+""",
+    ]
+
+    # (sew, lmul, vl, idx_lmul, src_reg, idx_reg, dst_reg)
+    gather_cases = [
+        (8, "mf2", 8, "m1", 4, 6, 8),
+        (8, "m1", 16, "m2", 4, 8, 12),
+        (8, "m2", 32, "m4", 4, 8, 16),
+        (16, "m1", 8, "m1", 4, 6, 8),
+        (16, "m2", 16, "m2", 4, 8, 12),
+        (32, "m1", 4, "mf2", 4, 6, 8),
+        (32, "m2", 8, "m1", 4, 6, 8),
+        (32, "m4", 16, "m2", 4, 8, 12),
+        (64, "m1", 2, "mf4", 4, 6, 8),
+        (64, "m2", 4, "mf2", 4, 6, 8),
+        (64, "m4", 8, "m1", 4, 8, 12),
+        (64, "m8", 16, "m2", 8, 2, 16),
+    ]
+    for sew, lmul, vl, idx_lmul, src_r, idx_r, dst_r in gather_cases:
+        nbytes = (vl * sew) // 8
+        last_off = max(0, nbytes - 8)
+        lines.append(
+            f"""\
+  li t0, {vl}
+  vsetvli x0, t0, e16, {idx_lmul}, ta, ma
+  vle16.v v{idx_r}, (s1)
+  vsetvli x0, t0, e{sew}, {lmul}, tu, mu
+  vid.v v{src_r}
+  vadd.vi v{src_r}, v{src_r}, 11
+  vmv.v.i v{dst_r}, 15
+  vrgatherei16.vv v{dst_r}, v{src_r}, v{idx_r}
+  vse{sew}.v v{dst_r}, (s0)
+  ld a0, 0(s0)
+  ld a1, {last_off}(s0)
+  # Masked vrgatherei16 with tu, mu
+  vmv.v.i v{dst_r}, 7
+  vrgatherei16.vv v{dst_r}, v{src_r}, v{idx_r}, v0.t
+  vse{sew}.v v{dst_r}, (s0)
+  ld a2, 0(s0)
+  ld a3, {last_off}(s0)
+"""
+        )
+
+    # -------------------------------------------------------------------------
+    # Part B: Segment LSU nf=3..8 across unit-stride, strided, indexed (unord/ord) + FOF.
+    # -------------------------------------------------------------------------
+    # Populate distinct data in v8..v15 (e32 m1) and byte-offset indices in v2.
+    lines.append(
+        """\
+  vsetivli x0, 4, e32, m1, ta, ma
+  vid.v v8
+  vadd.vi v9,  v8, 10
+  vadd.vi v10, v9, 10
+  vadd.vi v11, v10, 10
+  vadd.vi v12, v11, 10
+  vadd.vi v13, v12, 10
+  vadd.vi v14, v13, 10
+  vadd.vi v15, v14, 10
+"""
+    )
+
+    # Unit-stride segment round-trips nf=3..8 (plus m2 for nf=3,4 and masked nf=3,8 + FOF nf=4)
+    unit_segs = [
+        (3, 32, "m1", 4),
+        (4, 32, "m1", 4),
+        (5, 16, "m1", 8),
+        (6, 16, "m1", 8),
+        (7, 8, "m1", 16),
+        (8, 32, "m1", 4),
+        (8, 64, "m1", 2),
+        (3, 16, "m2", 16),
+        (4, 8, "m2", 32),
+    ]
+    for nf, sew, lmul, vl in unit_segs:
+        emul_regs = 2 if lmul == "m2" else 1
+        src_base = 8
+        dst_base = 16 if (16 + nf * emul_regs <= 32) else 20
+        lines.append(
+            f"""\
+  li t0, {vl}
+  vsetvli x0, t0, e{sew}, {lmul}, ta, ma
+  vsseg{nf}e{sew}.v v{src_base}, (s0)
+  vlseg{nf}e{sew}.v v{dst_base}, (s0)
+  vse{sew}.v v{dst_base}, (s1)
+  ld a0, 0(s1)
+  vse{sew}.v v{dst_base + (nf - 1) * emul_regs}, (s1)
+  ld a1, 0(s1)
+"""
+        )
+
+    # Masked unit-stride segment nf=3 & nf=8 + fault-only-first vlseg4e32ff.v
+    lines.append(
+        """\
+  vsetivli x0, 4, e32, m1, tu, mu
+  li t0, 0x05
+  vmv.s.x v0, t0
+  vsseg3e32.v v8, (s0), v0.t
+  vmv.v.i v16, 0
+  vmv.v.i v17, 0
+  vmv.v.i v18, 0
+  vlseg3e32.v v16, (s0), v0.t
+  vse32.v v16, (s1); ld a2, 0(s1); ld a3, 8(s1)
+  vse32.v v18, (s1); ld a4, 0(s1); ld a5, 8(s1)
+  vsseg8e32.v v8, (s0), v0.t
+  vlseg8e32.v v16, (s0), v0.t
+  vse32.v v23, (s1); ld a6, 0(s1); ld a7, 8(s1)
+  vsseg4e32.v v8, (s0)
+  vlseg4e32ff.v v16, (s0)
+  csrr s2, vl
+  vse32.v v19, (s1); ld s3, 0(s1); ld s4, 8(s1)
+"""
+    )
+
+    # Strided segment round-trips nf=3..8 (positive & negative stride)
+    strided_segs = [
+        (3, 32, 4, 16),
+        (4, 16, 8, 16),
+        (5, 16, 8, 16),
+        (6, 8, 16, 8),
+        (7, 8, 16, 16),
+        (8, 32, 4, 64),
+    ]
+    for nf, sew, vl, stride in strided_segs:
+        lines.append(
+            f"""\
+  vsetivli x0, {vl}, e{sew}, m1, ta, ma
+  li t0, {stride}
+  vssseg{nf}e{sew}.v v8, (s0), t0
+  vlsseg{nf}e{sew}.v v16, (s0), t0
+  vse{sew}.v v16, (s1); ld a0, 0(s1)
+  vse{sew}.v v{16 + nf - 1}, (s1); ld a1, 0(s1)
+"""
+        )
+    # Negative-stride segment load (nf=3, stride=-16)
+    lines.append(
+        """\
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 16
+  vssseg3e32.v v8, (s0), t0
+  addi t1, s0, 48
+  li t2, -16
+  vlsseg3e32.v v16, (t1), t2
+  vse32.v v16, (s1); ld s5, 0(s1); ld s6, 8(s1)
+  vse32.v v18, (s1); ld s7, 0(s1); ld s8, 8(s1)
+"""
+    )
+
+    # Indexed segment round-trips nf=3..8 (unordered for odd nf, ordered for even nf)
+    # Use disjoint non-overlapping per-element byte offsets in v2 without index width overflow.
+    indexed_segs = [
+        (3, 32, 4, "ux", 5),
+        (4, 32, 4, "ox", 5),
+        (5, 16, 8, "ux", 4),
+        (6, 16, 8, "ox", 4),
+        (7, 8, 16, "ux", 3),
+        (8, 32, 4, "ox", 5),
+    ]
+    for nf, sew, vl, kind, sh in indexed_segs:
+        lines.append(
+            f"""\
+  vsetivli x0, {vl}, e{sew}, m1, ta, ma
+  vid.v v2
+  li t0, {vl - 1}
+  vrsub.vx v2, v2, t0
+  vsll.vi v2, v2, {sh}        # byte offsets (vl-1-i) << {sh}
+  vs{kind}seg{nf}ei{sew}.v v8, (s0), v2
+  vl{kind}seg{nf}ei{sew}.v v16, (s0), v2
+  vse{sew}.v v16, (s1); ld a0, 0(s1)
+  vse{sew}.v v{16 + nf - 1}, (s1); ld a1, 0(s1)
+"""
+        )
+
+    lines.append("  ecall\n")
+    return assemble_rvv("".join(lines))
+
+
+def build_rvv_illegal_decode_matrix() -> bytes:
+    """Illegal vector decode matrix: reserved vtype, vill=1, masked vd==v0, EMUL OOR, nf*EMUL>8."""
+    # Pre-encode illegal instructions as raw .word literals so GAS does not reject them.
+    w_vadd_mask_v0 = _opv(0x00, 0, 2, 3, 0, 0)         # vadd.vv v0, v2, v3, v0.t
+    w_vadc_v0 = _opv(0x10, 0, 2, 3, 0, 0)              # vadc.vvm v0, v2, v3, v0
+    w_vsbc_v0 = _opv(0x12, 0, 2, 3, 0, 0)              # vsbc.vvm v0, v2, v3, v0
+    w_vfadd_mask_v0 = _opv(0x00, 0, 2, 3, 1, 0)        # vfadd.vv v0, v2, v3, v0.t
+    w_vslideup_mask_v0 = _opv(0x0E, 0, 2, 1, 3, 0)     # vslideup.vi v0, v2, 1, v0.t
+    w_vrgather_mask_v0 = _opv(0x0C, 0, 2, 3, 0, 0)     # vrgather.vv v0, v2, v3, v0.t
+    w_vle32_mask_v0 = _vlsu(False, 1, 0, 0, 0, 0, 8, 6, 0)  # vle32.v v0, (s0), v0.t
+
+    # EMUL out-of-range & widening/narrowing at m8 & misaligned reg groups
+    w_vle16_v8 = _vlsu(False, 1, 0, 0, 1, 0, 8, 5, 8)  # vle16.v v8, (s0)
+    w_vle32_v8 = _vlsu(False, 1, 0, 0, 1, 0, 8, 6, 8)  # vle32.v v8, (s0)
+    w_vwadd_m8 = _opv(0x31, 1, 16, 24, 2, 8)           # vwadd.vv v8, v16, v24 (at m8)
+    w_vfwadd_m8 = _opv(0x30, 1, 16, 24, 1, 8)          # vfwadd.vv v8, v16, v24 (at m8)
+    w_vnsrl_m8 = _opv(0x2C, 1, 16, 1, 3, 8)            # vnsrl.wi v8, v16, 1 (at m8)
+    w_vfncvt_m8 = _opv(0x12, 1, 16, 0x14, 1, 8)        # vfncvt.f.f.w v8, v16 (at m8)
+    w_vrg16_m8 = _opv(0x0E, 1, 16, 24, 0, 8)           # vrgatherei16.vv v8, v16, v24 (at e8, m8)
+    w_vzext_vf8 = _opv(0x12, 1, 2, 2, 2, 4)            # vzext.vf8 v4, v2 (illegal at e8/e16)
+    w_vadd_mis_m2 = _opv(0x00, 1, 2, 4, 0, 3)          # vadd.vv v3, v2, v4 (odd vd at m2)
+    w_vadd_mis_m4 = _opv(0x00, 1, 4, 8, 0, 6)          # vadd.vv v6, v4, v8 (unaligned at m4)
+    w_vadd_mis_m8 = _opv(0x00, 1, 8, 16, 0, 4)         # vadd.vv v4, v8, v16 (unaligned at m8)
+
+    # nf * EMUL > 8, vd wrap > 32, and mew = 1 reserved bit
+    w_vlseg5_e32_v8 = _vlsu(False, 5, 0, 0, 1, 0, 8, 6, 8)     # vlseg5e32.v v8, (s0)
+    w_vsseg6_e32_v8 = _vlsu(True, 6, 0, 0, 1, 0, 8, 6, 8)      # vsseg6e32.v v8, (s0)
+    w_vlseg3_e32_v8 = _vlsu(False, 3, 0, 0, 1, 0, 8, 6, 8)     # vlseg3e32.v v8, (s0)
+    w_vlseg2_e32_v8 = _vlsu(False, 2, 0, 0, 1, 0, 8, 6, 8)     # vlseg2e32.v v8, (s0)
+    w_vlsseg5_e32 = _vlsu(False, 5, 0, 2, 1, 5, 8, 6, 8)       # vlsseg5e32.v v8, (s0), t0
+    w_vluxseg3_ei32 = _vlsu(False, 3, 0, 1, 1, 4, 8, 6, 8)     # vluxseg3ei32.v v8, (s0), v4
+    w_vlseg4_wrap_v30 = _vlsu(False, 4, 0, 0, 1, 0, 8, 6, 30)  # vlseg4e32.v v30, (s0)
+    w_vle32_mew1 = _vlsu(False, 1, 1, 0, 1, 0, 8, 6, 2)        # vle32.v with mew=1
+
+    asm = PROLOGUE + f"""\
+  li s0, 0x80010000
+  li s1, 0                    # total illegal trap counter
+  li s2, 0                    # last mcause
+  li s3, 0                    # rolling trap-count checksum
+  la t0, ill_handler
+  csrw mtvec, t0
+
+  # 1. Reserved vtype encodings via vsetvl -> MUST set vill=1, vl=0 without trapping!
+  li t1, 4
+  li t0, 0x04                 # reserved vlmul = 4
+  vsetvl a0, t1, t0; csrr a1, vtype
+  li t0, 0x20                 # reserved vsew = 4
+  vsetvl a2, t1, t0; csrr a3, vtype
+  li t0, 0x38                 # reserved vsew = 7
+  vsetvl a4, t1, t0; csrr a5, vtype
+  li t0, 0x100                # reserved bit 8 set
+  vsetvl a6, t1, t0; csrr a7, vtype
+  # Illegal fractional LMUL where SEW/LMUL > ELEN=64: (e16,mf8), (e32,mf8/mf4), (e64,mf8/mf4/mf2)
+  li t0, 0x0d; vsetvl a0, t1, t0; csrr a1, vtype
+  li t0, 0x15; vsetvl a2, t1, t0; csrr a3, vtype
+  li t0, 0x16; vsetvl a4, t1, t0; csrr a5, vtype
+  li t0, 0x1d; vsetvl a6, t1, t0; csrr a7, vtype
+  li t0, 0x1e; vsetvl a0, t1, t0; csrr a1, vtype
+  li t0, 0x1f; vsetvl a2, t1, t0; csrr a3, vtype
+  # keep-VL mode preserving VLMAX (e32,m1 -> e16,mf2: VLMAX stays 4) -> legal, keeps vl=4
+  vsetivli x0, 4, e32, m1, ta, ma
+  vsetvli  x0, x0, e16, mf2, ta, ma
+  csrr a4, vl
+  csrr a5, vtype
+  # Re-enter mandatory vill=1 (reserved vlmul=4) before Section 2 traps
+  li t0, 0x04
+  vsetvl x0, t1, t0
+  mv s4, s1                   # expect 0 traps so far
+
+  # 2. vill=1 traps across Int, FP, Perm, LSU vs legal whole-register load/store.
+  # vtype currently has vill=1!
+  vadd.vv v2, v2, v3          # trap #1
+  vfadd.vv v2, v2, v3         # trap #2
+  vslideup.vi v4, v2, 1       # trap #3
+  vmand.mm v3, v1, v2         # trap #4
+  vle32.v v2, (s0)            # trap #5
+  vse32.v v2, (s0)            # trap #6
+  vlm.v v0, (s0)              # trap #7
+  mv s5, s1                   # expect 7
+  # Whole-register load/store MUST remain legal on vill=1 (no trap!)
+  vl1re8.v v2, (s0)
+  vs1r.v v2, (s0)
+  mv s6, s1                   # expect still 7
+
+  # 3. Masked vd == v0 overlap traps vs legal mask-dest vmseq.vv v0, v2, v3, v0.t.
+  vsetivli x0, 4, e32, m1, ta, ma
+  {w_vadd_mask_v0}            # trap #8
+  {w_vadc_v0}                 # trap #9
+  {w_vsbc_v0}                 # trap #10
+  {w_vfadd_mask_v0}           # trap #11
+  {w_vslideup_mask_v0}        # trap #12
+  {w_vrgather_mask_v0}        # trap #13
+  {w_vle32_mask_v0}           # trap #14
+  vsetivli x0, 8, e32, m2, ta, ma
+  {w_vadd_mask_v0}            # trap #15 (LMUL=2 vd=v0 overlaps v0)
+  mv s7, s1                   # expect 15
+  # Positive control: mask-dest writing v0 under v0.t IS legal at m1!
+  vsetivli x0, 4, e32, m1, ta, ma
+  vmseq.vv v0, v2, v3, v0.t
+  mv s8, s1                   # expect still 15
+
+  # 4. EMUL out-of-range, widening/narrowing at m8, vzext OOR, misaligned reg groups, frm=5.
+  vsetivli x0, 8, e8, m8, ta, ma
+  {w_vle16_v8}                # trap #16 (EMUL=16)
+  {w_vrg16_m8}                # trap #17 (index EMUL=16)
+  vsetivli x0, 8, e8, m4, ta, ma
+  {w_vle32_v8}                # trap #18 (EMUL=16)
+  vsetivli x0, 8, e16, m8, ta, ma
+  {w_vle32_v8}                # trap #19 (EMUL=16)
+  {w_vwadd_m8}                # trap #20 (2*LMUL=16)
+  {w_vfwadd_m8}               # trap #21 (2*LMUL=16)
+  {w_vnsrl_m8}                # trap #22 (2*LMUL=16)
+  {w_vfncvt_m8}               # trap #23 (2*LMUL=16)
+  vsetivli x0, 4, e8, m1, ta, ma
+  {w_vzext_vf8}               # trap #24 (EEW=1 < 8)
+  vsetivli x0, 4, e16, m1, ta, ma
+  {w_vzext_vf8}               # trap #25 (EEW=2 < 8)
+  vsetivli x0, 8, e32, m2, ta, ma
+  {w_vadd_mis_m2}             # trap #26 (odd vd at m2)
+  vsetivli x0, 16, e32, m4, ta, ma
+  {w_vadd_mis_m4}             # trap #27 (unaligned vd at m4)
+  vsetivli x0, 16, e32, m8, ta, ma
+  {w_vadd_mis_m8}             # trap #28 (unaligned vd at m8)
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 5
+  csrw frm, t0
+  vfadd.vv v4, v2, v3         # trap #29 (reserved frm=5)
+  csrw frm, x0
+  mv s9, s1                   # expect 29
+
+  # 5. nf * EMUL > 8 traps, vd + nf * EMUL > 32 wrap trap, and mew = 1 trap.
+  li t0, 16
+  vsetivli x0, 8, e32, m2, ta, ma
+  {w_vlseg5_e32_v8}           # trap #30 (5 * 2 = 10 > 8)
+  {w_vsseg6_e32_v8}           # trap #31 (6 * 2 = 12 > 8)
+  {w_vlsseg5_e32}             # trap #32 (strided 5 * 2 = 10 > 8)
+  vsetivli x0, 16, e32, m4, ta, ma
+  {w_vlseg3_e32_v8}           # trap #33 (3 * 4 = 12 > 8)
+  {w_vluxseg3_ei32}           # trap #34 (indexed 3 * 4 = 12 > 8)
+  vsetivli x0, 16, e32, m8, ta, ma
+  {w_vlseg2_e32_v8}           # trap #35 (2 * 8 = 16 > 8)
+  vsetivli x0, 4, e16, m1, ta, ma
+  {w_vlseg5_e32_v8}           # trap #36 (EEW=32 -> EMUL=2, 5 * 2 = 10 > 8)
+  vsetivli x0, 4, e32, m1, ta, ma
+  {w_vlseg4_wrap_v30}         # trap #37 (vd=30 + 4 = 34 > 32)
+  {w_vle32_mew1}              # trap #38 (reserved mew=1)
+  mv s10, s1                  # expect 38
+  mv s11, s3
+
+  la t0, halt
+  csrw mtvec, t0
+  ecall
+
+ill_handler:
+  csrr s2, mcause
+  addi s1, s1, 1
+  slli t5, s3, 3
+  xor  s3, t5, s2
+  csrr t6, mepc
+  addi t6, t6, 4
+  csrw mepc, t6
+  mret
+"""
+    return assemble_rvv(asm)
+
+
+def build_rvv_h_gstage_vstart() -> bytes:
+    """Two-stage H-ext (Sv48 vsatp + Sv48x4 hgatp) G-stage mid-vector faults: vstart>0, scause/mcause 21/23, htval/mtval2, restart."""
+    # Address map (distinct GVA != GPA != SPA):
+    #   Code: GVA 0x80000000..0x80003fff -> GPA 0x80000000..0x80003fff -> SPA 0x80000000..0x80003fff
+    #   Data: GVA 0x0005_X000 -> GPA 0x0001_X000 -> SPA 0x8001_X000 (X in 0..9):
+    #     X=0 mapped, X=1 unmapped -> HS Load GPF (scause=21, htval=0x4400, vstart=2) -> fix & restart
+    #     X=2 mapped, X=3 unmapped -> HS Store GPF (scause=23, htval=0x4c00, vstart=2) -> fix & restart
+    #     X=4 mapped, X=5 unmapped -> vle32ff.v truncates vl=2, no trap
+    #     X=6 mapped, X=7 unmapped -> M Load GPF (mcause=21, mtval2=0x5c00, vstart=2) -> fix & restart
+    #     X=8 mapped, X=9 unmapped -> M Store GPF (mcause=23, mtval2=0x6400, vstart=2) -> fix & restart
+    #   G-stage tables (Sv48x4, VMID=3):
+    #     0x80040000..0x80043fff: G_L3 root (16 KiB aligned)
+    #     0x80044000: G_L2
+    #     0x80045000: G_L1_lo  (GPA 0x0000_0000..0x001f_ffff)
+    #     0x80046000: G_L0_lo  (GPA 0x0001_0000..0x0002_ffff)
+    #     0x80047000: G_L1_hi  (GPA 0x8000_0000..0x801f_ffff)
+    #     0x80048000: G_L0_hi  (GPA 0x8000_0000..0x8000_3fff)
+    #   VS-stage tables (Sv48, ASID=1) at GPA 0x0002_0000..0x0002_5fff -> SPA 0x8002_0000..0x8002_5fff:
+    #     0x80020000: VS_L3
+    #     0x80021000: VS_L2
+    #     0x80022000: VS_L1_code
+    #     0x80023000: VS_L0_code
+    #     0x80024000: VS_L1_data
+    #     0x80025000: VS_L0_data
+    asm = PROLOGUE + """\
+  # PROLOGUE already initialized mstateen0 (0x30c) = 0xfe000000_00000000 in t0.
+  csrw 0x60c, t0              # hstateen0 = 0xfe000000_00000000
+
+  # Configure PMP0 NAPOT covering all 48-bit physical space (R|W|X) for HS/VS-mode.
+  li t0, (1 << 46) - 1
+  csrw pmpaddr0, t0
+  li t0, 0x1f
+  csrw pmpcfg0, t0
+
+  # Pre-populate physical source data across cross-page boundaries (X=0->1, X=4->5, X=6->7).
+  li s0, 0x80010ff8
+  li t0, 0x10100001; sw t0, 0(s0)
+  li t0, 0x10100002; sw t0, 4(s0)
+  li t0, 0x10100003; sw t0, 8(s0)
+  li t0, 0x10100004; sw t0, 12(s0)
+
+  li s0, 0x80014ff8
+  li t0, 0x40400001; sw t0, 0(s0)
+  li t0, 0x40400002; sw t0, 4(s0)
+  li t0, 0x40400003; sw t0, 8(s0)
+  li t0, 0x40400004; sw t0, 12(s0)
+
+  li s0, 0x80016ff8
+  li t0, 0x60600001; sw t0, 0(s0)
+  li t0, 0x60600002; sw t0, 4(s0)
+  li t0, 0x60600003; sw t0, 8(s0)
+  li t0, 0x60600004; sw t0, 12(s0)
+
+  # Zero page-table memory: 0x80020000..0x80025fff (VS) and 0x80040000..0x80048fff (G).
+  vsetivli x0, 4, e32, m1, ta, ma
+  vmv.v.i v0, 0
+  li t0, 0x80020000
+  li t1, 0x80026000
+zero_vs_pt:
+  vse32.v v0, (t0)
+  addi t0, t0, 16
+  bltu t0, t1, zero_vs_pt
+  li t0, 0x80040000
+  li t1, 0x80049000
+zero_g_pt:
+  vse32.v v0, (t0)
+  addi t0, t0, 16
+  bltu t0, t1, zero_g_pt
+
+  # Build G-stage Sv48x4 page tables (root at 0x80040000).
+  li t0, 0x80040000
+  li t1, ((0x80044000 >> 12) << 10) | 1
+  sd t1, 0(t0)                # G_L3[0] -> G_L2
+  li t0, 0x80044000
+  li t1, ((0x80045000 >> 12) << 10) | 1
+  sd t1, 0(t0)                # G_L2[0] -> G_L1_lo
+  li t1, ((0x80047000 >> 12) << 10) | 1
+  sd t1, 16(t0)               # G_L2[2] -> G_L1_hi (0x80000000)
+  li t0, 0x80045000
+  li t1, ((0x80046000 >> 12) << 10) | 1
+  sd t1, 0(t0)                # G_L1_lo[0] -> G_L0_lo
+  li t0, 0x80047000
+  li t1, ((0x80048000 >> 12) << 10) | 1
+  sd t1, 0(t0)                # G_L1_hi[0] -> G_L0_hi
+
+  # G_L0_hi[0..3]: GPA 0x80000000..0x80003fff -> SPA 0x80000000..0x80003fff (RWXUAD = 0xdf)
+  li t0, 0x80048000
+  li t1, 0x80000
+  li t2, 4
+map_g_code:
+  slli t3, t1, 10
+  ori  t3, t3, 0xdf
+  sd   t3, 0(t0)
+  addi t0, t0, 8
+  addi t1, t1, 1
+  addi t2, t2, -1
+  bne  t2, x0, map_g_code
+
+  # G_L0_lo: map even data pages 0x10, 0x12, 0x14, 0x16, 0x18 (RWUAD = 0xd7);
+  # leave odd pages 0x11, 0x13, 0x15, 0x17, 0x19 UNMAPPED (0) initially!
+  li t0, 0x80046000 + (0x10 * 8)
+  li t1, ((0x80010000 >> 12) << 10) | 0xd7; sd t1, 0(t0)
+  li t1, ((0x80012000 >> 12) << 10) | 0xd7; sd t1, 16(t0)
+  li t1, ((0x80014000 >> 12) << 10) | 0xd7; sd t1, 32(t0)
+  li t1, ((0x80016000 >> 12) << 10) | 0xd7; sd t1, 48(t0)
+  li t1, ((0x80018000 >> 12) << 10) | 0xd7; sd t1, 64(t0)
+
+  # G_L0_lo[0x20..0x25]: VS page-table pages GPA 0x20000..0x25000 -> SPA 0x80020000..0x80025000 (RWUAD = 0xd7)
+  li t0, 0x80046000 + (0x20 * 8)
+  li t1, 0x80020
+  li t2, 6
+map_g_vspt:
+  slli t3, t1, 10
+  ori  t3, t3, 0xd7
+  sd   t3, 0(t0)
+  addi t0, t0, 8
+  addi t1, t1, 1
+  addi t2, t2, -1
+  bne  t2, x0, map_g_vspt
+
+  # Build VS-stage Sv48 page tables (root at GPA 0x20000 / SPA 0x80020000).
+  li t0, 0x80020000
+  li t1, ((0x21000 >> 12) << 10) | 1
+  sd t1, 0(t0)                # VS_L3[0] -> VS_L2 (GPA 0x21000)
+  li t0, 0x80021000
+  li t1, ((0x24000 >> 12) << 10) | 1
+  sd t1, 0(t0)                # VS_L2[0] -> VS_L1_data (GPA 0x24000)
+  li t1, ((0x22000 >> 12) << 10) | 1
+  sd t1, 16(t0)               # VS_L2[2] -> VS_L1_code (GPA 0x22000)
+  li t0, 0x80022000
+  li t1, ((0x23000 >> 12) << 10) | 1
+  sd t1, 0(t0)                # VS_L1_code[0] -> VS_L0_code (GPA 0x23000)
+  li t0, 0x80024000
+  li t1, ((0x25000 >> 12) << 10) | 1
+  sd t1, 0(t0)                # VS_L1_data[0] -> VS_L0_data (GPA 0x25000)
+
+  # VS_L0_code[0..3]: GVA 0x80000000..0x80003fff -> GPA 0x80000000..0x80003fff (RWXAD = 0xcf)
+  li t0, 0x80023000
+  li t1, 0x80000
+  li t2, 4
+map_vs_code:
+  slli t3, t1, 10
+  ori  t3, t3, 0xcf
+  sd   t3, 0(t0)
+  addi t0, t0, 8
+  addi t1, t1, 1
+  addi t2, t2, -1
+  bne  t2, x0, map_vs_code
+
+  # VS_L0_data[0x50..0x59]: ALL 10 pages valid RW in VS-stage (GVA 0x50000+X -> GPA 0x10000+X, RWAD = 0xc7)
+  li t0, 0x80025000 + (0x50 * 8)
+  li t1, 0x10
+  li t2, 10
+map_vs_data:
+  slli t3, t1, 10
+  ori  t3, t3, 0xc7
+  sd   t3, 0(t0)
+  addi t0, t0, 8
+  addi t1, t1, 1
+  addi t2, t2, -1
+  bne  t2, x0, map_vs_data
+
+  # Configure trap handlers: delegate Load/Store GPF (21, 23) to HS-mode first;
+  # keep VS-ecall (10) in M-mode for phase transition & clean exit.
+  la t0, m_gpf_handler
+  csrw mtvec, t0
+  la t0, hs_gpf_handler
+  csrw stvec, t0
+  li t0, (1 << 21) | (1 << 23)
+  csrw medeleg, t0
+  csrw hedeleg, zero
+
+  # Program hgatp (Sv48x4, VMID=3, ppn=0x80040) and vsatp (Sv48, ASID=1, ppn=0x20).
+  li t0, (9 << 60) | (3 << 44) | (0x80040000 >> 12)
+  csrw hgatp, t0
+  li t0, (9 << 60) | (1 << 44) | (0x20000 >> 12)
+  csrw vsatp, t0
+  hfence.gvma
+  hfence.vvma
+
+  # Enable VS=Initial & FS=Initial in vsstatus and mstatus; enter VS-mode (MPP=S, MPV=1).
+  li t0, (1 << 9) | (1 << 13)
+  csrw vsstatus, t0
+  li t0, (1 << 9) | (1 << 13) | (1 << 11) | (1 << 39)
+  csrw mstatus, t0
+  la t0, vs_gstage_entry
+  csrw mepc, t0
+  mret
+
+# HS-mode G-stage fault handler (handles scause=21 Load GPF and scause=23 Store GPF).
+hs_gpf_handler:
+  csrr a0, scause
+  csrr a1, stval
+  csrr a2, htval
+  csrr a3, vstart             # MUST be 2!
+  csrr a4, hstatus            # GVA bit (bit 6) MUST be 1!
+  # Map faulting GPA page (vpn0 = htval >> 10) to SPA (0x80000 + vpn0) in G_L0_lo (0x80046000).
+  srli t0, a2, 10
+  andi t0, t0, 0x1ff
+  slli t1, t0, 3
+  li   t2, 0x80046000
+  add  t2, t2, t1
+  li   t3, 0x80000
+  add  t3, t3, t0
+  slli t3, t3, 10
+  ori  t3, t3, 0xd7           # RWUAD
+  sd   t3, 0(t2)
+  hfence.gvma
+  sret
+
+# M-mode handler: handles VS-ecall (cause 10) and undelegated M-mode GPF (mcause=21, 23).
+m_gpf_handler:
+  csrr a0, mcause
+  li   t0, 10
+  beq  a0, t0, m_vs_ecall
+  csrr a1, mtval
+  csrr a2, mtval2
+  csrr a3, vstart             # MUST be 2!
+  csrr a4, mstatus            # GVA bit (bit 38) MUST be 1!
+  srli t0, a2, 10
+  andi t0, t0, 0x1ff
+  slli t1, t0, 3
+  li   t2, 0x80046000
+  add  t2, t2, t1
+  li   t3, 0x80000
+  add  t3, t3, t0
+  slli t3, t3, 10
+  ori  t3, t3, 0xd7           # RWUAD
+  sd   t3, 0(t2)
+  hfence.gvma
+  mret
+
+m_vs_ecall:
+  beqz a7, m_gstage_exit
+  # a7 == 1: clear medeleg so subsequent G-stage faults trap directly to M-mode (mcause=21/23)!
+  csrw medeleg, zero
+  csrr t0, mepc
+  addi t0, t0, 4
+  csrw mepc, t0
+  mret
+
+m_gstage_exit:
+  la t0, halt
+  csrw mtvec, t0
+  ebreak                      # terminal cause = 3
+
+vs_gstage_entry:
+  li s1, 0x00050000           # mapped scratch in GVA (GPA 0x10000 -> SPA 0x80010000)
+
+  # 1. Fault-only-first vle32ff.v across mapped GPA 0x14ff8 -> unmapped GPA 0x15000:
+  # MUST NOT trap; truncates vl from 4 to 2 and leaves vstart == 0!
+  li s0, 0x00054ff8
+  vsetivli x0, 4, e32, m1, ta, ma
+  vle32ff.v v1, (s0)
+  csrr s2, vl                 # expect 2
+  csrr s3, vstart             # expect 0
+  vse32.v v1, (s1)
+  ld s4, 0(s1)                # expect 0x40400002_40400001
+
+  # 2. HS-delegated Load GPF (scause=21, htval=0x4400, vstart=2) + clean restart on vle32.v!
+  li s0, 0x00050ff8
+  vsetivli x0, 4, e32, m1, ta, ma
+  vmv.v.i v2, 0
+  vle32.v v2, (s0)            # traps scause=21 at elem 2 -> HS maps GPA 0x11000 -> restarts at vstart=2
+  csrr s5, vstart             # expect 0 after completion
+  vse32.v v2, (s1)
+  ld s6, 0(s1)                # expect 0x10100002_10100001
+  ld s7, 8(s1)                # expect 0x10100004_10100003
+
+  # 3. HS-delegated Store GPF (scause=23, htval=0x4c00, vstart=2) + clean restart on vse32.v!
+  li s0, 0x00052ff8
+  vadd.vi v3, v2, 5
+  vse32.v v3, (s0)            # traps scause=23 at elem 2 -> HS maps GPA 0x13000 -> restarts at vstart=2
+  csrr s8, vstart             # expect 0
+  ld s9, 0(s0)                # expect 0x10100007_10100006
+  ld s10, 8(s0)               # expect 0x10100009_10100008
+
+  # Switch G-stage fault handling to M-mode (undelegated mcause=21/23, mtval2)!
+  li a7, 1
+  ecall
+
+  # 4. M-mode Load GPF (mcause=21, mtval2=0x5c00, vstart=2) + clean restart on vle32.v!
+  li s0, 0x00056ff8
+  vmv.v.i v4, 0
+  vle32.v v4, (s0)            # traps mcause=21 at elem 2 -> M maps GPA 0x17000 -> restarts at vstart=2
+  csrr s5, vstart             # expect 0
+  vse32.v v4, (s1)
+  ld s6, 0(s1)                # expect 0x60600002_60600001
+  ld s7, 8(s1)                # expect 0x60600004_60600003
+
+  # 5. M-mode Store GPF (mcause=23, mtval2=0x6400, vstart=2) + clean restart on vse32.v!
+  li s0, 0x00058ff8
+  vadd.vi v5, v4, 7
+  vse32.v v5, (s0)            # traps mcause=23 at elem 2 -> M maps GPA 0x19000 -> restarts at vstart=2
+  csrr s8, vstart             # expect 0
+  ld s9, 0(s0)                # expect 0x60600009_60600008
+  ld s10, 8(s0)               # expect 0x6060000b_6060000a
+
+  # Done: exit guest via VS ecall (a7=0) -> M-mode ebreak (cause 3).
+  li a7, 0
+  ecall
+"""
+    return assemble_rvv(asm)
+
+
 RVV_SPIKE_SUITES = [
     ("spike_rvv_int_zvbb_perm", build_rvv_int_zvbb_perm, 11),
     ("spike_rvv_fp_zvfh_zvfbfmin", build_rvv_fp_zvfh_zvfbfmin, 11),
     ("spike_rvv_lsu_vstart_spec", build_rvv_lsu_vstart_spec, 3),
+    ("spike_rvv_sew_lmul_fixed_point", build_rvv_sew_lmul_fixed_point, 11),
+    ("spike_rvv_fp_cmp_cvt_wred_bf16", build_rvv_fp_cmp_cvt_wred_bf16, 11),
+    ("spike_rvv_gather16_seg_lsu", build_rvv_gather16_seg_lsu, 11),
+    ("spike_rvv_illegal_decode_matrix", build_rvv_illegal_decode_matrix, 11),
+    ("spike_rvv_h_gstage_vstart", build_rvv_h_gstage_vstart, 3),
 ]

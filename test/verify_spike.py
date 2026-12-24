@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 # SPDX-License-Identifier: MIT
-"""Real Spike --log-commits tandem verification for DitDah-A3 (RV64GC+B+Zicond+Zcb+Zfa+Zfhmin+Priv+PMP16)."""
+"""Real Spike --log-commits tandem verification for DitDah-A3 (RVA23+H+Zbc+Zfh+Zfbfmin+Zawrs+Zicbo+Smstateen+Sscofpmf)."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ import priv_pmp_helpers as pp
 import rv64_scalar_ext_helpers as sx
 import rv64i_model as rv
 import rvc_helpers as rvc
+import rvc_xpage_suites as rvx
 import rvv_spike_suites as rvs
 import verify_ooo
 
@@ -34,8 +35,9 @@ HALT_ADDR = BASE_ADDR + 4
 MEM_SIZE = 1048576
 
 SPIKE_ISA = (
-    "rv64imafdcvh_zicsr_zifencei_zba_zbb_zbs_zicond_zcb_zcmop_zimop_zfa_zfhmin"
-    "_zvfh_zvfbfmin_zvbb_zvkt_zvl128b_sstc_svinval_svpbmt_svnapot_ssnpm_smnpm"
+    "rv64imafdcvh_zicsr_zifencei_zicntr_zihpm_zba_zbb_zbs_zbc_zicond_zcb_zcmop_zimop"
+    "_zfa_zfhmin_zfh_zfbfmin_zawrs_zicbom_zicboz_smstateen_sscofpmf"
+    "_zvfh_zvfbfmin_zvfbfwma_zvbb_zvkt_zvl128b_sstc_svinval_svpbmt_svnapot_ssnpm_smnpm"
 )
 
 SPIKE_TB_SIM_CPP = verify_ooo.SIM_CPP.replace(
@@ -47,6 +49,9 @@ SPIKE_TB_SIM_CPP = verify_ooo.SIM_CPP.replace(
 ).replace(
     "uint64_t a = (aw_q.front().addr & ~0xFULL) + uint64_t(cur_w_beat) * 16ULL;\n      if (a + 16 <= MEM_SIZE) {",
     "uint64_t raw_a = (aw_q.front().addr & ~0xFULL) + uint64_t(cur_w_beat) * 16ULL;\n      uint64_t a = raw_a - MEM_BASE;\n      if (raw_a >= MEM_BASE && a + 16 <= MEM_SIZE) {",
+).replace(
+    "if (cause == 3ULL || cause == 11ULL) saw_stop = true;",
+    "if (cause == 11ULL || (cause == 3ULL && (priv == 3 || npc == 0x80000004ULL))) saw_stop = true;",
 )
 
 SPIKE_COMMIT_RE = re.compile(
@@ -443,6 +448,8 @@ def build_spike_programs() -> dict[str, tuple[bytes, int]]:
         progs[mmu_name] = (builder(), 3)
     for rvv_name, builder, cause in rvs.RVV_SPIKE_SUITES:
         progs[rvv_name] = (builder(), cause)
+    for xpage_name, (builder, cause) in rvx.RVC_XPAGE_SPIKE_SUITES.items():
+        progs[xpage_name] = (builder(), cause)
     return progs
 
 
@@ -491,6 +498,7 @@ def main() -> int:
         cfg_path.write_text(
             json.dumps({
                 "resetVector": BASE_ADDR,
+                "enableZvfbfwma": True,
                 "memoryRegions": [{
                     "base": str(BASE_ADDR),
                     "size": str(MEM_SIZE),

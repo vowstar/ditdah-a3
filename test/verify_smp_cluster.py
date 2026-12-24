@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 # SPDX-License-Identifier: MIT
-"""Multi-core DitDahA3Cluster SMP verification gate (2-core, 4-core & 5-core GroupMux CHI-E)."""
+"""Multi-core DitDahA3Cluster SMP verification gate (Crossbar/Ring, 2c/4c/5c/8c VLEN=256, RVV 1.0, L1D prefetch)."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ DRAM_BASE = 0x8000_0000
 DRAM_SIZE = 0x0020_0000  # 2 MiB
 CLINT_BASE = 0x0200_0000
 CLINT_SIZE = 0x0001_0000
+MMIO_GUARD_BASE = 0x1000_0000
+MMIO_GUARD_SIZE = 0x0000_1000
 
 # Shared mailbox / test data addresses inside DRAM
 TEST_DONE_ADDR = 0x8000_F000
@@ -75,6 +77,28 @@ T5_H1_OK = 0x8005_8040
 T5_LINES = 12
 T5_STRIDE = 0x400  # 1024B maps all 12 lines to L2 set 0 (8-way 8 KiB L2) -> forces 4+ dirty L2 evictions into L3
 
+# Test 6: Multi-hart coherent RVV 1.0 (vse32.v -> atomic flag -> vle32.v + vadd.vv + vredsum.vs + vse32.v -> verify)
+T6_VEC_A = 0x8006_0000
+T6_VEC_B = 0x8006_0080
+T6_VEC_C = 0x8006_0100
+T6_FLAG_H0 = 0x8006_0200
+T6_FLAG_H1 = 0x8006_0240
+T6_H1_REDSUM = 0x8006_0280
+T6_H0_VERIFY = 0x8006_02C0
+T6_N_ELEMS = 32
+T6_EXP_REDSUM = sum(0x3000 + 2 * i for i in range(T6_N_ELEMS))
+
+# Test 7: L1D hardware stride prefetcher + MMIO/device non-speculative guard
+T7_STREAM_BASE = 0x8007_0000
+T7_STREAM_BASE2 = 0x8007_1000
+T7_FLAG_READY = 0x8007_2000
+T7_H1_SUM1 = 0x8007_2040
+T7_H1_SUM2 = 0x8007_2080
+T7_MMIO_SUM = 0x8007_20C0
+T7_H1_DONE = 0x8007_2100
+T7_LINES_P0 = 64
+T7_LINES_P1 = 32
+
 CSR_MSTATUS = 0x300
 CSR_MEDELEG = 0x302
 CSR_MIDELEG = 0x303
@@ -119,6 +143,42 @@ def AMOADD_D(rd: int, rs1: int, rs2: int, aq: int = 0, rl: int = 0) -> int:
 
 def AMOSWAP_D(rd: int, rs1: int, rs2: int, aq: int = 0, rl: int = 0) -> int:
     return AMO_D(0x01, rd, rs1, rs2, aq, rl)
+
+
+def VSETVLI(rd: int, rs1: int, vtypei: int) -> int:
+    return ((vtypei & 0x7FF) << 20) | ((rs1 & 0x1F) << 15) | (7 << 12) | ((rd & 0x1F) << 7) | 0x57
+
+
+def VLE32_V(vd: int, rs1: int, vm: int = 1) -> int:
+    return ((vm & 1) << 25) | ((rs1 & 0x1F) << 15) | (6 << 12) | ((vd & 0x1F) << 7) | 0x07
+
+
+def VSE32_V(vs3: int, rs1: int, vm: int = 1) -> int:
+    return ((vm & 1) << 25) | ((rs1 & 0x1F) << 15) | (6 << 12) | ((vs3 & 0x1F) << 7) | 0x27
+
+
+def VADD_VV(vd: int, vs2: int, vs1: int, vm: int = 1) -> int:
+    return ((vm & 1) << 25) | ((vs2 & 0x1F) << 20) | ((vs1 & 0x1F) << 15) | (0 << 12) | ((vd & 0x1F) << 7) | 0x57
+
+
+def VADD_VX(vd: int, vs2: int, rs1: int, vm: int = 1) -> int:
+    return ((vm & 1) << 25) | ((vs2 & 0x1F) << 20) | ((rs1 & 0x1F) << 15) | (4 << 12) | ((vd & 0x1F) << 7) | 0x57
+
+
+def VID_V(vd: int, vm: int = 1) -> int:
+    return (0x14 << 26) | ((vm & 1) << 25) | (17 << 15) | (2 << 12) | ((vd & 0x1F) << 7) | 0x57
+
+
+def VMV_V_X(vd: int, rs1: int) -> int:
+    return (0x17 << 26) | (1 << 25) | ((rs1 & 0x1F) << 15) | (4 << 12) | ((vd & 0x1F) << 7) | 0x57
+
+
+def VREDSUM_VS(vd: int, vs2: int, vs1: int, vm: int = 1) -> int:
+    return ((vm & 1) << 25) | ((vs2 & 0x1F) << 20) | ((vs1 & 0x1F) << 15) | (2 << 12) | ((vd & 0x1F) << 7) | 0x57
+
+
+def VMV_X_S(rd: int, vs2: int) -> int:
+    return (0x10 << 26) | (1 << 25) | ((vs2 & 0x1F) << 20) | (2 << 12) | ((rd & 0x1F) << 7) | 0x57
 
 
 class Asm:
@@ -816,6 +876,263 @@ def build_test5_l3_eviction_hit(harts: int) -> bytes:
     return a.build()
 
 
+def build_test6_vector_smp(harts: int) -> bytes:
+    """Test 6: Multi-hart coherent RVV 1.0 (vse32.v -> atomic flag -> vle32.v+vadd.vv+vredsum.vs+vse32.v -> verify)."""
+    a = Asm()
+    a.emit(pp.csrr(S0, CSR_MHARTID))
+    a.emit(rv.ADDI(S5, ZERO, 1))
+    # Enable mstatus.FS (0x2000) and mstatus.VS (0x0200) for RVV 1.0 execution
+    a.li32(T0, 0x2200)
+    a.emit(pp.csrs(CSR_MSTATUS, T0))
+    a.beq(S0, ZERO, "t6_h0")
+    a.beq(S0, S5, "t6_h1")
+    a.label("t6_park_other")
+    a.j("t6_park_other")
+
+    # Hart 0: produce A[i]=0x1000+i and B[i]=0x2000+i (i=0..31) via wide vse32.v into dirty WB L1D/L2
+    a.label("t6_h0")
+    a.li64(A0, T6_VEC_A)
+    a.li64(A1, T6_VEC_B)
+    a.emit(rv.ADDI(S1, ZERO, T6_N_ELEMS))
+    a.emit(rv.ADDI(S2, ZERO, 0))
+    a.li32(S3, 0x1000)
+    a.li32(S4, 0x2000)
+    a.label("t6_h0_wr")
+    a.emit(VSETVLI(T0, S1, 0xD0))  # e32, m1, ta, ma (works for VLEN=128/256/512)
+    a.emit(VID_V(1))
+    a.emit(VADD_VX(2, 1, S2))
+    a.emit(VADD_VX(3, 2, S3))
+    a.emit(VSE32_V(3, A0))
+    a.emit(VADD_VX(4, 2, S4))
+    a.emit(VSE32_V(4, A1))
+    a.emit(rv.SLLI(T1, T0, 2))
+    a.emit(rv.ADD(A0, A0, T1))
+    a.emit(rv.ADD(A1, A1, T1))
+    a.emit(rv.ADD(S2, S2, T0))
+    a.emit(rv.SUB(S1, S1, T0))
+    a.bne(S1, ZERO, "t6_h0_wr")
+
+    a.emit(FENCE_RW())
+    a.li64(A2, T6_FLAG_H0)
+    a.emit(AMOSWAP_D(ZERO, A2, S5, rl=1))
+
+    # Wait for Hart 1 vector reduction + vse32.v completion
+    a.li64(A3, T6_FLAG_H1)
+    a.label("t6_h0_wait_h1")
+    a.emit(rv.LD(T0, A3, 0))
+    a.beq(T0, ZERO, "t6_h0_wait_h1")
+    a.emit(FENCE_RW())
+
+    # Hart 0 reads back C via coherent vle32.v + vredsum.vs and checks every element
+    a.li64(A0, T6_VEC_C)
+    a.emit(rv.ADDI(S1, ZERO, T6_N_ELEMS))
+    a.emit(rv.ADDI(S6, ZERO, 0))
+    a.label("t6_h0_vred")
+    a.emit(VSETVLI(T0, S1, 0xD0))
+    a.emit(VLE32_V(1, A0))
+    a.emit(VMV_V_X(5, ZERO))
+    a.emit(VREDSUM_VS(4, 1, 5))
+    a.emit(VMV_X_S(T1, 4))
+    a.emit(rv.ADD(S6, S6, T1))
+    a.emit(rv.SLLI(T2, T0, 2))
+    a.emit(rv.ADD(A0, A0, T2))
+    a.emit(rv.SUB(S1, S1, T0))
+    a.bne(S1, ZERO, "t6_h0_vred")
+
+    a.emit(rv.ADDI(S4, ZERO, 1))  # ok = 1
+    a.li64(T0, T6_EXP_REDSUM)
+    a.beq(S6, T0, "t6_h0_red_ok")
+    a.emit(rv.ADDI(S4, ZERO, 0))
+    a.label("t6_h0_red_ok")
+    a.li64(A2, T6_H1_REDSUM)
+    a.emit(rv.LD(T1, A2, 0))
+    a.beq(T1, T0, "t6_h0_h1sum_ok")
+    a.emit(rv.ADDI(S4, ZERO, 0))
+    a.label("t6_h0_h1sum_ok")
+
+    # Element-wise check of all 32 uint32 elements: C[i] == 0x3000 + 2*i
+    a.li64(A0, T6_VEC_C)
+    a.emit(rv.ADDI(T0, ZERO, 0))
+    a.emit(rv.ADDI(T4, ZERO, T6_N_ELEMS))
+    a.li32(S3, 0x3000)
+    a.label("t6_h0_elem_chk")
+    a.emit(rv.LWU(T1, A0, 0))
+    a.emit(rv.SLLI(T2, T0, 1))
+    a.emit(rv.ADD(T2, T2, S3))
+    a.beq(T1, T2, "t6_h0_elem_ok")
+    a.emit(rv.ADDI(S4, ZERO, 0))
+    a.label("t6_h0_elem_ok")
+    a.emit(rv.ADDI(A0, A0, 4))
+    a.emit(rv.ADDI(T0, T0, 1))
+    a.blt(T0, T4, "t6_h0_elem_chk")
+
+    a.li64(A2, T6_H0_VERIFY)
+    a.emit(rv.SD(A2, S4, 0))
+    a.emit(FENCE_RW())
+    a.li64(A3, TEST_DONE_ADDR)
+    a.li64(T0, 0x600D_0006)
+    a.emit(rv.SD(A3, T0, 0))
+    a.label("t6_h0_park")
+    a.j("t6_h0_park")
+
+    # Hart 1: wait atomic flag, load A & B via vle32.v, compute C=A+B via vadd.vv, store C via vse32.v & reduce
+    a.label("t6_h1")
+    a.li64(A2, T6_FLAG_H0)
+    a.label("t6_h1_wait")
+    a.emit(rv.LD(T0, A2, 0))
+    a.beq(T0, ZERO, "t6_h1_wait")
+    a.emit(FENCE_RW())
+
+    a.li64(A0, T6_VEC_A)
+    a.li64(A1, T6_VEC_B)
+    a.li64(A2, T6_VEC_C)
+    a.emit(rv.ADDI(S1, ZERO, T6_N_ELEMS))
+    a.emit(rv.ADDI(S6, ZERO, 0))
+    a.label("t6_h1_loop")
+    a.emit(VSETVLI(T0, S1, 0xD0))
+    a.emit(VLE32_V(1, A0))
+    a.emit(VLE32_V(2, A1))
+    a.emit(VADD_VV(3, 1, 2))
+    a.emit(VSE32_V(3, A2))
+    a.emit(VMV_V_X(5, ZERO))
+    a.emit(VREDSUM_VS(4, 3, 5))
+    a.emit(VMV_X_S(T1, 4))
+    a.emit(rv.ADD(S6, S6, T1))
+    a.emit(rv.SLLI(T2, T0, 2))
+    a.emit(rv.ADD(A0, A0, T2))
+    a.emit(rv.ADD(A1, A1, T2))
+    a.emit(rv.ADD(A2, A2, T2))
+    a.emit(rv.SUB(S1, S1, T0))
+    a.bne(S1, ZERO, "t6_h1_loop")
+
+    a.li64(A3, T6_H1_REDSUM)
+    a.emit(rv.SD(A3, S6, 0))
+    a.emit(FENCE_RW())
+    a.li64(A4, T6_FLAG_H1)
+    a.emit(AMOSWAP_D(ZERO, A4, S5, rl=1))
+    a.label("t6_h1_park")
+    a.j("t6_h1_park")
+    return a.build()
+
+
+def build_test7_l1d_prefetch(harts: int) -> bytes:
+    """Test 7: L1D hardware stride prefetcher across 4 KiB pages + non-speculative MMIO/device guard."""
+    a = Asm()
+    a.emit(pp.csrr(S0, CSR_MHARTID))
+    a.emit(rv.ADDI(S1, ZERO, 1))
+    a.beq(S0, ZERO, "t7_h0")
+    a.beq(S0, S1, "t7_h1")
+    a.label("t7_park_other")
+    a.j("t7_park_other")
+
+    # Hart 0: populate page 0 (64 lines, stride 64B) and page 1 (32 lines, stride 128B)
+    a.label("t7_h0")
+    a.li64(A0, T7_STREAM_BASE)
+    a.li64(S2, 0x7700_0000_0000_0000)
+    a.emit(rv.ADDI(T0, ZERO, 0))
+    a.emit(rv.ADDI(T4, ZERO, T7_LINES_P0))
+    a.label("t7_h0_p0")
+    a.emit(rv.SLLI(T1, T0, 16))
+    a.emit(rv.ORI(T1, T1, 0x71))
+    a.emit(rv.OR(T1, T1, S2))
+    a.emit(rv.SD(A0, T1, 0))
+    a.emit(rv.ADDI(A0, A0, 64))
+    a.emit(rv.ADDI(T0, T0, 1))
+    a.blt(T0, T4, "t7_h0_p0")
+
+    a.li64(A0, T7_STREAM_BASE2)
+    a.li64(S2, 0x7800_0000_0000_0000)
+    a.emit(rv.ADDI(T0, ZERO, 0))
+    a.emit(rv.ADDI(T4, ZERO, T7_LINES_P1))
+    a.label("t7_h0_p1")
+    a.emit(rv.SLLI(T1, T0, 16))
+    a.emit(rv.ORI(T1, T1, 0x72))
+    a.emit(rv.OR(T1, T1, S2))
+    a.emit(rv.SD(A0, T1, 0))
+    a.emit(rv.ADDI(A0, A0, 128))
+    a.emit(rv.ADDI(T0, T0, 1))
+    a.blt(T0, T4, "t7_h0_p1")
+
+    a.emit(FENCE_RW())
+    a.li64(A1, T7_FLAG_READY)
+    a.emit(rv.SD(A1, S1, 0))
+    a.emit(FENCE_RW())
+
+    # Hart 0 issues exactly 4 stride-+64B device reads to MMIO_GUARD_BASE (must NEVER trigger speculative prefetch!)
+    a.li64(A2, MMIO_GUARD_BASE)
+    a.emit(rv.ADDI(S6, ZERO, 0))
+    a.emit(rv.ADDI(T0, ZERO, 0))
+    a.emit(rv.ADDI(T4, ZERO, 4))
+    a.label("t7_mmio_rd")
+    a.emit(rv.LD(T1, A2, 0))
+    a.emit(rv.ADD(S6, S6, T1))
+    a.emit(rv.ADDI(A2, A2, 64))
+    a.emit(rv.ADDI(T0, T0, 1))
+    a.blt(T0, T4, "t7_mmio_rd")
+
+    a.li64(A3, T7_MMIO_SUM)
+    a.emit(rv.SD(A3, S6, 0))
+    a.emit(FENCE_RW())
+
+    # Wait for Hart 1 to finish streaming both pages
+    a.li64(A4, T7_H1_DONE)
+    a.label("t7_h0_wait_h1")
+    a.emit(rv.LD(T0, A4, 0))
+    a.beq(T0, ZERO, "t7_h0_wait_h1")
+    a.emit(FENCE_RW())
+    a.li64(A5, TEST_DONE_ADDR)
+    a.li64(T0, 0x600D_0007)
+    a.emit(rv.SD(A5, T0, 0))
+    a.label("t7_h0_park")
+    a.j("t7_h0_park")
+
+    # Hart 1: stream stride +64B (delta=+1) across page 0 and stride +128B (delta=+2) across page 1
+    a.label("t7_h1")
+    a.li64(A1, T7_FLAG_READY)
+    a.label("t7_h1_wait")
+    a.emit(rv.LD(T0, A1, 0))
+    a.beq(T0, ZERO, "t7_h1_wait")
+    a.emit(FENCE_RW())
+
+    a.li64(A0, T7_STREAM_BASE)
+    a.emit(rv.ADDI(S5, ZERO, 0))
+    a.emit(rv.ADDI(T0, ZERO, 0))
+    a.emit(rv.ADDI(T4, ZERO, T7_LINES_P0))
+    a.label("t7_h1_p0")
+    a.emit(rv.LD(T1, A0, 0))
+    a.emit(rv.XOR(S5, S5, T1))
+    a.emit(rv.ADDI(T2, T0, 1))
+    a.emit(rv.ADD(S5, S5, T2))
+    a.emit(rv.ADDI(A0, A0, 64))
+    a.emit(rv.ADDI(T0, T0, 1))
+    a.blt(T0, T4, "t7_h1_p0")
+    a.li64(A2, T7_H1_SUM1)
+    a.emit(rv.SD(A2, S5, 0))
+
+    a.li64(A0, T7_STREAM_BASE2)
+    a.emit(rv.ADDI(S6, ZERO, 0))
+    a.emit(rv.ADDI(T0, ZERO, 0))
+    a.emit(rv.ADDI(T4, ZERO, T7_LINES_P1))
+    a.label("t7_h1_p1")
+    a.emit(rv.LD(T1, A0, 0))
+    a.emit(rv.XOR(S6, S6, T1))
+    a.emit(rv.ADDI(T2, T0, 1))
+    a.emit(rv.ADD(S6, S6, T2))
+    a.emit(rv.ADDI(A0, A0, 128))
+    a.emit(rv.ADDI(T0, T0, 1))
+    a.blt(T0, T4, "t7_h1_p1")
+    a.li64(A3, T7_H1_SUM2)
+    a.emit(rv.SD(A3, S6, 0))
+
+    a.emit(FENCE_RW())
+    a.li64(A4, T7_H1_DONE)
+    a.emit(rv.SD(A4, S1, 0))
+    a.emit(FENCE_RW())
+    a.label("t7_h1_park")
+    a.j("t7_h1_park")
+    return a.build()
+
+
 CPP_HARNESS = r"""\
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 // SPDX-License-Identifier: MIT
@@ -832,6 +1149,14 @@ CPP_HARNESS = r"""\
 
 static constexpr uint64_t DRAM_BASE = 0x80000000ULL;
 static constexpr uint64_t DRAM_SIZE = 0x00200000ULL;
+static constexpr uint64_t MMIO_GUARD_BASE = 0x10000000ULL;
+static constexpr uint64_t MMIO_GUARD_SIZE = 0x00001000ULL;
+
+#ifdef DITDAH_USE_AXI5
+#define EXT_AXI(field) dut.axi5_##field
+#else
+#define EXT_AXI(field) dut.axi_##field
+#endif
 
 static uint64_t read_u64_le(const std::vector<uint8_t>& mem, uint64_t paddr) {
   uint64_t off = paddr - DRAM_BASE;
@@ -870,6 +1195,14 @@ struct ClusterSim {
   uint64_t cycles = 0;
   uint64_t axi_reads = 0;
   uint64_t axi_writes = 0;
+  uint64_t mmio_ar_count = 0;
+  bool mmio_speculative_ar = false;
+  uint64_t awakeup_rises = 0;
+  bool prev_awkp = false;
+  bool prev_ar_stall = false;
+  bool prev_aw_stall = false;
+  bool prev_w_stall = false;
+  bool axi5_proto_err = false;
 
   ClusterSim() : dram(DRAM_SIZE, 0) {}
 
@@ -909,11 +1242,11 @@ struct ClusterSim {
     dut.clock = 0;
     dut.irqExternalM = 0;
     dut.irqExternalS = 0;
-    dut.axi_ar_ready = 0;
-    dut.axi_r_valid = 0;
-    dut.axi_aw_ready = 0;
-    dut.axi_w_ready = 0;
-    dut.axi_b_valid = 0;
+    EXT_AXI(ar_ready) = 0;
+    EXT_AXI(r_valid) = 0;
+    EXT_AXI(aw_ready) = 0;
+    EXT_AXI(w_ready) = 0;
+    EXT_AXI(b_valid) = 0;
     clear_dma_inputs();
     for (int i = 0; i < 8; i++) {
       dut.clock = 0;
@@ -922,15 +1255,19 @@ struct ClusterSim {
       dut.eval();
     }
     dut.reset = 0;
+    prev_awkp = false;
+    prev_ar_stall = false;
+    prev_aw_stall = false;
+    prev_w_stall = false;
     dut.clock = 0;
     dut.eval();
   }
 
   void step_cycle() {
-    // Drive AXI4 DRAM slave outputs before posedge
-    dut.axi_ar_ready = (rd_q.size() < 8) ? 1 : 0;
-    dut.axi_aw_ready = (wr_q.size() < 8) ? 1 : 0;
-    dut.axi_w_ready  = (!wr_q.empty() && b_q.size() < 8) ? 1 : 0;
+    // Drive AXI4/AXI5 DRAM + MMIO slave outputs before posedge
+    EXT_AXI(ar_ready) = (rd_q.size() < 8) ? 1 : 0;
+    EXT_AXI(aw_ready) = (wr_q.size() < 8) ? 1 : 0;
+    EXT_AXI(w_ready)  = (!wr_q.empty() && b_q.size() < 8) ? 1 : 0;
 
     if (!rd_q.empty()) {
       auto& r = rd_q.front();
@@ -940,55 +1277,75 @@ struct ClusterSim {
       if (beat_addr >= DRAM_BASE && beat_addr + 16 <= DRAM_BASE + DRAM_SIZE) {
         uint64_t off = beat_addr - DRAM_BASE;
         std::memcpy(w, &dram[off], 16);
+      } else if (beat_addr >= MMIO_GUARD_BASE && beat_addr + 16 <= MMIO_GUARD_BASE + MMIO_GUARD_SIZE) {
+        w[0] = 0xDE010000U | uint32_t(beat_addr - MMIO_GUARD_BASE);
       } else {
         resp = 2;
       }
-      dut.axi_r_valid = 1;
-      dut.axi_r_bits_id = r.id;
-      for (int i = 0; i < 4; i++) dut.axi_r_bits_data[i] = w[i];
-      dut.axi_r_bits_resp = resp;
-      dut.axi_r_bits_last = (r.beat == r.len) ? 1 : 0;
+      EXT_AXI(r_valid) = 1;
+      EXT_AXI(r_bits_id) = r.id;
+      for (int i = 0; i < 4; i++) EXT_AXI(r_bits_data)[i] = w[i];
+      EXT_AXI(r_bits_resp) = resp;
+      EXT_AXI(r_bits_last) = (r.beat == r.len) ? 1 : 0;
     } else {
-      dut.axi_r_valid = 0;
-      dut.axi_r_bits_id = 0;
-      for (int i = 0; i < 4; i++) dut.axi_r_bits_data[i] = 0;
-      dut.axi_r_bits_resp = 0;
-      dut.axi_r_bits_last = 0;
+      EXT_AXI(r_valid) = 0;
+      EXT_AXI(r_bits_id) = 0;
+      for (int i = 0; i < 4; i++) EXT_AXI(r_bits_data)[i] = 0;
+      EXT_AXI(r_bits_resp) = 0;
+      EXT_AXI(r_bits_last) = 0;
     }
 
     if (!b_q.empty()) {
-      dut.axi_b_valid = 1;
-      dut.axi_b_bits_id = b_q.front();
-      dut.axi_b_bits_resp = 0;
+      EXT_AXI(b_valid) = 1;
+      EXT_AXI(b_bits_id) = b_q.front();
+      EXT_AXI(b_bits_resp) = 0;
     } else {
-      dut.axi_b_valid = 0;
-      dut.axi_b_bits_id = 0;
-      dut.axi_b_bits_resp = 0;
+      EXT_AXI(b_valid) = 0;
+      EXT_AXI(b_bits_id) = 0;
+      EXT_AXI(b_bits_resp) = 0;
     }
 
     dut.clock = 0;
     dut.eval();
 
-    bool ar_fire = dut.axi_ar_valid && dut.axi_ar_ready;
-    bool r_fire  = dut.axi_r_valid && dut.axi_r_ready;
-    bool aw_fire = dut.axi_aw_valid && dut.axi_aw_ready;
-    bool w_fire  = dut.axi_w_valid && dut.axi_w_ready;
-    bool b_fire  = dut.axi_b_valid && dut.axi_b_ready;
+    bool ar_fire = EXT_AXI(ar_valid) && EXT_AXI(ar_ready);
+    bool r_fire  = EXT_AXI(r_valid) && EXT_AXI(r_ready);
+    bool aw_fire = EXT_AXI(aw_valid) && EXT_AXI(aw_ready);
+    bool w_fire  = EXT_AXI(w_valid) && EXT_AXI(w_ready);
+    bool b_fire  = EXT_AXI(b_valid) && EXT_AXI(b_ready);
 
-    uint8_t ar_id = dut.axi_ar_bits_id;
-    uint64_t ar_addr = dut.axi_ar_bits_addr;
-    uint8_t ar_len = dut.axi_ar_bits_len;
-    uint8_t ar_size = dut.axi_ar_bits_size;
+#ifdef DITDAH_USE_AXI5
+    bool awkp = dut.axi5_awakeup != 0;
+    if (!prev_awkp && awkp) awakeup_rises++;
+    if ((EXT_AXI(ar_valid) || EXT_AXI(aw_valid) || EXT_AXI(w_valid)) && !(awkp && prev_awkp)) {
+      axi5_proto_err = true;
+    }
+    if ((prev_ar_stall || prev_aw_stall || prev_w_stall) && !awkp) {
+      axi5_proto_err = true;
+    }
+    if (aw_fire && dut.axi5_aw_bits_atop != 0) {
+      axi5_proto_err = true;
+    }
+    prev_ar_stall = EXT_AXI(ar_valid) && !EXT_AXI(ar_ready);
+    prev_aw_stall = EXT_AXI(aw_valid) && !EXT_AXI(aw_ready);
+    prev_w_stall  = EXT_AXI(w_valid)  && !EXT_AXI(w_ready);
+    prev_awkp = awkp;
+#endif
 
-    uint8_t aw_id = dut.axi_aw_bits_id;
-    uint64_t aw_addr = dut.axi_aw_bits_addr;
-    uint8_t aw_len = dut.axi_aw_bits_len;
-    uint8_t aw_size = dut.axi_aw_bits_size;
+    uint8_t ar_id = EXT_AXI(ar_bits_id);
+    uint64_t ar_addr = EXT_AXI(ar_bits_addr);
+    uint8_t ar_len = EXT_AXI(ar_bits_len);
+    uint8_t ar_size = EXT_AXI(ar_bits_size);
+
+    uint8_t aw_id = EXT_AXI(aw_bits_id);
+    uint64_t aw_addr = EXT_AXI(aw_bits_addr);
+    uint8_t aw_len = EXT_AXI(aw_bits_len);
+    uint8_t aw_size = EXT_AXI(aw_bits_size);
 
     uint32_t wdata[4];
-    for (int i = 0; i < 4; i++) wdata[i] = dut.axi_w_bits_data[i];
-    uint16_t wstrb = dut.axi_w_bits_strb;
-    bool wlast = dut.axi_w_bits_last;
+    for (int i = 0; i < 4; i++) wdata[i] = EXT_AXI(w_bits_data)[i];
+    uint16_t wstrb = EXT_AXI(w_bits_strb);
+    bool wlast = EXT_AXI(w_bits_last);
 
     dut.clock = 1;
     dut.eval();
@@ -1003,6 +1360,12 @@ struct ClusterSim {
       }
     }
     if (ar_fire) {
+      if (ar_addr >= MMIO_GUARD_BASE && ar_addr < MMIO_GUARD_BASE + MMIO_GUARD_SIZE) {
+        mmio_ar_count++;
+        if (ar_len != 0 || (ar_addr - MMIO_GUARD_BASE) >= 0x100ULL) {
+          mmio_speculative_ar = true;
+        }
+      }
       rd_q.push_back(AxiRdReq{ar_id, ar_addr, ar_len, ar_size, 0});
     }
     if (b_fire) {
@@ -1211,6 +1574,8 @@ int main(int argc, char** argv) {
   else if (test_name == "t3_ipi_sv48") done_expected = 0x600D0003ULL;
   else if (test_name == "t4_coherent_dma") done_expected = 0x600D0004ULL;
   else if (test_name == "t5_l3_eviction_hit") done_expected = 0x600D0005ULL;
+  else if (test_name == "t6_vector_smp") done_expected = 0x600D0006ULL;
+  else if (test_name == "t7_l1d_prefetch") done_expected = 0x600D0007ULL;
   else {
     std::fprintf(stderr, "Unknown test_name: %s\n", test_name.c_str());
     return 2;
@@ -1356,32 +1721,119 @@ int main(int argc, char** argv) {
   } else if (test_name == "t5_l3_eviction_hit") {
     uint64_t h1_ok = 0;
     sim.dma_read_u64(0x80058040ULL, h1_ok, max_cycles + 4096);
+    if (corrupt_neg) h1_ok ^= 1ULL;
     if (h1_ok != 1ULL) {
       std::fprintf(stderr, "FAIL t5 l3_eviction_hit h1_ok=%llu\n", (unsigned long long)h1_ok);
       ok = false;
     }
+  } else if (test_name == "t6_vector_smp") {
+    uint64_t h0_ok = 0, h1_sum = 0;
+    sim.dma_read_u64(0x800602C0ULL, h0_ok, max_cycles + 4096);
+    sim.dma_read_u64(0x80060280ULL, h1_sum, max_cycles + 4096);
+    uint64_t exp_sum = 0;
+    for (int i = 0; i < 32; i++) exp_sum += uint64_t(0x3000 + 2 * i);
+    if (corrupt_neg) exp_sum ^= 1ULL;
+    if (h0_ok != 1ULL || h1_sum != exp_sum) {
+      std::fprintf(stderr, "FAIL t6 vector_smp h0_ok=%llu h1_sum=0x%llx exp=0x%llx\n",
+                   (unsigned long long)h0_ok, (unsigned long long)h1_sum, (unsigned long long)exp_sum);
+      ok = false;
+    }
+    for (int line = 0; line < 2; line++) {
+      uint64_t c_line[8] = {0};
+      sim.dma_read_64b(0x80060100ULL + uint64_t(line) * 64ULL, c_line, max_cycles + 4096);
+      for (int w = 0; w < 8; w++) {
+        uint32_t lo = uint32_t(c_line[w] & 0xFFFFFFFFULL);
+        uint32_t hi = uint32_t(c_line[w] >> 32);
+        uint32_t idx0 = uint32_t(line * 16 + w * 2);
+        uint32_t exp0 = 0x3000u + 2u * idx0;
+        uint32_t exp1 = 0x3000u + 2u * (idx0 + 1u);
+        if (lo != exp0 || hi != exp1) {
+          std::fprintf(stderr, "FAIL t6 vec_c[%u]=0x%x/0x%x exp=0x%x/0x%x\n", idx0, lo, hi, exp0, exp1);
+          ok = false;
+        }
+      }
+    }
+  } else if (test_name == "t7_l1d_prefetch") {
+    uint64_t sum1 = 0, sum2 = 0, mmio_sum = 0;
+    sim.dma_read_u64(0x80072040ULL, sum1, max_cycles + 4096);
+    sim.dma_read_u64(0x80072080ULL, sum2, max_cycles + 4096);
+    sim.dma_read_u64(0x800720C0ULL, mmio_sum, max_cycles + 4096);
+    uint64_t exp_sum1 = 0, exp_sum2 = 0;
+    for (int k = 0; k < 64; k++) {
+      uint64_t v = 0x7700000000000000ULL | (uint64_t(k) << 16) | 0x71ULL;
+      exp_sum1 ^= v;
+      exp_sum1 += uint64_t(k + 1);
+    }
+    for (int k = 0; k < 32; k++) {
+      uint64_t v = 0x7800000000000000ULL | (uint64_t(k) << 16) | 0x72ULL;
+      exp_sum2 ^= v;
+      exp_sum2 += uint64_t(k + 1);
+    }
+    uint64_t exp_mmio = 0x378040180ULL;
+    if (corrupt_neg) exp_sum1 ^= 1ULL;
+    if (sum1 != exp_sum1 || sum2 != exp_sum2 || mmio_sum != exp_mmio ||
+        sim.mmio_ar_count != 4ULL || sim.mmio_speculative_ar) {
+      std::fprintf(stderr,
+                   "FAIL t7 prefetch sum1=0x%llx(exp 0x%llx) sum2=0x%llx(exp 0x%llx) "
+                   "mmio=0x%llx(exp 0x%llx) mmio_ar=%llu spec=%d\n",
+                   (unsigned long long)sum1, (unsigned long long)exp_sum1,
+                   (unsigned long long)sum2, (unsigned long long)exp_sum2,
+                   (unsigned long long)mmio_sum, (unsigned long long)exp_mmio,
+                   (unsigned long long)sim.mmio_ar_count, int(sim.mmio_speculative_ar));
+      ok = false;
+    }
   }
+
+#ifdef DITDAH_USE_AXI5
+  if (sim.axi5_proto_err || sim.awakeup_rises == 0) {
+    std::fprintf(stderr, "FAIL axi5 protocol err=%d awakeup_rises=%llu\n",
+                 int(sim.axi5_proto_err), (unsigned long long)sim.awakeup_rises);
+    ok = false;
+  }
+#endif
 
   uint32_t l3_hits = 0;
 #ifdef DITDAH_HAS_L3
   l3_hits = static_cast<uint32_t>(sim.dut.l3HitCount);
 #endif
-  std::printf("{\"test\":\"%s\",\"harts\":%d,\"cycles\":%llu,\"snoops\":%u,\"l3_hits\":%u,\"axi_reads\":%llu,\"axi_writes\":%llu,\"pass\":%s}\n",
+  std::printf("{\"test\":\"%s\",\"harts\":%d,\"cycles\":%llu,\"snoops\":%u,\"l3_hits\":%u,\"axi_reads\":%llu,\"axi_writes\":%llu,\"mmio_ar\":%llu,\"awakeup_rises\":%llu,\"pass\":%s}\n",
               test_name.c_str(), harts, (unsigned long long)sim.cycles,
               (unsigned)sim.dut.snoopCount, (unsigned)l3_hits, (unsigned long long)sim.axi_reads,
-              (unsigned long long)sim.axi_writes, ok ? "true" : "false");
+              (unsigned long long)sim.axi_writes, (unsigned long long)sim.mmio_ar_count,
+              (unsigned long long)sim.awakeup_rises, ok ? "true" : "false");
   return ok ? 0 : 1;
 }
 """
 
 
-def cluster_config(harts: int, topology: str = "Crossbar", l3_cache_bytes: int = 0) -> dict:
+def cluster_config(
+    harts: int,
+    topology: str = "Crossbar",
+    l3_cache_bytes: int = 0,
+    *,
+    vector_vlen: int = 128,
+    vector_dlen: int = 128,
+    vector_mem_bits: int = 128,
+    vector_prf_entries: int = 64,
+    external_axi5: bool = False,
+    external_chi_mode: str = "None",
+    pmp_entries: int = 16,
+    enable_l1d_prefetch: bool = True,
+) -> dict:
     return {
         "resetVector": str(DRAM_BASE),
         "hartCount": harts,
         "l1DBytes": 4096,
+        "enableL1DPrefetch": enable_l1d_prefetch,
         "l2CacheBytes": 8192,
         "l3CacheBytes": l3_cache_bytes,
+        "pmpEntries": pmp_entries,
+        "enableVector": True,
+        "vectorVlen": vector_vlen,
+        "vectorDlen": vector_dlen,
+        "vectorMemBits": vector_mem_bits,
+        "vectorFmaPipes": 2,
+        "vectorPrfEntries": vector_prf_entries,
         "chiInterconnect": True,
         "chiTopology": topology,
         "chiNodeIdBits": 7,
@@ -1390,6 +1842,8 @@ def cluster_config(harts: int, topology: str = "Crossbar", l3_cache_bytes: int =
         "chiPipelineStages": 1,
         "chiEnableDct": True,
         "chiEnableDmt": True,
+        "externalChiMode": external_chi_mode,
+        "externalAxi5": external_axi5,
         "enableCoherentDma": True,
         "virtualAddressBits": 48,
         "enableSupervisor": True,
@@ -1398,6 +1852,16 @@ def cluster_config(harts: int, topology: str = "Crossbar", l3_cache_bytes: int =
             {
                 "base": str(CLINT_BASE),
                 "size": str(CLINT_SIZE),
+                "readable": True,
+                "writable": True,
+                "executable": False,
+                "device": True,
+                "atomic": False,
+                "dataCacheable": False,
+            },
+            {
+                "base": str(MMIO_GUARD_BASE),
+                "size": str(MMIO_GUARD_SIZE),
                 "readable": True,
                 "writable": True,
                 "executable": False,
@@ -1419,17 +1883,71 @@ def cluster_config(harts: int, topology: str = "Crossbar", l3_cache_bytes: int =
     }
 
 
+def _build_tag(
+    harts: int,
+    topology: str,
+    l3_cache_bytes: int,
+    vector_vlen: int,
+    external_axi5: bool,
+    pmp_entries: int,
+    enable_l1d_prefetch: bool,
+) -> str:
+    parts = [f"{harts}c", topology.lower()]
+    if l3_cache_bytes > 0:
+        parts.append(f"l3_{l3_cache_bytes}")
+    if vector_vlen != 128:
+        parts.append(f"v{vector_vlen}")
+    if external_axi5:
+        parts.append("axi5")
+    if pmp_entries == 0:
+        parts.append("pmp0")
+    if not enable_l1d_prefetch:
+        parts.append("nopf")
+    return "_".join(parts)
+
+
 def build_cluster_sim(
-    work_dir: Path, harts: int, topology: str, jobs: int, l3_cache_bytes: int = 0
+    work_dir: Path,
+    harts: int,
+    topology: str,
+    jobs: int,
+    l3_cache_bytes: int = 0,
+    *,
+    vector_vlen: int = 128,
+    vector_dlen: int = 128,
+    vector_mem_bits: int = 128,
+    vector_prf_entries: int = 64,
+    external_axi5: bool = False,
+    pmp_entries: int = 16,
+    enable_l1d_prefetch: bool = True,
 ) -> tuple[Path, float, float]:
-    tag = f"{harts}c_l3_{l3_cache_bytes}" if l3_cache_bytes > 0 else f"{harts}c"
+    tag = _build_tag(
+        harts, topology, l3_cache_bytes, vector_vlen, external_axi5, pmp_entries, enable_l1d_prefetch
+    )
     cfg_path = work_dir / f"cluster_{tag}.json"
     rtl_dir = work_dir / f"rtl_{tag}"
     obj_dir = work_dir / f"obj_{tag}"
     cpp_path = work_dir / "smp_tb.cpp"
     exe_path = obj_dir / "VDitDahA3Cluster"
 
-    cfg_text = json.dumps(cluster_config(harts, topology, l3_cache_bytes), indent=2) + "\n"
+    cfg_text = (
+        json.dumps(
+            cluster_config(
+                harts,
+                topology,
+                l3_cache_bytes,
+                vector_vlen=vector_vlen,
+                vector_dlen=vector_dlen,
+                vector_mem_bits=vector_mem_bits,
+                vector_prf_entries=vector_prf_entries,
+                external_axi5=external_axi5,
+                pmp_entries=pmp_entries,
+                enable_l1d_prefetch=enable_l1d_prefetch,
+            ),
+            indent=2,
+        )
+        + "\n"
+    )
     src_mtime = max(
         (p.stat().st_mtime for p in (REPO_ROOT / "ditdah_a3" / "src").glob("*.scala")),
         default=0.0,
@@ -1465,6 +1983,11 @@ def build_cluster_sim(
 
     waiver = [str(REPO_ROOT / "rtl" / "hardfloat_lint.vlt")] if (rtl_dir / "DitDahA3FloatLibrary.sv").is_file() else []
     j = str(min(max(1, jobs), 4))
+    cflags = "-O1 -std=c++17"
+    if l3_cache_bytes > 0:
+        cflags += " -DDITDAH_HAS_L3"
+    if external_axi5:
+        cflags += " -DDITDAH_USE_AXI5"
     t1 = time.monotonic()
     subprocess.run(
         [
@@ -1483,7 +2006,8 @@ def build_cluster_sim(
             "-Wno-PINCONNECTEMPTY",
             "-Wno-fatal",
             "-O1",
-            "-CFLAGS", "-O1 -std=c++17" + (" -DDITDAH_HAS_L3" if l3_cache_bytes > 0 else ""),
+            "-CFLAGS", cflags,
+            "-MAKEFLAGS", "OPT_FAST=-O1 OPT_SLOW=-O0",
             "--Mdir", str(obj_dir),
             *waiver,
             "-f", str(rtl_dir / "filelist.f"),
@@ -1505,21 +2029,46 @@ def run_suite_for_harts(
     tests_filter: list[str] | None = None,
     run_neg: bool = True,
     l3_cache_bytes: int = 0,
+    *,
+    vector_vlen: int = 128,
+    vector_dlen: int = 128,
+    vector_mem_bits: int = 128,
+    vector_prf_entries: int = 64,
+    external_axi5: bool = False,
+    pmp_entries: int = 16,
+    enable_l1d_prefetch: bool = True,
 ) -> dict:
-    exe, t_gen, t_bld = build_cluster_sim(work_dir, harts, topology, jobs, l3_cache_bytes=l3_cache_bytes)
+    tag = _build_tag(
+        harts, topology, l3_cache_bytes, vector_vlen, external_axi5, pmp_entries, enable_l1d_prefetch
+    )
+    exe, t_gen, t_bld = build_cluster_sim(
+        work_dir,
+        harts,
+        topology,
+        jobs,
+        l3_cache_bytes=l3_cache_bytes,
+        vector_vlen=vector_vlen,
+        vector_dlen=vector_dlen,
+        vector_mem_bits=vector_mem_bits,
+        vector_prf_entries=vector_prf_entries,
+        external_axi5=external_axi5,
+        pmp_entries=pmp_entries,
+        enable_l1d_prefetch=enable_l1d_prefetch,
+    )
     all_tests = [
         ("t1_coherence", build_test1_coherence(harts)),
         ("t2_atomics", build_test2_atomics(harts)),
         ("t3_ipi_sv48", build_test3_ipi_sv48(harts)),
         ("t4_coherent_dma", build_test4_coherent_dma(harts)),
         ("t5_l3_eviction_hit", build_test5_l3_eviction_hit(harts)),
+        ("t6_vector_smp", build_test6_vector_smp(harts)),
+        ("t7_l1d_prefetch", build_test7_l1d_prefetch(harts)),
     ]
     tests = [t for t in all_tests if tests_filter is None or t[0] in tests_filter]
     records: list[dict] = []
     total_l3_hits = 0
-    l3_label = f" l3={l3_cache_bytes}B" if l3_cache_bytes > 0 else ""
     for name, img in tests:
-        bin_path = work_dir / f"{name}_{harts}c.bin"
+        bin_path = work_dir / f"{name}_{tag}.bin"
         bin_path.write_bytes(img)
         t0 = time.monotonic()
         proc = subprocess.run(
@@ -1531,38 +2080,41 @@ def run_suite_for_harts(
         if proc.returncode != 0:
             print(proc.stdout)
             print(proc.stderr)
-            raise RuntimeError(f"SMP test {name} ({harts}c{l3_label}) FAILED")
+            raise RuntimeError(f"SMP test {name} ({tag}) FAILED")
         rec = json.loads(proc.stdout.strip().splitlines()[-1])
         rec["sim_s"] = round(dt, 3)
         total_l3_hits += int(rec.get("l3_hits", 0))
         records.append(rec)
         print(
-            f"PASS smp {harts}c{l3_label} {name:16s} cycles={rec['cycles']:6d} "
+            f"PASS smp {tag:22s} {name:18s} cycles={rec['cycles']:6d} "
             f"snoops={rec['snoops']:5d} l3_hits={rec.get('l3_hits', 0):5d} sim={dt:.2f}s"
         )
     if l3_cache_bytes > 0 and total_l3_hits == 0:
-        raise RuntimeError(f"SMP L3 suite ({harts}c, l3={l3_cache_bytes}B) recorded 0 L3 hits!")
+        raise RuntimeError(f"SMP L3 suite ({tag}) recorded 0 L3 hits!")
 
     neg_status = "SKIPPED"
-    if run_neg:
-        # Negative control: corrupted DMA WriteUniqueFull payload MUST fail the harness!
-        neg_bin = work_dir / f"t4_coherent_dma_{harts}c.bin"
-        if not neg_bin.is_file():
-            neg_bin.write_bytes(build_test4_coherent_dma(harts))
+    if run_neg and tests:
+        neg_name = "t4_coherent_dma" if any(n == "t4_coherent_dma" for n, _ in tests) else tests[-1][0]
+        neg_bin = work_dir / f"{neg_name}_{tag}.bin"
         neg_proc = subprocess.run(
-            [str(exe), "t4_coherent_dma", str(neg_bin), str(harts), str(max_cycles), "1"],
+            [str(exe), neg_name, str(neg_bin), str(harts), str(max_cycles), "1"],
             capture_output=True,
             text=True,
         )
         if neg_proc.returncode == 0:
-            raise RuntimeError(f"Negative control for {harts}c unexpectedly PASSED!")
-        neg_status = "CAUGHT"
-        print(f"PASS smp {harts}c negative_control CAUGHT")
+            raise RuntimeError(f"Negative control ({neg_name}) for {tag} unexpectedly PASSED!")
+        neg_status = f"CAUGHT:{neg_name}"
+        print(f"PASS smp {tag:22s} negative_control ({neg_name}) CAUGHT")
 
     return {
+        "tag": tag,
         "harts": harts,
         "topology": topology,
         "l3_cache_bytes": l3_cache_bytes,
+        "vector_vlen": vector_vlen,
+        "external_axi5": external_axi5,
+        "pmp_entries": pmp_entries,
+        "enable_l1d_prefetch": enable_l1d_prefetch,
         "rtl_gen_s": round(t_gen, 3),
         "compile_s": round(t_bld, 3),
         "tests": records,
@@ -1574,9 +2126,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=REPO_ROOT / "result" / "verify-smp")
     parser.add_argument("--harts", "--cores", dest="harts", type=int, action="append", default=[],
-                        help="Hart counts to verify (default: 2, 4, 2+L3 full + 5 GroupMux smoke)")
+                        help="Hart counts to verify (default: Crossbar 2c/2c-pmp0/4c/2c+L3/5c + Ring 4c/8c-v256-axi5)")
     parser.add_argument("--topology", default="Crossbar", choices=["Crossbar", "Ring"])
     parser.add_argument("--l3-bytes", type=int, default=0, help="L3 cache size in bytes when --harts is specified")
+    parser.add_argument("--vlen", type=int, default=128, choices=[128, 256, 512], help="Vector VLEN when --harts is specified")
+    parser.add_argument("--axi5", action="store_true", help="Enable external AXI5 when --harts is specified")
+    parser.add_argument("--pmp-entries", type=int, default=16, choices=[0, 4, 16, 32], help="PMP entries when --harts is specified")
+    parser.add_argument("--no-prefetch", action="store_true", help="Disable L1D hardware prefetcher when --harts is specified")
+    parser.add_argument("--tests", nargs="+", default=None, help="Optional subset of test names to run")
     parser.add_argument("--jobs", type=int, default=4, help="Verilator parallel build jobs (capped at 4)")
     parser.add_argument("--max-cycles", type=int, default=250000)
     args = parser.parse_args()
@@ -1585,37 +2142,107 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     suites: list[dict] = []
-    build_root = out_dir / "_build" / args.topology.lower()
+    build_root = out_dir / "_build"
     build_root.mkdir(parents=True, exist_ok=True)
     if args.harts:
+        dlen = min(args.vlen, 256)
+        vprf = 96 if args.vlen >= 256 else 64
         for h in args.harts:
             suites.append(
                 run_suite_for_harts(
-                    build_root, h, args.topology, args.jobs, args.max_cycles, l3_cache_bytes=args.l3_bytes
+                    build_root,
+                    h,
+                    args.topology,
+                    args.jobs,
+                    args.max_cycles,
+                    tests_filter=args.tests,
+                    l3_cache_bytes=args.l3_bytes,
+                    vector_vlen=args.vlen,
+                    vector_dlen=dlen,
+                    vector_mem_bits=dlen,
+                    vector_prf_entries=vprf,
+                    external_axi5=args.axi5,
+                    pmp_entries=args.pmp_entries,
+                    enable_l1d_prefetch=not args.no_prefetch,
                 )
             )
     else:
         for h in [2, 4]:
-            suites.append(run_suite_for_harts(build_root, h, args.topology, args.jobs, args.max_cycles))
+            suites.append(
+                run_suite_for_harts(
+                    build_root, h, "Crossbar", args.jobs, args.max_cycles, tests_filter=args.tests
+                )
+            )
+        # Autonomous L1D hardware prefetcher (pmpEntries=0 -> autonomousFill=True) + MMIO guard
         suites.append(
             run_suite_for_harts(
                 build_root,
                 2,
-                args.topology,
+                "Crossbar",
                 args.jobs,
                 args.max_cycles,
+                tests_filter=["t7_l1d_prefetch"],
+                pmp_entries=0,
+                enable_l1d_prefetch=True,
+            )
+        )
+        # 4-core CHI-E Ring topology coherence, atomics, IPI+Sv48, DMA, RVV 1.0 SMP & prefetch
+        suites.append(
+            run_suite_for_harts(
+                build_root,
+                4,
+                "Ring",
+                args.jobs,
+                args.max_cycles,
+                tests_filter=args.tests or [
+                    "t1_coherence",
+                    "t2_atomics",
+                    "t3_ipi_sv48",
+                    "t4_coherent_dma",
+                    "t6_vector_smp",
+                    "t7_l1d_prefetch",
+                ],
+            )
+        )
+        # 2-core Crossbar with shared 64 KiB L3 cache
+        suites.append(
+            run_suite_for_harts(
+                build_root,
+                2,
+                "Crossbar",
+                args.jobs,
+                args.max_cycles,
+                tests_filter=args.tests,
                 l3_cache_bytes=65536,
             )
         )
+        # 5-core Crossbar GroupMux smoke
         suites.append(
             run_suite_for_harts(
                 build_root,
                 5,
-                args.topology,
+                "Crossbar",
                 args.jobs,
                 args.max_cycles,
                 tests_filter=["t1_coherence", "t2_atomics"],
                 run_neg=False,
+            )
+        )
+        # 8-core CHI-E Ring VLEN=256 AXI5 smoke matching rva23-8c-chi-v256
+        suites.append(
+            run_suite_for_harts(
+                build_root,
+                8,
+                "Ring",
+                args.jobs,
+                max(args.max_cycles, 350000),
+                tests_filter=["t1_coherence", "t6_vector_smp"],
+                run_neg=False,
+                vector_vlen=256,
+                vector_dlen=256,
+                vector_mem_bits=256,
+                vector_prf_entries=96,
+                external_axi5=True,
             )
         )
 

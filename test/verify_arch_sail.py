@@ -621,6 +621,7 @@ def main() -> int:
                     "enableZvfbfwma": False,
                     "enableZvbb": False,
                     "enableZvkt": False,
+                    "enableSmstateen": False,
                     "memoryRegions": [
                         {
                             "base": str(CLINT_BASE),
@@ -690,6 +691,8 @@ def main() -> int:
                 "--cc",
                 "--exe",
                 "--build",
+                "--output-groups",
+                "16",
                 "-j",
                 str(max(1, args.jobs)),
                 "--top-module",
@@ -697,6 +700,8 @@ def main() -> int:
                 "-O1",
                 "-CFLAGS",
                 "-O1",
+                "-MAKEFLAGS",
+                "OPT_FAST=-O1 OPT_SLOW=-O0",
                 "-Wno-WIDTH",
                 "-Wno-UNUSED",
                 "-Wno-UNOPTFLAT",

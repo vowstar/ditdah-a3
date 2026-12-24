@@ -404,7 +404,7 @@ class Rv64iModel:
         elif insn == 0x00000073:  # ECALL
             trap, cause, tval = 1, 11, 0
         elif insn == 0x00100073:  # EBREAK
-            trap, cause, tval = 1, 3, 0
+            trap, cause, tval = 1, 3, pc
         else:
             trap, cause, tval = 1, 2, raw_insn
 

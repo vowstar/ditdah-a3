@@ -64,6 +64,7 @@ FORMAL_UNIT_CONFIG = {
     "enableDebug": True,
     "debugTriggers": 4,
     "enablePowerCtrl": True,
+    "enableChiSysco": True,
     "enableSmrnmi": True,
     "plicSources": 4,
     "plicPriorityBits": 3,
@@ -76,6 +77,9 @@ UNITS = [
     ("DitDahA3ICache", 10, 32, "exclusive_array_access", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Bpu", 16, 16, "ras_count_in_range", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Ftq", 16, 16, "used_count_in_range", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3DecodeUnit", 4, 4, "dec_trap_clears_side_effects", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3Frontend", 6, 16, "fe_rvc_straddle_hi_fault_metadata_0", "clock", False, "smtbmc bitwuzla"),
+    ("DitDahA3FpuPipe", 8, 12, "fpu_no_accept_when_busy", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Prf", 4, 6, "prf_p0_zero", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3FpPrf", 4, 6, "fp_prf_write_p0_0", "clock", False, "smtbmc bitwuzla"),
     ("DitDahA3Rob", 20, 20, "rob_count_bounded", "clock", False, "smtbmc bitwuzla"),
@@ -265,7 +269,7 @@ def main() -> int:
                     "chiPipelineStages": 1,
                     "chiEnableDct": True,
                     "chiEnableDmt": True,
-                    "enableChiSysco": False,
+                    "enableChiSysco": True,
                     "l3CacheBytes": 512,
                     "enableEcc": True,
                 },
@@ -319,7 +323,7 @@ def main() -> int:
             neg_sv: list[Path] = []
             mutated_any = False
             for p in prove_sv:
-                if p.name.endswith("_Formal_Safety.sv"):
+                if p.name == f"{top}_Formal_Safety.sv":
                     mp = neg_dir / p.name
                     mutate_assert(p, mut_label, mp)
                     neg_sv.append(mp)

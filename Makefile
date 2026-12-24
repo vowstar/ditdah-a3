@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 # SPDX-License-Identifier: MIT
 
-.PHONY: config check rtl verify-sim verify-spike verify-arch verify-vector verify-platform verify-zephyr verify-coherence verify-smp verify-debug verify-jtag verify-ras verify-formal verify-production verify-signoff clean
+.PHONY: config check rtl verify-sim verify-spike verify-arch verify-vector verify-platform verify-zephyr verify-coherence verify-smp verify-chi-ext verify-debug verify-jtag verify-ras verify-formal verify-formal-chi verify-formal-vector verify-formal-zkt verify-production verify-release verify-signoff clean
 
 config:
 	configure-ditdah-a3 --output result/ditdah_a3_config.json
@@ -37,6 +37,9 @@ verify-coherence:
 verify-smp:
 	python3 -B test/verify_smp_cluster.py --output result/verify-smp
 
+verify-chi-ext:
+	python3 -B test/verify_chi_ext_axi5.py --output result/verify-chi-ext
+
 verify-debug:
 	python3 -B test/verify_debug.py --output result/verify-debug
 
@@ -49,10 +52,22 @@ verify-ras:
 verify-formal:
 	python3 -B test/formal_slang.py --output result/verify-formal
 
+verify-formal-chi:
+	python3 -B test/formal_chi_slang.py --output result/verify-formal-chi
+
+verify-formal-vector:
+	python3 -B test/formal_vector_slang.py --output result/verify-formal-vector
+
+verify-formal-zkt:
+	python3 -B test/formal_zkt_zvkt.py --output result/verify-formal-zkt
+
 verify-production:
 	python3 -B test/check_production.py --output result/verify-production
 
-verify-signoff: config check verify-sim verify-spike verify-vector verify-platform verify-coherence verify-smp verify-debug verify-ras verify-formal verify-production
+verify-release:
+	python3 -B test/test_release.py --output result/verify-release
+
+verify-signoff: config check verify-sim verify-spike verify-vector verify-platform verify-coherence verify-smp verify-chi-ext verify-debug verify-ras verify-formal verify-formal-chi verify-formal-vector verify-formal-zkt verify-production verify-release
 	reuse lint
 
 clean:
