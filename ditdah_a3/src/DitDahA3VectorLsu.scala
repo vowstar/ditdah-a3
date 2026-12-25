@@ -534,7 +534,6 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
 
     val wideSubIdx = RegInit(0.U(wideSubBits))
     val wideBasePa = Reg(UInt(64))
-    val pmpDoubleWord = Reg(Bool())
     val wideBuf = Seq.fill(wideWords)(Reg(UInt(64)))
     val wideRdSent = Seq.fill(wideWords)(RegInit(false.B))
     val wideRdGot = Seq.fill(wideWords)(RegInit(false.B))
@@ -776,61 +775,14 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     io.slowMem.request.bits.debug.foreach(_ := reqBuf.debugMode.get)
     io.slowMem.response.ready := state === sSlowMemResp
 
-    val inWidePerm = state === sWidePerm
-    val permReq = Wire(new VectorSlowMemRequest(parameter))
-    permReq :<= io.slowMem.request.bits
-    permReq.size := inWidePerm.?(3.U(3), slowSize)
-    permReq.mask := (inWidePerm & reqBuf.isStore).?(0xff.U(8), slowMask)
-    // PMA checks alignment on the original address. Aligned accesses of up
-    // to four bytes occupy one PMP word, while eight bytes occupy two.
-    val pmpPa = lsuPa.asBits
-    val pmpAddr = (pmpPa.bits(63, 3) ## (!pmpDoubleWord & pmpPa.bit(2)).asBits ## 0.B(2)).asUInt
-    val pmpSize = (0.B(1) ## pmpDoubleWord.asBits ## pmpDoubleWord.asBits).asUInt
-    val pmpOk = Reg(Bool())
-    pmpOk := DitDahA3Pmp.checkAllowed(
-      parameter,
-      io.pmp,
-      pmpAddr,
-      pmpSize,
-      write = reqBuf.isStore,
-      fetch = false.B,
-      atomic = false.B,
-      privilege = reqBuf.privilege
+    val (
+      lastSubByte, fragCrossPage, fragPage1Entry, pmpAddr, pmpSize,
+      pmpOk, permOk, uniformChecked, grantedPage
+    ) = wirePmpAndPerm(
+      parameter, io, state, sWidePerm, sWidePermResult, sSlowPermResult,
+      reqBuf, effDataEew, isFrag, fragChecking, subByte, fragBaseRawVa,
+      lsuPa, lsuPbmt, slowSize, slowMask, vtlbFlush, translationCurrent
     )
-    val upperOk = if parameter.physicalAddressBits < 64 then
-      permReq.address.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits)
-    else true.B
-    val pmaOk = VectorMemoryPma.permitted(parameter, permReq)
-    val isDev = VectorMemoryPma.device(parameter, permReq.address, lsuPbmt.getOrElse(0.U(2)))
-    val localPermOk = Reg(Bool())
-    localPermOk := upperOk & pmaOk & !(inWidePerm & (isDev | (lsuPbmt.getOrElse(0.U(2)) =/= 0.U(2)) |
-      !VectorMemoryPma.dataCacheable(parameter, permReq.address, 8)))
-    val permOk = pmpOk & localPermOk
-    val pageBase = (lsuPa.asBits.bits(63, 12) ## 0.B(12)).asUInt
-    val pageRegion = parameter.memoryRegions.filter(r => r.readable && r.dataCacheable && !r.device && r.size >= 4096)
-      .map(r => (pageBase >= r.base.U(64)) & (pageBase <= (r.base + r.size - 4096).U(64)) &
-        (!reqBuf.isStore | r.writable.B)).foldLeft[Referable[Bool]](false.B)(_ | _)
-    // A sub-page NAPOT or NA4 region contains its encoded point. Either bound
-    // of a TOR region is an encoded point, including the preceding entry.
-    val splitsPage = io.pmp.map { config =>
-      val wordBits = parameter.physicalAddressBits - 2
-      balOr((0 until parameter.pmpEntries).map { i =>
-        config.address.asBits.bits((i + 1) * wordBits - 1, i * wordBits + 10) ===
-          lsuPa.asBits.bits(parameter.physicalAddressBits - 1, 12)
-      })
-    }.getOrElse(false.B)
-    val uniformPage = pageRegion & !splitsPage & (lsuPbmt.getOrElse(0.U(2)) === 0.U(2))
-    val checkedPage = Reg(UInt(52))
-    val checkedValid = RegInit(false.B)
-    val uniformChecked = Reg(Bool())
-    uniformChecked := uniformPage
-    when(((state === sWidePermResult) | (state === sSlowPermResult)) & permOk & uniformChecked & translationCurrent) {
-      checkedValid := true.B
-      checkedPage := lsuPa.asBits.bits(63, 12).asUInt
-    }
-    when(vtlbFlush | (io.req.valid & io.req.ready)) { checkedValid := false.B }
-    val grantedPage = translationCurrent & checkedValid & (checkedPage === lsuPa.asBits.bits(63, 12).asUInt) &
-      (lsuPbmt.getOrElse(0.U(2)) === 0.U(2))
     val lengths = Seq(2, 4, 8)
     def fitsVector(required: Referable[UInt]): Referable[Bool] =
       val limit = Reg(UInt(vlBits + 4))
@@ -1404,7 +1356,6 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
           }.otherwise {
             when(wideEligible) {
               lsuVa := wideMaskedVa
-              pmpDoubleWord := true.B
               if parameter.enableTranslation then
                 go(sWidePageLookup)
               else
@@ -2227,7 +2178,6 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
       writtenBytes.foreach { count =>
         count := (retryFragment & (rawVa === savedBase.get)).?(savedBytes.get, 0.U(3))
       }
-      pmpDoubleWord := !misaligned & (effDataEew === 3.U(2))
       subByte := 0.U(3)
       when(misaligned) {
         if parameter.enableMisaligned then
@@ -2256,12 +2206,6 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
           go(sSlowPerm)
       }
     }
-
-    val lastSubByte = Wire(UInt(3))
-    lastSubByte := 0.U(3)
-    when(effDataEew === 1.U(2)) { lastSubByte := 1.U(3) }
-    when(effDataEew === 2.U(2)) { lastSubByte := 3.U(3) }
-    when(effDataEew === 3.U(2)) { lastSubByte := 7.U(3) }
 
     if parameter.enableTranslation then
       step(sSlowPageLookup) { go(sSlowXlatReq) }
@@ -2869,17 +2813,123 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     val resetFragCheck = treeOr(transitions.map(_._3).toSeq)(_ | _)
     fragChecking := setFragCheck | (fragChecking & !resetFragCheck)
 
+    val inFragCheckState = (state === sSlowVrfRdReq) | (state === sSlowVrfRdWait) |
+      (state === sSlowPageLookup) | (state === sSlowXlatReq) | (state === sSlowXlatMiss) |
+      (state === sSlowXlatResp) | (state === sSlowPerm) | (state === sSlowPermResult)
     wireFlushAndFormal(
       parameter, io, fast512Burst, gatherLines,
       state, sIdle, sWideWriteStream, sGatherIdxRd, sGatherResponse, sSlowXlatResp, sWideXlatResp,
-      sSlowMemResp, sWideMemResp, sWideVrfWr, sResp,
+      sSlowMemResp, sWideMemResp, sWideVrfWr, sResp, sSlowPerm, sSlowPermResult, sRecordFault,
+      inFragCheckState,
       groupRead, firstSent, secondSent, wideBeatFault, wideBeatFaultCaptured, wideBeatFaultLineValid,
       wideBeatFaultDone, vrfDrainCnt, wStreamCur, wStreamLast, blockPending, readBurst,
       flushed, fragChecking, laActive, fastRespBypass, reqBuf, respBuf,
       fastLdValid, fastStValid, fastBurstActive, fastSplitRem, fastSplitHitReady, fastSplitHit,
       fastLaunchPending, splitBeat1Sent, splitRdSent, splitRdGot, splitDraining,
-      vtlbFlush, anyVtlbValid, pageHit, vtlbRoStoreHit, vtlbCrossPrivHit, epochLive, fastLaunchGo
+      vtlbFlush, anyVtlbValid, pageHit, vtlbRoStoreHit, vtlbCrossPrivHit, epochLive, fastLaunchGo,
+      isFrag, subByte, lastSubByte, effDataEew, fragBaseRawVa, lsuVa, lsuPa,
+      fragCrossPage, fragPage1Entry, pmpAddr, pmpSize, pmpOk, permOk, translationCurrent,
+      faultCause, faultAddress, upperFaultAddress
     )
+
+  private def balOrTop(xs: Seq[Referable[Bool]])(using Arena, Context, Block, InstanceContext): Referable[Bool] =
+    if xs.size == 1 then xs.head else balOrTop(xs.grouped(2).map(g => if g.size == 2 then g(0) | g(1) else g(0)).toSeq)
+
+  private def wirePmpAndPerm(
+    parameter: DitDahA3Parameter,
+    io: Interface[DitDahA3VectorLsuIO],
+    state: Reg[UInt],
+    sWidePerm: Referable[UInt],
+    sWidePermResult: Referable[UInt],
+    sSlowPermResult: Referable[UInt],
+    reqBuf: Reg[VectorLsuReq],
+    effDataEew: Referable[UInt],
+    isFrag: Referable[Bool],
+    fragChecking: Referable[Bool],
+    subByte: Referable[UInt],
+    fragBaseRawVa: Referable[UInt],
+    lsuPa: Referable[UInt],
+    lsuPbmt: Option[Reg[UInt]],
+    slowSize: Referable[UInt],
+    slowMask: Referable[UInt],
+    vtlbFlush: Referable[Bool],
+    translationCurrent: Referable[Bool]
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): (
+    Referable[UInt], Referable[Bool], Referable[Bool], Referable[UInt], Referable[UInt],
+    Referable[Bool], Referable[Bool], Referable[Bool], Referable[Bool]
+  ) =
+    val inWidePerm = state === sWidePerm
+    val permReq = Wire(new VectorSlowMemRequest(parameter))
+    permReq :<= io.slowMem.request.bits
+    permReq.size := inWidePerm.?(3.U(3), slowSize)
+    permReq.mask := (inWidePerm & reqBuf.isStore).?(0xff.U(8), slowMask)
+    val lastSubByte = Wire(UInt(3))
+    lastSubByte := 0.U(3)
+    when(effDataEew === 1.U(2)) { lastSubByte := 1.U(3) }
+    when(effDataEew === 2.U(2)) { lastSubByte := 3.U(3) }
+    when(effDataEew === 3.U(2)) { lastSubByte := 7.U(3) }
+    // Same-page misaligned elements check full element width at byte 0;
+    // cross-page elements check each page-bounded slice at page entry.
+    val fragBaseOff = fragBaseRawVa.asBits.bits(11, 0).asUInt
+    val fragEndOff = ((0.B(1) ## fragBaseOff.asBits).asUInt + (0.B(10) ## lastSubByte.asBits).asUInt).asBits
+    val fragCrossPage = fragEndOff.bit(12)
+    val fragPage1Entry = isFrag & fragChecking & (subByte =/= 0.U(3)) & (lsuPa.asBits.bits(11, 0) === 0.B(12))
+    val fragPage1Rem = (lastSubByte - subByte).asBits.bits(2, 0)
+    val fragCheckSize = (subByte === 0.U(3)).?(
+      fragCrossPage.?((!lsuPa.asBits.bit(2)).?(2.U(3), 0.U(3)), (0.B(1) ## effDataEew.asBits).asUInt),
+      (fragPage1Entry & fragPage1Rem.bit(2)).?(3.U(3), 0.U(3))
+    )
+    val pmpAddr = lsuPa
+    val pmpSize = inWidePerm.?(
+      3.U(3),
+      isFrag.?(fragChecking.?(fragCheckSize, 0.U(3)), (0.B(1) ## effDataEew.asBits).asUInt)
+    )
+    val pmpOk = Reg(Bool())
+    pmpOk := DitDahA3Pmp.checkAllowed(
+      parameter,
+      io.pmp,
+      pmpAddr,
+      pmpSize,
+      write = reqBuf.isStore,
+      fetch = false.B,
+      atomic = false.B,
+      privilege = reqBuf.privilege
+    )
+    val upperOk = if parameter.physicalAddressBits < 64 then
+      permReq.address.asBits.bits(63, parameter.physicalAddressBits) === 0.B(64 - parameter.physicalAddressBits)
+    else true.B
+    val pmaOk = VectorMemoryPma.permitted(parameter, permReq)
+    val isDev = VectorMemoryPma.device(parameter, permReq.address, lsuPbmt.getOrElse(0.U(2)))
+    val localPermOk = Reg(Bool())
+    localPermOk := upperOk & pmaOk & !(inWidePerm & (isDev | (lsuPbmt.getOrElse(0.U(2)) =/= 0.U(2)) |
+      !VectorMemoryPma.dataCacheable(parameter, permReq.address, 8)))
+    val permOk = pmpOk & localPermOk
+    val pageBase = (lsuPa.asBits.bits(63, 12) ## 0.B(12)).asUInt
+    val pageRegion = parameter.memoryRegions.filter(r => r.readable && r.dataCacheable && !r.device && r.size >= 4096)
+      .map(r => (pageBase >= r.base.U(64)) & (pageBase <= (r.base + r.size - 4096).U(64)) &
+        (!reqBuf.isStore | r.writable.B)).foldLeft[Referable[Bool]](false.B)(_ | _)
+    // A sub-page NAPOT or NA4 region contains its encoded point. Either bound
+    // of a TOR region is an encoded point, including the preceding entry.
+    val splitsPage = io.pmp.map { config =>
+      val wordBits = parameter.physicalAddressBits - 2
+      balOrTop((0 until parameter.pmpEntries).map { i =>
+        config.address.asBits.bits((i + 1) * wordBits - 1, i * wordBits + 10) ===
+          lsuPa.asBits.bits(parameter.physicalAddressBits - 1, 12)
+      })
+    }.getOrElse(false.B)
+    val uniformPage = pageRegion & !splitsPage & (lsuPbmt.getOrElse(0.U(2)) === 0.U(2))
+    val checkedPage = Reg(UInt(52))
+    val checkedValid = RegInit(false.B)
+    val uniformChecked = Reg(Bool())
+    uniformChecked := uniformPage
+    when(((state === sWidePermResult) | (state === sSlowPermResult)) & permOk & uniformChecked & translationCurrent) {
+      checkedValid := true.B
+      checkedPage := lsuPa.asBits.bits(63, 12).asUInt
+    }
+    when(vtlbFlush | (io.req.valid & io.req.ready)) { checkedValid := false.B }
+    val grantedPage = translationCurrent & checkedValid & (checkedPage === lsuPa.asBits.bits(63, 12).asUInt) &
+      (lsuPbmt.getOrElse(0.U(2)) === 0.U(2))
+    (lastSubByte, fragCrossPage, fragPage1Entry, pmpAddr, pmpSize, pmpOk, permOk, uniformChecked, grantedPage)
 
   private def wireFlushAndFormal(
     parameter: DitDahA3Parameter,
@@ -2897,6 +2947,10 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     sWideMemResp: Referable[UInt],
     sWideVrfWr: Referable[UInt],
     sResp: Referable[UInt],
+    sSlowPerm: Referable[UInt],
+    sSlowPermResult: Referable[UInt],
+    sRecordFault: Referable[UInt],
+    inFragCheckState: Referable[Bool],
     groupRead: Option[Reg[Bool]],
     firstSent: Option[Reg[Bool]],
     secondSent: Option[Reg[Bool]],
@@ -2932,7 +2986,24 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     vtlbRoStoreHit: Referable[Bool],
     vtlbCrossPrivHit: Referable[Bool],
     vtlbRefillOk: Referable[Bool],
-    fastLaunchGo: Referable[Bool]
+    fastLaunchGo: Referable[Bool],
+    isFrag: Referable[Bool],
+    subByte: Referable[UInt],
+    lastSubByte: Referable[UInt],
+    effDataEew: Referable[UInt],
+    fragBaseRawVa: Referable[UInt],
+    lsuVa: Referable[UInt],
+    lsuPa: Referable[UInt],
+    fragCrossPage: Referable[Bool],
+    fragPage1Entry: Referable[Bool],
+    pmpAddr: Referable[UInt],
+    pmpSize: Referable[UInt],
+    pmpOk: Referable[Bool],
+    permOk: Referable[Bool],
+    translationCurrent: Referable[Bool],
+    faultCause: Referable[UInt],
+    faultAddress: Referable[UInt],
+    upperFaultAddress: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
@@ -2989,11 +3060,21 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     val anyFastTlbValid = fastLdValid.map(_.foldLeft[Referable[Bool]](false.B)(_ | _)).getOrElse(false.B) |
       fastStValid.map(_.foldLeft[Referable[Bool]](false.B)(_ | _)).getOrElse(false.B)
     val anyFastSplitValid = fastSplitHitReady.getOrElse(false.B) | fastSplitHit.getOrElse(false.B)
+    val fragBaseMaskedVa = VectorMemoryPma.maskedAddress(
+      parameter, fragBaseRawVa,
+      reqBuf.pointerMask.getOrElse(0.U(2)),
+      reqBuf.virtualPointers.getOrElse(false.B)
+    )
     DitDahA3VectorFormal.vectorLsu(
       parameter, io, fast512Burst, fastRespBypass, vrfDrainCnt,
       state === sWideVrfWr, state === sResp, state === sWideMemResp, state === sGatherIdxRd,
       wStreamLastFire, reqBuf.isStore, respBuf.setVsDirty, groupRead.getOrElse(false.B),
       anyFastTlbValid, splitDraining,
       vtlbFlush, anyVtlbValid, vtlbPageHit, vtlbRoStoreHit, vtlbCrossPrivHit, vtlbRefillOk,
-      fastLaunchGo, anyFastSplitValid
+      fastLaunchGo, anyFastSplitValid,
+      state === sSlowPerm, state === sSlowPermResult, state === sRecordFault,
+      state === sIdle, state === sSlowXlatResp, inFragCheckState,
+      isFrag, fragChecking, subByte, lastSubByte, effDataEew, reqBuf.privilege,
+      fragBaseMaskedVa, lsuVa, lsuPa, fragCrossPage, fragPage1Entry,
+      pmpAddr, pmpSize, pmpOk, permOk, translationCurrent, faultCause, faultAddress, upperFaultAddress
     )

@@ -525,6 +525,9 @@ def run_vlsu(work: Path, vtop_rtl: Path, rtl_gen_s: float, slang_plugin: str) ->
         "vlsu_req_ready_requires_vrf_drained",
         "vlsu_vtlb_flush_clears_all",
         "vec_gather_last_beat_sets_vs_dirty",
+        "vlsu_misaligned_same_page_pmp_full_size",
+        "vlsu_misaligned_xpage_p0_pmp_slice",
+        "vlsu_misaligned_xpage_p1_pmp_slice",
     )
     neg_results: list[dict] = []
     for label in neg_labels:

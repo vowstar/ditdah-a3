@@ -462,11 +462,74 @@ object DitDahA3VectorFormal:
     vtlbCrossPrivHit: Referable[Bool],
     vtlbRefillOk: Referable[Bool],
     fastLaunchGo: Referable[Bool],
-    anyFastSplitValid: Referable[Bool]
+    anyFastSplitValid: Referable[Bool],
+    inSlowPerm: Referable[Bool],
+    inSlowPermResult: Referable[Bool],
+    inRecordFault: Referable[Bool],
+    inIdle: Referable[Bool],
+    inSlowXlatResp: Referable[Bool],
+    inFragCheckState: Referable[Bool],
+    isFrag: Referable[Bool],
+    fragChecking: Referable[Bool],
+    subByte: Referable[UInt],
+    lastSubByte: Referable[UInt],
+    effDataEew: Referable[UInt],
+    reqPrivilege: Referable[UInt],
+    fragBaseMaskedVa: Referable[UInt],
+    lsuVa: Referable[UInt],
+    lsuPa: Referable[UInt],
+    fragCrossPage: Referable[Bool],
+    fragPage1Entry: Referable[Bool],
+    pmpAddr: Referable[UInt],
+    pmpSize: Referable[UInt],
+    pmpOk: Referable[Bool],
+    permOk: Referable[Bool],
+    translationCurrent: Referable[Bool],
+    faultCause: Referable[UInt],
+    faultAddress: Referable[UInt],
+    upperFaultAddress: Referable[Bool]
   )(using
     Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
     sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
   ): Unit =
+    if parameter.enableTranslation then
+      DitDahA3Formal.assume(parameter):
+        val xlat = io.translation.get
+        DitDahA3Formal.assumeActive(
+          !(inSlowXlatResp & xlat.response.valid & !xlat.response.bits.fault) |
+            (xlat.response.bits.address.asBits.bits(11, 0) === lsuVa.asBits.bits(11, 0)),
+          "vlsu_assume_xlat_preserves_page_offset"
+        )
+    if parameter.pmpEntries > 0 then
+      DitDahA3Formal.assume(parameter):
+        val state        = io.pmp.get
+        val physicalBits = parameter.physicalAddressBits
+        val wordBits     = physicalBits - 2
+        val maskWidth    = wordBits + 1
+        val cfgs         = (0 until parameter.pmpEntries).map(i => state.config.asBits.bits(i * 8 + 7, i * 8))
+        val addrs = (0 until parameter.pmpEntries).map { i =>
+          state.address.asBits.bits((i + 1) * wordBits - 1, i * wordBits)
+        }
+        val masks = (0 until parameter.pmpEntries).map { i =>
+          state.napotMask.asBits.bits((i + 1) * maskWidth - 1, i * maskWidth)
+        }
+        val expectedMasksOk = (0 until parameter.pmpEntries)
+          .map[Referable[Bool]](i => masks(i) === DitDahA3Pmp.napotCmpMask(0.B(1) ## addrs(i), cfgs(i).bit(3)))
+          .reduce(_ & _)
+        val expectedTorOk = (0 until parameter.pmpEntries)
+          .map[Referable[Bool]] { i =>
+            val ne = if i == 0 then addrs(0).asUInt =/= 0.U(wordBits) else addrs(i - 1).asUInt < addrs(i).asUInt
+            state.torNonempty.asBits.bit(i) === ne
+          }
+          .reduce(_ & _)
+        val cfgReservedOk = cfgs
+          .map[Referable[Bool]](c => (c.bits(6, 5) === 0.B(2)) & (c.bit(0) | !c.bit(1)))
+          .reduce(_ & _)
+        DitDahA3Formal.assumeActive(expectedMasksOk, "vlsu_assume_pmp_napot_masks_valid")
+        DitDahA3Formal.assumeActive(expectedTorOk, "vlsu_assume_pmp_tor_nonempty_valid")
+        DitDahA3Formal.assumeActive(cfgReservedOk, "vlsu_assume_pmp_cfg_legal")
+        DitDahA3Formal.assumeActive(io.req.bits.privilege =/= 2.U(2), "vlsu_assume_req_priv_valid")
+
     DitDahA3Formal.safety(parameter):
       if fast512Burst then
         DitDahA3Formal.assertActive(
@@ -518,6 +581,117 @@ object DitDahA3VectorFormal:
         DitDahA3Formal.assertActive(!vtlbRoStoreHit, "vlsu_vtlb_no_ro_store_hit")
         DitDahA3Formal.assertActive(!vtlbCrossPrivHit, "vlsu_vtlb_no_cross_priv_hit")
 
+      if parameter.enableMisaligned then
+        val fragP0SamePage = inSlowPerm & isFrag & fragChecking & (subByte === 0.U(3)) & !fragCrossPage
+        val fragP0XPage    = inSlowPerm & isFrag & fragChecking & (subByte === 0.U(3)) & fragCrossPage
+        val fragP1XPage    = inSlowPerm & fragPage1Entry
+        val p1Span2        = (lastSubByte - subByte).asBits.bit(2)
+        DitDahA3Formal.assertActive(
+          !fragP0SamePage | ((pmpAddr === lsuPa) & (pmpSize === (0.B(1) ## effDataEew.asBits).asUInt)),
+          "vlsu_misaligned_same_page_pmp_full_size"
+        )
+        DitDahA3Formal.assertActive(
+          !fragP0XPage | ((pmpAddr === lsuPa) & (pmpSize === (!lsuPa.asBits.bit(2)).?(2.U(3), 0.U(3)))),
+          "vlsu_misaligned_xpage_p0_pmp_slice"
+        )
+        DitDahA3Formal.assertActive(
+          !fragP1XPage | ((pmpAddr === lsuPa) & (pmpSize === p1Span2.?(3.U(3), 0.U(3)))),
+          "vlsu_misaligned_xpage_p1_pmp_slice"
+        )
+        DitDahA3Formal.assertActive(
+          !fragChecking | (isFrag & (inFragCheckState | inIdle) & !upperFaultAddress),
+          "vlsu_frag_checking_state_inductive"
+        )
+        DitDahA3Formal.assertActive(
+          !(fragChecking & inFragCheckState & (subByte === 0.U(3))) | (lsuVa === fragBaseMaskedVa),
+          "vlsu_frag_byte0_va_inductive"
+        )
+        DitDahA3Formal.assertActive(
+          !(inSlowPerm | inSlowPermResult) | (lsuPa.asBits.bits(11, 0) === lsuVa.asBits.bits(11, 0)),
+          "vlsu_slow_perm_pa_va_offset_eq"
+        )
+        DitDahA3Formal.assertActive(
+          !fragChecking | !io.slowMem.request.valid,
+          "vlsu_misaligned_frag_check_no_mem_req"
+        )
+        val p0FaultNow = inSlowPermResult & translationCurrent & isFrag & fragChecking & (subByte === 0.U(3)) & !permOk & !io.flush
+        val p1FaultNow = inSlowPermResult & translationCurrent & fragPage1Entry & !permOk & !io.flush
+        DitDahA3Formal.assertActive(!p0FaultNow | (lsuVa === fragBaseMaskedVa), "vlsu_misaligned_p0_fault_va_exact")
+        DitDahA3Formal.assertActive(!p1FaultNow | (lsuVa.asBits.bits(11, 0) === 0.B(12)), "vlsu_misaligned_p1_fault_va_page_aligned")
+        val prevP0Fault = RegInit(false.B)
+        val prevP1Fault = RegInit(false.B)
+        val prevFaultVa = Reg(UInt(64))
+        val prevFaultSt = RegInit(false.B)
+        prevP0Fault := p0FaultNow
+        prevP1Fault := p1FaultNow
+        prevFaultVa := lsuVa
+        prevFaultSt := reqIsStore
+        val expectedCause = prevFaultSt.?(7.U(64), 5.U(64))
+        DitDahA3Formal.assertActive(
+          !(prevP0Fault & !io.flush) | (inRecordFault & (faultAddress === prevFaultVa) & (faultCause === expectedCause)),
+          "vlsu_misaligned_p0_fault_tval_and_cause"
+        )
+        DitDahA3Formal.assertActive(
+          !(prevP1Fault & !io.flush) | (inRecordFault & (faultAddress === prevFaultVa) & (faultCause === expectedCause)),
+          "vlsu_misaligned_p1_fault_tval_and_cause"
+        )
+
+        if parameter.pmpEntries >= 3 then
+          val pmpState     = io.pmp.get
+          val physicalBits = parameter.physicalAddressBits
+          val wordBits     = physicalBits - 2
+          val cfg0         = pmpState.config.asBits.bits(7, 0)
+          val cfg1         = pmpState.config.asBits.bits(15, 8)
+          val cfg2         = pmpState.config.asBits.bits(23, 16)
+          val addr0        = pmpState.address.asBits.bits(wordBits - 1, 0).asUInt
+          val addr1        = pmpState.address.asBits.bits(2 * wordBits - 1, wordBits).asUInt
+          val addr2        = pmpState.address.asBits.bits(3 * wordBits - 1, 2 * wordBits).asUInt
+          val w0           = lsuPa.asBits.bits(physicalBits - 1, 2).asUInt
+          val w1           = (w0 + 1.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt
+          val spansWord    = ((0.B(2) ## lsuPa.asBits.bits(1, 0)).asUInt + (0.B(1) ## lastSubByte.asBits).asUInt) >= 4.U(4)
+          val suMode       = reqPrivilege =/= 3.U(2)
+          val mMode        = reqPrivilege === 3.U(2)
+          val e0Off        = cfg0.bits(4, 3) === 0.B(2)
+          val e1Na4Rw      = (cfg1.bits(4, 3) === 2.B(2)) & (cfg1.bits(1, 0) === 3.B(2))
+          val e2Na4Rw      = (cfg2.bits(4, 3) === 2.B(2)) & (cfg2.bits(1, 0) === 3.B(2))
+          val adjNa4Hit    = e0Off & e1Na4Rw & e2Na4Rw & (addr1 === w0) & (addr2 === w1)
+          val adjTorHit    = e0Off &
+            (cfg1.bits(4, 3) === 1.B(2)) & (cfg1.bits(1, 0) === 3.B(2)) &
+            (cfg2.bits(4, 3) === 1.B(2)) & (cfg2.bits(1, 0) === 3.B(2)) &
+            (addr0 <= w0) & (addr1 === w1) & (w1 < addr2)
+          val adjNapotHit  = e0Off &
+            (cfg1.bits(4, 3) === 3.B(2)) & (cfg1.bits(1, 0) === 3.B(2)) &
+            (cfg2.bits(4, 3) === 3.B(2)) & (cfg2.bits(1, 0) === 3.B(2)) &
+            !addr1.asBits.bit(0) & (w0 === (addr1 + 1.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt) &
+            (addr2 === (addr1 + 2.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt)
+          val lockedNa4Hit = e0Off & e1Na4Rw & e2Na4Rw & cfg1.bit(7) & cfg2.bit(7) & (addr1 === w0) & (addr2 === w1)
+          val paFits       = lsuPa.asBits.bits(63, physicalBits) === 0.B(64 - physicalBits)
+          val singlePageNapot = (cfg0.bits(4, 3) === 3.B(2)) & (cfg0.bits(1, 0) === 3.B(2)) &
+            (addr0 === (lsuPa.asBits.bits(physicalBits - 1, 12) ## 0x1ff.B(10)).asUInt) & paFits
+
+          val prevAdjNa4    = RegInit(false.B)
+          val prevAdjTor    = RegInit(false.B)
+          val prevAdjNapot  = RegInit(false.B)
+          val prevLockedM   = RegInit(false.B)
+          val prevSingleAllow = RegInit(false.B)
+          val prevXpageP0   = RegInit(false.B)
+          val prevXpageP1   = RegInit(false.B)
+          prevAdjNa4      := fragP0SamePage & spansWord & suMode & adjNa4Hit & !io.flush
+          prevAdjTor      := fragP0SamePage & spansWord & suMode & adjTorHit & !io.flush
+          prevAdjNapot    := fragP0SamePage & spansWord & suMode & adjNapotHit & !io.flush
+          prevLockedM     := fragP0SamePage & spansWord & mMode & lockedNa4Hit & !io.flush
+          prevSingleAllow := fragP0SamePage & singlePageNapot & !io.flush
+          prevXpageP0     := fragP0XPage & !lsuPa.asBits.bit(2) & suMode & adjNa4Hit & !io.flush
+          prevXpageP1     := fragP1XPage & p1Span2 & suMode & adjNa4Hit & !io.flush
+
+          DitDahA3Formal.assertActive(!prevAdjNa4 | !pmpOk, "vlsu_pmp_na4_adj_straddle_denies")
+          DitDahA3Formal.assertActive(!prevAdjTor | !pmpOk, "vlsu_pmp_tor_adj_straddle_denies")
+          DitDahA3Formal.assertActive(!prevAdjNapot | !pmpOk, "vlsu_pmp_napot_adj_straddle_denies")
+          DitDahA3Formal.assertActive(!prevLockedM | !pmpOk, "vlsu_pmp_locked_m_straddle_denies")
+          DitDahA3Formal.assertActive(!prevSingleAllow | pmpOk, "vlsu_pmp_single_napot_misaligned_allows")
+          DitDahA3Formal.assertActive(!prevXpageP0 | !pmpOk, "vlsu_pmp_xpage_p0_na4_straddle_denies")
+          DitDahA3Formal.assertActive(!prevXpageP1 | !pmpOk, "vlsu_pmp_xpage_p1_na4_straddle_denies")
+
     DitDahA3Formal.cover(parameter):
       if fast512Burst then
         DitDahA3Formal.coverActive(fastRespBypass, "vlsu_cover_fast_resp_bypass")
@@ -533,6 +707,76 @@ object DitDahA3VectorFormal:
         prevVtlbFlushCov := vtlbFlush
         DitDahA3Formal.coverActive(vtlbPageHit, "vlsu_cover_vtlb_hit")
         DitDahA3Formal.coverActive(prevVtlbFlushCov & !anyVtlbValid, "vlsu_cover_vtlb_flush_clear")
+      if parameter.enableMisaligned then
+        val fragP0SameCov = inSlowPerm & isFrag & fragChecking & (subByte === 0.U(3)) & !fragCrossPage
+        val fragP0XCov    = inSlowPerm & isFrag & fragChecking & (subByte === 0.U(3)) & fragCrossPage
+        val fragP1XCov    = inSlowPerm & fragPage1Entry
+        val p1Span2Cov    = (lastSubByte - subByte).asBits.bit(2)
+        DitDahA3Formal.coverActive(fragP0SameCov & (effDataEew === 1.U(2)), "vlsu_cover_misaligned_same_page_e16_pmp")
+        DitDahA3Formal.coverActive(fragP0SameCov & (effDataEew === 2.U(2)), "vlsu_cover_misaligned_same_page_e32_pmp")
+        DitDahA3Formal.coverActive(fragP0SameCov & (effDataEew === 3.U(2)), "vlsu_cover_misaligned_same_page_e64_pmp")
+        DitDahA3Formal.coverActive(fragP0XCov & !lsuPa.asBits.bit(2), "vlsu_cover_misaligned_xpage_p0_2word_pmp")
+        DitDahA3Formal.coverActive(fragP1XCov & p1Span2Cov, "vlsu_cover_misaligned_xpage_p1_2word_pmp")
+        val p0FaultCov = inSlowPermResult & translationCurrent & isFrag & fragChecking & (subByte === 0.U(3)) & !permOk & !io.flush
+        val p1FaultCov = inSlowPermResult & translationCurrent & fragPage1Entry & !permOk & !io.flush
+        DitDahA3Formal.coverActive(p0FaultCov, "vlsu_cover_misaligned_p0_fault_va")
+        DitDahA3Formal.coverActive(p1FaultCov, "vlsu_cover_misaligned_p1_fault_va")
+
+        if parameter.pmpEntries >= 3 then
+          val pmpState     = io.pmp.get
+          val physicalBits = parameter.physicalAddressBits
+          val wordBits     = physicalBits - 2
+          val cfg0         = pmpState.config.asBits.bits(7, 0)
+          val cfg1         = pmpState.config.asBits.bits(15, 8)
+          val cfg2         = pmpState.config.asBits.bits(23, 16)
+          val addr0        = pmpState.address.asBits.bits(wordBits - 1, 0).asUInt
+          val addr1        = pmpState.address.asBits.bits(2 * wordBits - 1, wordBits).asUInt
+          val addr2        = pmpState.address.asBits.bits(3 * wordBits - 1, 2 * wordBits).asUInt
+          val w0           = lsuPa.asBits.bits(physicalBits - 1, 2).asUInt
+          val w1           = (w0 + 1.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt
+          val spansWord    = ((0.B(2) ## lsuPa.asBits.bits(1, 0)).asUInt + (0.B(1) ## lastSubByte.asBits).asUInt) >= 4.U(4)
+          val suMode       = reqPrivilege =/= 3.U(2)
+          val mMode        = reqPrivilege === 3.U(2)
+          val e0Off        = cfg0.bits(4, 3) === 0.B(2)
+          val e1Na4Rw      = (cfg1.bits(4, 3) === 2.B(2)) & (cfg1.bits(1, 0) === 3.B(2))
+          val e2Na4Rw      = (cfg2.bits(4, 3) === 2.B(2)) & (cfg2.bits(1, 0) === 3.B(2))
+          val adjNa4Hit    = e0Off & e1Na4Rw & e2Na4Rw & (addr1 === w0) & (addr2 === w1)
+          val adjTorHit    = e0Off &
+            (cfg1.bits(4, 3) === 1.B(2)) & (cfg1.bits(1, 0) === 3.B(2)) &
+            (cfg2.bits(4, 3) === 1.B(2)) & (cfg2.bits(1, 0) === 3.B(2)) &
+            (addr0 <= w0) & (addr1 === w1) & (w1 < addr2)
+          val adjNapotHit  = e0Off &
+            (cfg1.bits(4, 3) === 3.B(2)) & (cfg1.bits(1, 0) === 3.B(2)) &
+            (cfg2.bits(4, 3) === 3.B(2)) & (cfg2.bits(1, 0) === 3.B(2)) &
+            !addr1.asBits.bit(0) & (w0 === (addr1 + 1.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt) &
+            (addr2 === (addr1 + 2.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt)
+          val lockedNa4Hit = e0Off & e1Na4Rw & e2Na4Rw & cfg1.bit(7) & cfg2.bit(7) & (addr1 === w0) & (addr2 === w1)
+          val paFits       = lsuPa.asBits.bits(63, physicalBits) === 0.B(64 - physicalBits)
+          val singlePageNapot = (cfg0.bits(4, 3) === 3.B(2)) & (cfg0.bits(1, 0) === 3.B(2)) &
+            (addr0 === (lsuPa.asBits.bits(physicalBits - 1, 12) ## 0x1ff.B(10)).asUInt) & paFits
+
+          val covNa4   = RegInit(false.B)
+          val covTor   = RegInit(false.B)
+          val covNapot = RegInit(false.B)
+          val covLock  = RegInit(false.B)
+          val covAllow = RegInit(false.B)
+          val covXp0   = RegInit(false.B)
+          val covXp1   = RegInit(false.B)
+          covNa4   := fragP0SameCov & spansWord & suMode & adjNa4Hit & !io.flush
+          covTor   := fragP0SameCov & spansWord & suMode & adjTorHit & !io.flush
+          covNapot := fragP0SameCov & spansWord & suMode & adjNapotHit & !io.flush
+          covLock  := fragP0SameCov & spansWord & mMode & lockedNa4Hit & !io.flush
+          covAllow := fragP0SameCov & singlePageNapot & !io.flush
+          covXp0   := fragP0XCov & !lsuPa.asBits.bit(2) & suMode & adjNa4Hit & !io.flush
+          covXp1   := fragP1XCov & p1Span2Cov & suMode & adjNa4Hit & !io.flush
+
+          DitDahA3Formal.coverActive(covNa4 & !pmpOk, "vlsu_cover_pmp_na4_adj_straddle_denies")
+          DitDahA3Formal.coverActive(covTor & !pmpOk, "vlsu_cover_pmp_tor_adj_straddle_denies")
+          DitDahA3Formal.coverActive(covNapot & !pmpOk, "vlsu_cover_pmp_napot_adj_straddle_denies")
+          DitDahA3Formal.coverActive(covLock & !pmpOk, "vlsu_cover_pmp_locked_m_straddle_denies")
+          DitDahA3Formal.coverActive(covAllow & pmpOk, "vlsu_cover_pmp_single_napot_misaligned_allows")
+          DitDahA3Formal.coverActive(covXp0 & !pmpOk, "vlsu_cover_pmp_xpage_p0_na4_straddle_denies")
+          DitDahA3Formal.coverActive(covXp1 & !pmpOk, "vlsu_cover_pmp_xpage_p1_na4_straddle_denies")
 
     DitDahA3Formal.liveness(parameter):
       DitDahA3Formal.assertEventually(!io.req.ready, io.req.ready, "vlsu_live_returns_idle")

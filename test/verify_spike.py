@@ -77,21 +77,24 @@ def make_elf64(img: bytes, base: int = BASE_ADDR, entry: int = BASE_ADDR) -> byt
     return ehdr + phdr + b"\x00" * (128 - 120) + img + b"\x00" * (pad + 8) + shdr0 + shdr1
 
 
-def run_spike(elf_path: Path, stop_pc: int = HALT_ADDR) -> list[dict]:
+def run_spike(elf_path: Path, stop_pc: int = HALT_ADDR, *, misaligned: bool = False) -> list[dict]:
     with tempfile.NamedTemporaryFile("w", suffix=".cmd", delete=False) as dc:
         dc.write(f"until pc 0 {stop_pc:#x}\nq\n")
         cmd_path = Path(dc.name)
     try:
+        cmd = [
+            "spike", "-d", f"--debug-cmd={cmd_path}",
+            f"--isa={SPIKE_ISA}",
+            "--pmpregions=16", "--pmpgranularity=4", "--priv=msu",
+            f"-m{BASE_ADDR:#x}:{MEM_SIZE:#x}",
+            f"--pc={BASE_ADDR:#x}",
+            "--log-commits",
+        ]
+        if misaligned:
+            cmd.append("--misaligned")
+        cmd.append(str(elf_path))
         proc = subprocess.run(
-            [
-                "spike", "-d", f"--debug-cmd={cmd_path}",
-                f"--isa={SPIKE_ISA}",
-                "--pmpregions=16", "--pmpgranularity=4", "--priv=msu",
-                f"-m{BASE_ADDR:#x}:{MEM_SIZE:#x}",
-                f"--pc={BASE_ADDR:#x}",
-                "--log-commits",
-                str(elf_path),
-            ],
+            cmd,
             capture_output=True,
             text=True,
             check=True,
@@ -131,6 +134,7 @@ def run_spike(elf_path: Path, stop_pc: int = HALT_ADDR) -> list[dict]:
                 val = hval
         vm = SPIKE_VEC_PARTIAL_TRAP_RE.search(tail)
         partial_trap = bool(vm and int(vm.group(1), 16) != 0)
+        is_vec_lsu = ((insn & 0x7F) in (0x07, 0x27)) and (((insn >> 12) & 0x7) in (0, 5, 6, 7))
         commits.append({
             "priv": priv,
             "pc": pc,
@@ -140,7 +144,15 @@ def run_spike(elf_path: Path, stop_pc: int = HALT_ADDR) -> list[dict]:
             "rd": rd,
             "value": val,
             "partial_trap": partial_trap,
+            "_vec_lsu_vstart0": bool(vm and is_vec_lsu and " mem " not in tail),
         })
+    # Spike logs trapping vector load/store at vstart=0 with c8_vstart=0 and no mem access;
+    # mark it as a vector trap when the next retired instruction is not pc+4 (trap entry).
+    for i in range(len(commits) - 1):
+        if commits[i]["_vec_lsu_vstart0"] and commits[i + 1]["pc"] != commits[i]["pc"] + 4:
+            commits[i]["partial_trap"] = True
+    for c in commits:
+        c.pop("_vec_lsu_vstart0", None)
     return commits
 
 
@@ -467,10 +479,6 @@ def compare_with_spike(name: str, dut_commits: list[dict], spike_commits: list[d
                     f"[{name}] Spike mid-vector vstart trap (priv={pt[0]}, pc=0x{pt[1]:x}, insn=0x{pt[2]:08x}) "
                     f"missing from DUT traps"
                 )
-    if len(dut_ret) != len(spike_ret):
-        raise AssertionError(
-            f"[{name}] Spike commit count mismatch: dut={len(dut_ret)} spike={len(spike_ret)}"
-        )
     for idx, (d, s) in enumerate(zip(dut_ret, spike_ret)):
         for field in ("priv", "pc", "insn", "rd_write", "frd_write", "rd", "value"):
             dv = d[field]
@@ -478,8 +486,13 @@ def compare_with_spike(name: str, dut_commits: list[dict], spike_commits: list[d
             if dv != sv:
                 raise AssertionError(
                     f"[{name}] commit #{idx} (pc=0x{s['pc']:x}, insn=0x{s['insn']:08x}) "
-                    f"{field} mismatch: dut=0x{dv:x} spike=0x{sv:x}"
+                    f"{field} mismatch: dut=0x{dv:x} spike=0x{sv:x} "
+                    f"(counts dut={len(dut_ret)} spike={len(spike_ret)})"
                 )
+    if len(dut_ret) != len(spike_ret):
+        raise AssertionError(
+            f"[{name}] Spike commit count mismatch: dut={len(dut_ret)} spike={len(spike_ret)}"
+        )
 
 
 def main() -> int:
@@ -581,7 +594,9 @@ def main() -> int:
             assert dut_events and dut_events[-1]["trap"] == 1 and dut_events[-1]["cause"] == exp_cause, (
                 f"[{name}] expected terminal cause={exp_cause}, got {dut_events[-1] if dut_events else None}"
             )
-            spike_commits = run_spike(elf_path, HALT_ADDR)
+            spike_commits = run_spike(
+                elf_path, HALT_ADDR, misaligned=(name == "spike_rvv_pmp_misaligned_containment")
+            )
             compare_with_spike(name, dut_events, spike_commits)
             t_chk = time.monotonic() - tc
 
@@ -602,6 +617,43 @@ def main() -> int:
                 f"PASS {name:34s} spike_commits={len(spike_commits):4d} cycles={stats['cycles']:4d} "
                 f"ipc={stats['ipc']:.3f} (sim={t_sim:.3f}s spike={t_chk:.3f}s)"
             )
+
+        # Sub-word (e16/e32) misaligned PMP containment check directly against RISC-V Priv §3.7.1
+        # (Spike 1.1.0 pmp_ok steps by 4 bytes and misses len<=4 boundary straddles).
+        sub_name = "rtl_rvv_pmp_misaligned_subword_spec"
+        sub_bin = work / f"{sub_name}.bin"
+        sub_trace = work / f"{sub_name}.jsonl"
+        sub_bin.write_bytes(rvs.build_rvv_pmp_misaligned_subword_rtl())
+        ts = time.monotonic()
+        proc = subprocess.run(
+            [str(sim_bin), str(sub_bin), str(sub_trace), "200000", "1", "1"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        t_sim = time.monotonic() - ts
+        stats = json.loads(proc.stdout.strip().splitlines()[-1])
+        sub_events = [json.loads(line) for line in sub_trace.read_text().splitlines() if line.strip()]
+        assert sub_events and sub_events[-1]["trap"] == 1 and sub_events[-1]["cause"] == 11, (
+            f"[{sub_name}] expected terminal cause=11, got {sub_events[-1] if sub_events else None}"
+        )
+        a2_writes = [e["value"] for e in sub_events if e["rd_write"] and e["rd"] == 12]
+        assert a2_writes and a2_writes[-1] == 12, (
+            f"[{sub_name}] expected a2=12 (12 subword PMP faults, 0 errors), got {a2_writes[-1] if a2_writes else None}"
+        )
+        report["cases"].append({
+            "name": sub_name,
+            "retired": stats["retired"],
+            "cycles": stats["cycles"],
+            "ipc": stats["ipc"],
+            "sim_s": round(t_sim, 3),
+            "spike_chk_s": 0.0,
+            "status": "PASS",
+        })
+        print(
+            f"PASS {sub_name:34s} retired={stats['retired']:4d} cycles={stats['cycles']:4d} "
+            f"ipc={stats['ipc']:.3f} (sim={t_sim:.3f}s faults=12/12)"
+        )
 
         # Negative self-control against Spike: 1-bit value corruption must fail.
         assert sample_dut is not None and sample_spike is not None

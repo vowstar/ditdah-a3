@@ -327,6 +327,43 @@ object DitDahA3Pmp
         DitDahA3Formal.assertActive(!hlvxNoR | !io.mem0Allowed, "pmp_hlvx_requires_r_and_x")
         // Identical requests on mem0 and mem1 produce identical results.
         DitDahA3Formal.assertActive(!sameMemReq | (io.mem0Allowed === io.mem1Allowed), "pmp_mem_ports_consistent")
+        if parameter.pmpEntries >= 3 then
+          val cfg1  = cfgs(1)
+          val cfg2  = cfgs(2)
+          val addr0U = addr0.asUInt
+          val addr1U = state.address.asBits.bits(2 * wordBits - 1, wordBits).asUInt
+          val addr2U = state.address.asBits.bits(3 * wordBits - 1, 2 * wordBits).asUInt
+          val m0W0   = io.mem0.address.asBits.bits(physicalBits - 1, 2).asUInt
+          val m0W1   = (m0W0 + 1.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt
+          val m0Span = (io.mem0.size === 1.U(3)).?(1.U(4), (io.mem0.size === 2.U(3)).?(3.U(4), 7.U(4)))
+          val m0MisSize = (io.mem0.size >= 1.U(3)) & (io.mem0.size <= 3.U(3))
+          val m0SpansW  = m0MisSize & (((0.B(2) ## io.mem0.address.asBits.bits(1, 0)).asUInt + m0Span) >= 4.U(4)) &
+            (m0W0 =/= ((BigInt(1) << wordBits) - 1).U(wordBits))
+          val m0Su      = io.mem0.privilege =/= 3.U(2)
+          val m0M       = io.mem0.privilege === 3.U(2)
+          val e0Off     = cfg0.bits(4, 3) === 0.B(2)
+          val e1Na4Rw   = (cfg1.bits(4, 3) === 2.B(2)) & (cfg1.bits(1, 0) === 3.B(2))
+          val e2Na4Rw   = (cfg2.bits(4, 3) === 2.B(2)) & (cfg2.bits(1, 0) === 3.B(2))
+          val adjNa4Mis = m0SpansW & m0Su & e0Off & e1Na4Rw & e2Na4Rw & (addr1U === m0W0) & (addr2U === m0W1)
+          val adjTorMis = m0SpansW & m0Su & e0Off &
+            (cfg1.bits(4, 3) === 1.B(2)) & (cfg1.bits(1, 0) === 3.B(2)) &
+            (cfg2.bits(4, 3) === 1.B(2)) & (cfg2.bits(1, 0) === 3.B(2)) &
+            (addr0U <= m0W0) & (addr1U === m0W1) & (m0W1 < addr2U)
+          val adjNapotMis = m0SpansW & m0Su & e0Off &
+            (cfg1.bits(4, 3) === 3.B(2)) & (cfg1.bits(1, 0) === 3.B(2)) &
+            (cfg2.bits(4, 3) === 3.B(2)) & (cfg2.bits(1, 0) === 3.B(2)) &
+            !addr1U.asBits.bit(0) & (m0W0 === (addr1U + 1.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt) &
+            (addr2U === (addr1U + 2.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt)
+          val lockedNa4Mis = m0SpansW & m0M & e0Off & e1Na4Rw & e2Na4Rw & cfg1.bit(7) & cfg2.bit(7) &
+            (addr1U === m0W0) & (addr2U === m0W1)
+          val midWordNa4 = (io.mem0.size === 3.U(3)) & (io.mem0.address.asBits.bits(1, 0) =/= 0.B(2)) &
+            (m0W0 < ((BigInt(1) << wordBits) - 2).U(wordBits)) &
+            (cfg0.bits(4, 3) === 2.B(2)) & (cfg0.bits(1, 0) === 3.B(2)) & (addr0U === m0W1)
+          DitDahA3Formal.assertActive(!adjNa4Mis | !io.mem0Allowed, "pmp_misaligned_adj_na4_denies")
+          DitDahA3Formal.assertActive(!adjTorMis | !io.mem0Allowed, "pmp_misaligned_adj_tor_denies")
+          DitDahA3Formal.assertActive(!adjNapotMis | !io.mem0Allowed, "pmp_misaligned_adj_napot_denies")
+          DitDahA3Formal.assertActive(!lockedNa4Mis | !io.mem0Allowed, "pmp_misaligned_locked_m_denies")
+          DitDahA3Formal.assertActive(!midWordNa4 | !io.mem0Allowed, "pmp_misaligned_3word_mid_na4_denies")
 
       DitDahA3Formal.cover(parameter):
         val cfg0   = state.config.asBits.bits(7, 0)
@@ -359,3 +396,32 @@ object DitDahA3Pmp
           io.instAllowed & !io.mem0Allowed & io.mem1Allowed,
           "cov_pmp_3port_independent"
         )
+        if parameter.pmpEntries >= 3 then
+          val cfg1   = state.config.asBits.bits(15, 8)
+          val cfg2   = state.config.asBits.bits(23, 16)
+          val addr0U = addr0.asUInt
+          val addr1U = state.address.asBits.bits(2 * wordBits - 1, wordBits).asUInt
+          val addr2U = state.address.asBits.bits(3 * wordBits - 1, 2 * wordBits).asUInt
+          val m0W0   = io.mem0.address.asBits.bits(physicalBits - 1, 2).asUInt
+          val m0W1   = (m0W0 + 1.U(wordBits)).asBits.bits(wordBits - 1, 0).asUInt
+          val e0Off  = cfg0.bits(4, 3) === 0.B(2)
+          val e1Na4  = (cfg1.bits(4, 3) === 2.B(2)) & (cfg1.bits(1, 0) === 3.B(2))
+          val e2Na4  = (cfg2.bits(4, 3) === 2.B(2)) & (cfg2.bits(1, 0) === 3.B(2))
+          val adjNa4 = e0Off & e1Na4 & e2Na4 & (addr1U === m0W0) & (addr2U === m0W1) & (io.mem0.privilege =/= 3.U(2))
+          DitDahA3Formal.coverActive(
+            adjNa4 & (io.mem0.size === 1.U(3)) & (io.mem0.address.asBits.bits(1, 0) === 3.B(2)) & !io.mem0Allowed,
+            "cov_pmp_misaligned_e16_na4_denies"
+          )
+          DitDahA3Formal.coverActive(
+            adjNa4 & (io.mem0.size === 2.U(3)) & (io.mem0.address.asBits.bits(1, 0) =/= 0.B(2)) & !io.mem0Allowed,
+            "cov_pmp_misaligned_e32_na4_denies"
+          )
+          DitDahA3Formal.coverActive(
+            adjNa4 & (io.mem0.size === 3.U(3)) & (io.mem0.address.asBits.bits(2, 0) =/= 0.B(3)) & !io.mem0Allowed,
+            "cov_pmp_misaligned_e64_na4_denies"
+          )
+          DitDahA3Formal.coverActive(
+            (io.mem0.size === 3.U(3)) & (io.mem0.address.asBits.bits(1, 0) =/= 0.B(2)) &
+              (cfg0.bits(4, 3) === 2.B(2)) & (cfg0.bits(1, 0) === 3.B(2)) & (addr0U === m0W1) & !io.mem0Allowed,
+            "cov_pmp_misaligned_3word_mid_na4_denies"
+          )

@@ -2443,6 +2443,445 @@ ill_handler:
     return assemble_rvv(asm)
 
 
+def build_rvv_pmp_misaligned_containment() -> bytes:
+    """Suite 11: Misaligned RVV PMP containment (NA4/TOR/NAPOT/locked-M, allow+deny mtval, Sv39 cross-page)."""
+    asm = PROLOGUE + """\
+  # Clear Spike default PMP entry 0 so Spike and DUT start from identical PMP state.
+  csrw pmpcfg0, x0
+  csrw pmpcfg2, x0
+  csrw pmpaddr0, x0
+
+  # Initialize RAM scratch pages before activating restrictive PMP.
+  li t0, 0x80042000
+  li t1, 0x1122334455667788
+  sd t1, 0(t0)
+  li t1, 0x99aabbccddeeff00
+  sd t1, 8(t0)
+  li t1, 0xdeadbeefcafebabe
+  sd t1, 0x10(t0)
+  sd t1, 0x18(t0)
+  li t0, 0x80044000
+  li t1, 0x0102030405060708
+  sd t1, 0(t0)
+  li t1, 0x090a0b0c0d0e0f10
+  sd t1, 8(t0)
+  li t0, 0x80045000
+  sd t1, 0(t0)
+  sd t1, 8(t0)
+  li t0, 0x80046ff8
+  li t1, 0x0011223344556677
+  sd t1, 0(t0)
+  li t0, 0x80050000
+  li t1, 0x8899aabbccddeeff
+  sd t1, 0(t0)
+  li t0, 0x80048ff8
+  li t1, 0xa1a2a3a4a5a6a7a8
+  sd t1, 0(t0)
+  li t0, 0x80049000
+  li t1, 0xb1b2b3b4b5b6b7b8
+  sd t1, 0(t0)
+
+  # Build Sv39 page tables at 0x80010000 (L2), 0x80011000 (L1), 0x80012000 (L0).
+  li t0, 0x80010000
+  li t1, 0x80013000
+1:
+  sd x0, 0(t0)
+  addi t0, t0, 8
+  blt t0, t1, 1b
+
+  li t0, 0x80010000
+  li t1, (0x80011000 >> 2) | 0x1
+  sd t1, 16(t0)
+  li t0, 0x80011000
+  li t1, (0x80012000 >> 2) | 0x1
+  sd t1, 0(t0)
+  li t0, 0x80012000
+  # L0[0..3]: code pages 0x80000000..0x80003fff (RWXAD = 0xef)
+  li t1, (0x80000000 >> 2) | 0xef; sd t1, 0(t0)
+  li t1, (0x80001000 >> 2) | 0xef; sd t1, 8(t0)
+  li t1, (0x80002000 >> 2) | 0xef; sd t1, 16(t0)
+  li t1, (0x80003000 >> 2) | 0xef; sd t1, 24(t0)
+  # L0[0x46] -> PA 0x80046000 (PMP 4KiB RW), L0[0x47] -> PA 0x80050000 (non-contiguous PMP 4KiB RW!)
+  li t1, (0x80046000 >> 2) | 0xe7; sd t1, (0x46 * 8)(t0)
+  li t1, (0x80050000 >> 2) | 0xe7; sd t1, (0x47 * 8)(t0)
+  # L0[0x48] -> PA 0x80048000 (NA4 0x80048ff8 + NA4 0x80048ffc), L0[0x49] -> PA 0x80049000 (NA4 0x80049000 + NA4 0x80049004)
+  li t1, (0x80048000 >> 2) | 0xe7; sd t1, (0x48 * 8)(t0)
+  li t1, (0x80049000 >> 2) | 0xe7; sd t1, (0x49 * 8)(t0)
+  # L0[0x4a] -> PA 0x8004a000 (PMP 4KiB RW), L0[0x4b] -> PA 0x8004b000 (PMP DENY!)
+  li t1, (0x8004a000 >> 2) | 0xe7; sd t1, (0x4a * 8)(t0)
+  li t1, (0x8004b000 >> 2) | 0xe7; sd t1, (0x4b * 8)(t0)
+  # L0[0x4c] -> PA 0x8004a000 (PMP 4KiB RW), L0[0x4d] -> unmapped (page fault!)
+  li t1, (0x8004a000 >> 2) | 0xe7; sd t1, (0x4c * 8)(t0)
+
+  # Configure Bare-mode PMP table (S-mode tests first):
+  #  e1: NA4 0x80042004 RW
+  #  e2: NA4 0x80042008 RW (adjacent to e1)
+  #  e3: NA4 0x80042014 RW (followed by catch-all deny at 0x80042018)
+  #  e4: NAPOT 8B [0x80044000, 0x80044008) RW
+  #  e5: NAPOT 8B [0x80044008, 0x80044010) RW (adjacent to e4)
+  #  e6: OFF (TOR base 0x80045000)
+  #  e7: TOR [0x80045000, 0x80045008) RW
+  #  e8: TOR [0x80045008, 0x80045010) RW (adjacent to e7)
+  #  e9: NAPOT 4KiB [0x80046000, 0x80047000) RW (single covering region)
+  #  e14: NAPOT 128KiB [0x80000000, 0x80020000) RWX (code + PT)
+  #  e15: NAPOT 2MiB [0x80000000, 0x80200000) deny all
+  li t0, 0x20010801; csrw pmpaddr1, t0
+  li t0, 0x20010802; csrw pmpaddr2, t0
+  li t0, 0x20010805; csrw pmpaddr3, t0
+  li t0, 0x20011000; csrw pmpaddr4, t0
+  li t0, 0x20011002; csrw pmpaddr5, t0
+  li t0, 0x20011400; csrw pmpaddr6, t0
+  li t0, 0x20011402; csrw pmpaddr7, t0
+  li t0, 0x20011404; csrw pmpaddr8, t0
+  li t0, 0x200119ff; csrw pmpaddr9, t0
+  li t0, 0x20003fff; csrw pmpaddr14, t0
+  li t0, 0x2003ffff; csrw pmpaddr15, t0
+  li t0, 0x0b001b1b13131300; csrw pmpcfg0, t0
+  li t0, 0x181f000000001b0b; csrw pmpcfg2, t0
+
+  la t0, m_trap_handler
+  csrw mtvec, t0
+  li s1, 0                    # trap count
+  li s2, 0                    # rolling cause/tval checksum
+
+  # Drop to S-mode (Bare translation) with VS=Initial, FS=Initial.
+  li t0, 0x2a00
+  csrw mstatus, t0
+  la t0, s_bare_tests
+  csrw mepc, t0
+  mret
+
+s_bare_tests:
+  vsetivli x0, 1, e64, m1, ta, ma
+  li t0, 0x55aa55aa55aa55aa
+  vmv.v.x v2, t0
+  # 1. Adjacent NA4 allow-allow: vle64 & vse64 at 0x80042004 -> mcause=5/7, mtval=0x80042004
+  li s0, 0x80042004
+  vle64.v v1, (s0)            # trap #1: cause=5, tval=0x80042004
+  vse64.v v2, (s0)            # trap #2: cause=7, tval=0x80042004
+  # Strided, indexed, segmented misaligned across adjacent NA4:
+  li t1, 8
+  vlse64.v v1, (s0), t1       # trap #3: cause=5, tval=0x80042004
+  vsse64.v v2, (s0), t1       # trap #4: cause=7, tval=0x80042004
+  vsetivli x0, 1, e32, m1, ta, ma
+  vmv.v.i v4, 0
+  vsetivli x0, 1, e64, m1, ta, ma
+  vluxei32.v v1, (s0), v4     # trap #5: cause=5, tval=0x80042004
+  vsuxei32.v v2, (s0), v4     # trap #6: cause=7, tval=0x80042004
+  vlseg2e64.v v8, (s0)        # trap #7: cause=5, tval=0x80042004
+  # 2. Adjacent 8B NAPOT allow-allow: vle64 & vse64 at 0x80044004 -> mcause=5/7, mtval=0x80044004
+  li s0, 0x80044004
+  vle64.v v1, (s0)            # trap #8: cause=5, tval=0x80044004
+  vse64.v v2, (s0)            # trap #9: cause=7, tval=0x80044004
+  # 3. Adjacent 8B TOR allow-allow: vle64 & vse64 at 0x80045004 -> mcause=5/7, mtval=0x80045004
+  li s0, 0x80045004
+  vle64.v v1, (s0)            # trap #10: cause=5, tval=0x80045004
+  vse64.v v2, (s0)            # trap #11: cause=7, tval=0x80045004
+  # 4. Allow + Deny boundary mtval (NA4 0x80042014 RW + deny at 0x80042018):
+  li s0, 0x80042014
+  vle64.v v1, (s0)            # trap #12: cause=5, tval=0x80042014 (NOT 0x80042018!)
+  vse64.v v2, (s0)            # trap #13: cause=7, tval=0x80042014
+  li s0, 0x80042016
+  vle64.v v1, (s0)            # trap #14: cause=5, tval=0x80042016
+  # 5. Single covering NAPOT 4KiB [0x80046000, 0x80047000) RW: misaligned e16/e32/e64 MUST PASS!
+  li s0, 0x80046001
+  vsetivli x0, 2, e16, m1, ta, ma
+  li t0, 0x3412
+  vmv.v.x v3, t0
+  vse16.v v3, (s0)
+  vle16.v v5, (s0)
+  vmv.x.s a0, v5
+  li s0, 0x80046006
+  vsetivli x0, 2, e32, m1, ta, ma
+  li t0, 0x78563412
+  vmv.v.x v3, t0
+  vse32.v v3, (s0)
+  vle32.v v5, (s0)
+  vmv.x.s a1, v5
+  li s0, 0x80046014
+  vsetivli x0, 1, e64, m1, ta, ma
+  li t0, 0x1122334455667788
+  vmv.v.x v3, t0
+  vse64.v v3, (s0)
+  vle64.v v5, (s0)
+  vmv.x.s a2, v5
+  # 6. Cross-4KiB-page allow + deny (0x80046000 allowed, 0x80047000 denied): mtval == 0x80047000!
+  vsetivli x0, 1, e16, m1, ta, ma
+  li s0, 0x80046fff
+  vle16.v v1, (s0)            # trap #15: cause=5, tval=0x80047000
+  vse16.v v3, (s0)            # trap #16: cause=7, tval=0x80047000
+  vsetivli x0, 1, e32, m1, ta, ma
+  li s0, 0x80046ffe
+  vle32.v v1, (s0)            # trap #17: cause=5, tval=0x80047000
+  vse32.v v3, (s0)            # trap #18: cause=7, tval=0x80047000
+  vsetivli x0, 1, e64, m1, ta, ma
+  li s0, 0x80046ffc
+  vle64.v v1, (s0)            # trap #19: cause=5, tval=0x80047000
+  vse64.v v3, (s0)            # trap #20: cause=7, tval=0x80047000
+  ecall                       # return to M-mode for Sv39 + locked-M tests
+
+m_sv39_setup:
+  # Clear unlocked PMP entries before M-mode RAM check so partial NA4 overlap does not fault in M-mode.
+  csrw pmpcfg0, x0
+  csrw pmpcfg2, x0
+  # Verify zero partial writes from faulting vse64 at 0x80042004 (original value intact!).
+  li t0, 0x80042000
+  ld a3, 0(t0)
+  ld a4, 8(t0)
+  # Re-initialize 0x80046ff8 before Sv39 cross-page read (cross-page faulting vse* at 0x80046ffc
+  # in bare test #6 is permitted to leave low-page bytes either untouched or partially written).
+  li t0, 0x80046ff8
+  li t1, 0x0011223344556677
+  sd t1, 0(t0)
+  mv s3, s1                   # bare trap count (expect 20)
+
+  # Reconfigure PMP for Sv39 cross-page tests:
+  #  e1: 4KiB NAPOT [0x80046000, 0x80047000) RW
+  #  e2: 4KiB NAPOT [0x80050000, 0x80051000) RW
+  #  e3: NA4 0x80048ff8 RW
+  #  e4: NA4 0x80048ffc RW
+  #  e5: NA4 0x80049000 RW
+  #  e6: NA4 0x80049004 RW
+  #  e7: 4KiB NAPOT [0x8004a000, 0x8004b000) RW
+  #  e14: 128KiB NAPOT [0x80000000, 0x80020000) RWX
+  #  e15: 2MiB NAPOT deny
+  li t0, 0x200119ff; csrw pmpaddr1, t0
+  li t0, 0x200141ff; csrw pmpaddr2, t0
+  li t0, 0x200123fe; csrw pmpaddr3, t0
+  li t0, 0x200123ff; csrw pmpaddr4, t0
+  li t0, 0x20012400; csrw pmpaddr5, t0
+  li t0, 0x20012401; csrw pmpaddr6, t0
+  li t0, 0x200129ff; csrw pmpaddr7, t0
+  li t0, 0x1b131313131b1b00; csrw pmpcfg0, t0
+  li t0, 0x181f000000000000; csrw pmpcfg2, t0
+
+  # Enable Sv39 translation: satp = (8 << 60) | (0x80010000 >> 12)
+  li t0, 8
+  slli t0, t0, 60
+  li t1, 0x80010
+  or t0, t0, t1
+  csrw satp, t0
+  sfence.vma
+
+  li t0, 0x2a00
+  csrw mstatus, t0
+  la t0, s_sv39_tests
+  csrw mepc, t0
+  mret
+
+s_sv39_tests:
+  # 7. Sv39 non-contiguous cross-page (VA 0x80046->PA 0x80046, VA 0x80047->PA 0x80050): MUST PASS!
+  vsetivli x0, 1, e64, m1, ta, ma
+  li s0, 0x80046ffc
+  vle64.v v6, (s0)
+  vmv.x.s a5, v6
+  vse64.v v6, (s0)
+  vsetivli x0, 1, e32, m1, ta, ma
+  li s0, 0x80046ffe
+  vle32.v v6, (s0)
+  vmv.x.s a6, v6
+  vsetivli x0, 1, e16, m1, ta, ma
+  li s0, 0x80046fff
+  vle16.v v6, (s0)
+  vmv.x.s a7, v6
+  # 8. Sv39 Page 0 OK (4B in NA4 0x80048ffc) + Page 1 OK (4B in NA4 0x80049000) -> MUST PASS!
+  vsetivli x0, 1, e64, m1, ta, ma
+  li s0, 0x80048ffc
+  vle64.v v7, (s0)
+  vmv.x.s t4, v7
+  # 9. Sv39 Page 0 NA4 split (0x80048ffa: 6B across NA4 0x80048ff8 + NA4 0x80048ffc) -> fault tval=0x80048ffa!
+  li s0, 0x80048ffa
+  vle64.v v1, (s0)            # trap #21: cause=5, tval=0x80048ffa
+  vse64.v v2, (s0)            # trap #22: cause=7, tval=0x80048ffa
+  # 10. Sv39 Page 0 OK (2B in NA4 0x80048ffc) + Page 1 NA4 split (6B across 0x80049000 + 0x80049004) -> fault tval=0x80049000!
+  li s0, 0x80048ffe
+  vle64.v v1, (s0)            # trap #23: cause=5, tval=0x80049000
+  vse64.v v2, (s0)            # trap #24: cause=7, tval=0x80049000
+  # 11. Sv39 Page 0 PMP allow (0x8004a) + Page 1 PMP deny (0x8004b) -> fault cause=5/7, tval=0x8004b000!
+  li s0, 0x8004affc
+  vle64.v v1, (s0)            # trap #25: cause=5, tval=0x8004b000
+  vse64.v v2, (s0)            # trap #26: cause=7, tval=0x8004b000
+  # 12. Sv39 Page 0 mapped + Page 1 unmapped (0x8004d) -> page fault cause=13/15, tval=0x8004d000!
+  li s0, 0x8004cffc
+  vle64.v v1, (s0)            # trap #27: cause=13, tval=0x8004d000
+  vse64.v v2, (s0)            # trap #28: cause=15, tval=0x8004d000
+  ecall                       # return to M-mode for locked M-mode test
+
+m_locked_test:
+  csrw satp, x0
+  sfence.vma
+  mv s4, s1                   # cumulative traps after Sv39 (expect 28)
+
+  # 13. Locked M-mode adjacent NA4 RW (L=1): vle64 & vse64 in M-mode MUST fault mcause=5/7, mtval=0x80042004!
+  li t0, 0x20010801; csrw pmpaddr1, t0
+  li t0, 0x20010802; csrw pmpaddr2, t0
+  li t0, 0x00939300; csrw pmpcfg0, t0
+  csrw pmpcfg2, x0
+  vsetivli x0, 1, e64, m1, ta, ma
+  li s0, 0x80042004
+  vle64.v v1, (s0)            # trap #29: cause=5, tval=0x80042004
+  vse64.v v2, (s0)            # trap #30: cause=7, tval=0x80042004
+  mv s5, s1                   # final trap count (expect 30)
+
+  la t0, halt
+  csrw mtvec, t0
+  ecall
+
+.balign 4
+m_trap_handler:
+  csrr t0, mcause
+  csrr t1, mtval
+  li t2, 9                    # S-mode ecall transitions between test phases
+  beq t0, t2, m_phase_advance
+  addi s1, s1, 1
+  slli s2, s2, 5
+  xor s2, s2, t0
+  xor s2, s2, t1
+  csrr t0, mepc
+  addi t0, t0, 4
+  csrw mepc, t0
+  mret
+
+m_phase_advance:
+  li t2, 20
+  beq s1, t2, m_go_sv39
+  # Second S-mode ecall -> switch to M-mode locked test
+  li t0, 0x1800
+  csrs mstatus, t0
+  la t0, m_locked_test
+  csrw mepc, t0
+  mret
+
+m_go_sv39:
+  li t0, 0x1800
+  csrs mstatus, t0
+  la t0, m_sv39_setup
+  csrw mepc, t0
+  mret
+"""
+    return assemble_rvv(asm)
+
+
+def build_rvv_pmp_misaligned_subword_rtl() -> bytes:
+    """RTL-only spec check for e16/e32 same-page misaligned PMP containment (straddling 4B boundaries)."""
+    asm = PROLOGUE + """\
+  csrw pmpcfg0, x0
+  csrw pmpcfg2, x0
+  csrw pmpaddr0, x0
+
+  # Pre-fill sentinel at 0x80042000..0x8004201f
+  li t0, 0x80042000
+  li t1, 0x1122334455667788
+  sd t1, 0(t0)
+  li t1, 0x99aabbccddeeff00
+  sd t1, 8(t0)
+
+  # e1: NA4 0x80042004 RW, e2: NA4 0x80042008 RW, e3: NA4 0x80042014 RW,
+  # e14: code 128KiB RWX, e15: 2MiB deny.
+  li t0, 0x20010801; csrw pmpaddr1, t0
+  li t0, 0x20010802; csrw pmpaddr2, t0
+  li t0, 0x20010805; csrw pmpaddr3, t0
+  li t0, 0x20003fff; csrw pmpaddr14, t0
+  li t0, 0x2003ffff; csrw pmpaddr15, t0
+  li t0, 0x13131300; csrw pmpcfg0, t0
+  li t0, 0x181f000000000000; csrw pmpcfg2, t0
+
+  la t0, m_trap
+  csrw mtvec, t0
+  li s1, 0                    # fault count
+  li s2, 0                    # failure mask (must stay 0!)
+
+  li t0, 0x2a00
+  csrw mstatus, t0
+  la t0, s_subword
+  csrw mepc, t0
+  mret
+
+s_subword:
+  # Adjacent NA4 RW (0x80042004 + 0x80042008):
+  #  vle16/vse16 at 0x80042007 (spans 0x07 and 0x08) -> mcause=5/7, mtval=0x80042007
+  vsetivli x0, 1, e16, m1, ta, ma
+  li t0, 0xbeef
+  vmv.v.x v2, t0
+  li s0, 0x80042007
+  li a0, 5; mv a1, s0; vle16.v v1, (s0)
+  li a0, 7; mv a1, s0; vse16.v v2, (s0)
+  #  vle32/vse32 at 0x80042005, 0x80042006, 0x80042007 -> mcause=5/7, mtval=s0
+  vsetivli x0, 1, e32, m1, ta, ma
+  li s0, 0x80042005
+  li a0, 5; mv a1, s0; vle32.v v1, (s0)
+  li a0, 7; mv a1, s0; vse32.v v2, (s0)
+  li s0, 0x80042006
+  li a0, 5; mv a1, s0; vle32.v v1, (s0)
+  li a0, 7; mv a1, s0; vse32.v v2, (s0)
+  li s0, 0x80042007
+  li a0, 5; mv a1, s0; vle32.v v1, (s0)
+  li a0, 7; mv a1, s0; vse32.v v2, (s0)
+  #  Allow+deny NA4 (0x80042014 RW + 0x80042018 deny):
+  vsetivli x0, 1, e16, m1, ta, ma
+  li s0, 0x80042017
+  li a0, 5; mv a1, s0; vle16.v v1, (s0)
+  li a0, 7; mv a1, s0; vse16.v v2, (s0)
+  vsetivli x0, 1, e32, m1, ta, ma
+  li s0, 0x80042016
+  li a0, 5; mv a1, s0; vle32.v v1, (s0)
+  li a0, 7; mv a1, s0; vse32.v v2, (s0)
+  # Positive controls inside single NA4 0x80042004..0x80042007: vle16/vse16 at 0x80042005 MUST PASS!
+  vsetivli x0, 1, e16, m1, ta, ma
+  li s0, 0x80042005
+  li a0, 0; mv a1, x0; vle16.v v3, (s0)
+  ecall
+
+m_finish:
+  csrw pmpcfg0, x0
+  csrw pmpcfg2, x0
+  # Verify sentinel memory at 0x80042000..0x8004200f was NOT corrupted by faulting stores!
+  li t0, 0x80042000
+  ld t1, 0(t0)
+  li t2, 0x1122334455667788
+  beq t1, t2, 1f
+  ori s2, s2, 0x100
+1:
+  ld t1, 8(t0)
+  li t2, 0x99aabbccddeeff00
+  beq t1, t2, 2f
+  ori s2, s2, 0x200
+2:
+  # Expect s1 == 12 faults and s2 == 0 errors; encode result in a2 = (s2 << 8) | s1 (expect 12).
+  slli a2, s2, 8
+  or a2, a2, s1
+  la t0, halt
+  csrw mtvec, t0
+  ecall
+
+.balign 4
+m_trap:
+  csrr t0, mcause
+  csrr t1, mtval
+  li t2, 9
+  beq t0, t2, m_go_finish
+  addi s1, s1, 1
+  beq t0, a0, 3f
+  ori s2, s2, 1
+3:
+  beq t1, a1, 4f
+  ori s2, s2, 2
+4:
+  csrr t0, mepc
+  addi t0, t0, 4
+  csrw mepc, t0
+  mret
+
+m_go_finish:
+  li t0, 0x1800
+  csrs mstatus, t0
+  la t0, m_finish
+  csrw mepc, t0
+  mret
+"""
+    return assemble_rvv(asm)
+
+
 RVV_SPIKE_SUITES = [
     ("spike_rvv_int_zvbb_perm", build_rvv_int_zvbb_perm, 11),
     ("spike_rvv_fp_zvfh_zvfbfmin", build_rvv_fp_zvfh_zvfbfmin, 11),
@@ -2454,4 +2893,5 @@ RVV_SPIKE_SUITES = [
     ("spike_rvv_h_gstage_vstart", build_rvv_h_gstage_vstart, 3),
     ("spike_rvv_src_overlap", build_rvv_src_overlap, 11),
     ("spike_rvv_wmac_upper_half_overlap", build_rvv_wmac_upper_half_overlap, 11),
+    ("spike_rvv_pmp_misaligned_containment", build_rvv_pmp_misaligned_containment, 11),
 ]
