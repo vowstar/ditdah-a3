@@ -1214,6 +1214,26 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
           !(scanLive & scanByte14(s) & !scanIs32(s) & !scanLoFault(s)) | !outPreDec(s).slotFault,
           s"fe_rvc_16b_byte14_no_hi_fault_leak_$s"
         )
+        val xpageHiStrFlt = hiStrFlt & (pcS.asBits.bits(11, 0) === 0xffe.B(12))
+        DitDahA3Formal.assertActive(
+          !xpageHiStrFlt | (
+            outPreDec(s).slotFault & (outPreDec(s).pc === pcS) &
+            (outPreDec(s).slotTval === pcPlus2) & (outPreDec(s).slotTval.asBits.bits(11, 0) === 0.B(12))
+          ),
+          s"fe_rvc_xpage_straddle_tval_pc_plus_2_$s"
+        )
+        val psS       = preDecSlots(s)
+        val f4PcPlus2 = (psS.pc + 2.U(64)).asBits.bits(63, 0).asUInt
+        val f4XpageHi = preDecValid & psS.valid & psS.slotFault & psS.is32 &
+          (psS.pc.asBits.bits(11, 0) === 0xffe.B(12)) & (psS.slotTval === f4PcPlus2)
+        DitDahA3Formal.assertActive(
+          !f4XpageHi | (
+            f4Uops(s).valid & f4Uops(s).trap & !f4Uops(s).insnLen2 &
+            (f4Uops(s).pc === psS.pc) & (f4Uops(s).trapTval === f4PcPlus2) &
+            (f4Uops(s).trapCause === psS.slotCause)
+          ),
+          s"fe_rvc_xpage_f4_tval_pc_plus_2_$s"
+        )
       for s <- 0 until 3 do
         val pairLive = flbScanFire & !headEntry.itlbFault & outPreDec(s).valid & outPreDec(s + 1).valid
         val nextExp  = (outPreDec(s).pc + outPreDec(s).is32.?(4.U(64), 2.U(64))).asBits.bits(63, 0).asUInt
@@ -1257,3 +1277,15 @@ object DitDahA3Frontend extends Generator[DitDahA3Parameter, DitDahA3UnitLayers,
       DitDahA3Formal.coverActive(io.fbValid, "cov_fe_dispatch_valid")
       DitDahA3Formal.coverActive(flbScanFire & !headEntry.itlbFault & scanOk(0) & scanIsStraddle(0) & !scanLoFault(0) & scanHiFault(0), "cov_fe_rvc_straddle_hi_fault")
       DitDahA3Formal.coverActive(flbScanFire & !headEntry.itlbFault & scanOk(0) & scanByte14(0) & !scanIs32(0) & hiItlbFault8, "cov_fe_rvc_16b_byte14_ignore_hi_fault")
+      val scanPc0Plus2 = (scanPc(0) + 2.U(64)).asBits.bits(63, 0).asUInt
+      DitDahA3Formal.coverActive(
+        flbScanFire & !headEntry.itlbFault & scanOk(0) & scanIsStraddle(0) & !scanLoFault(0) & scanHiFault(0) &
+          (scanPc(0).asBits.bits(11, 0) === 0xffe.B(12)) & (outPreDec(0).slotTval === scanPc0Plus2),
+        "cov_fe_rvc_xpage_straddle_mtval_pc_plus_2"
+      )
+      val f4Pc0Plus2 = (preDecSlots(0).pc + 2.U(64)).asBits.bits(63, 0).asUInt
+      DitDahA3Formal.coverActive(
+        preDecValid & preDecSlots(0).valid & preDecSlots(0).slotFault & preDecSlots(0).is32 &
+          (preDecSlots(0).pc.asBits.bits(11, 0) === 0xffe.B(12)) & (f4Uops(0).trapTval === f4Pc0Plus2),
+        "cov_fe_rvc_xpage_f4_tval_pc_plus_2"
+      )

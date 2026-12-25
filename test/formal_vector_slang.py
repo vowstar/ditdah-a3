@@ -133,42 +133,6 @@ module ditdah_formal_sync_reset(
 endmodule
 """
 
-VTOP_DISPATCH_TAG_ENV_SV = """\
-module ditdah_vtop_dispatch_tag_env #(
-  parameter int TAG_W = 2,
-  parameter int QDEPTH = 4
-)(
-  input logic clock,
-  input logic reset,
-  input logic flush,
-  input logic dispatch_valid,
-  input logic dispatch_ready,
-  input logic [TAG_W-1:0] dispatch_bits_tag,
-  input logic commit_valid,
-  input logic commit_ready
-);
-  localparam logic [TAG_W-1:0] ONE_TAG = TAG_W'(1);
-  localparam logic [TAG_W:0] ONE_CNT = (TAG_W + 1)'(1);
-  localparam logic [TAG_W:0] QDEPTH_W = (TAG_W + 1)'(QDEPTH);
-  reg [TAG_W-1:0] next_tag;
-  reg [TAG_W:0] inflight;
-  wire disp_fire = dispatch_valid && dispatch_ready && !flush;
-  wire comm_fire = commit_valid && commit_ready && !flush;
-  always @(posedge clock) begin
-    if (reset || flush) begin
-      next_tag <= '0;
-      inflight <= '0;
-    end else begin
-      assume (!dispatch_valid || (dispatch_bits_tag == next_tag));
-      assume (!dispatch_valid || (inflight < QDEPTH_W));
-      if (disp_fire) next_tag <= next_tag + ONE_TAG;
-      inflight <= inflight + (disp_fire ? ONE_CNT : {(TAG_W+1){1'b0}})
-                           - (comm_fire ? ONE_CNT : {(TAG_W+1){1'b0}});
-    end
-  end
-endmodule
-"""
-
 # Sound pure-datapath leaf over-approximation stubs for DitDahA3VectorFpu.
 # These three leaf modules have zero control/valid/ready outputs; keeping
 # DitDahA3VectorFpu, DitDahA3VectorFmaPipe, and DitDahA3FpDivSqrt intact
@@ -731,19 +695,6 @@ def run_vtop(work: Path, vtop_rtl: Path, rtl_gen_s: float, slang_plugin: str) ->
             continue
         rtl_files.append(stub_map.get(name, vtop_rtl / name))
 
-    q_depth = VECTOR_FORMAL_CONFIG["vectorQueueEntries"]
-    tag_w = max(1, (q_depth - 1).bit_length())
-    tag_env_bind = (
-        VTOP_DISPATCH_TAG_ENV_SV
-        + f"bind {unit} ditdah_vtop_dispatch_tag_env #(.TAG_W({tag_w}), .QDEPTH({q_depth})) "
-        + "u_ditdah_vtop_dispatch_tag_env (\n"
-        + "  .clock(clock), .reset(reset), .flush(flush),\n"
-        + "  .dispatch_valid(dispatch_valid), .dispatch_ready(dispatch_ready),\n"
-        + "  .dispatch_bits_tag(dispatch_bits_tag),\n"
-        + "  .commit_valid(commit_valid), .commit_ready(commit_ready)\n"
-        + ");\n"
-    )
-
     stage_safety = unit_dir / "formal_safety"
     stage_cover = unit_dir / "formal_cover"
     stage_safety.mkdir(parents=True, exist_ok=True)
@@ -758,7 +709,7 @@ def run_vtop(work: Path, vtop_rtl: Path, rtl_gen_s: float, slang_plugin: str) ->
 
     ok_b, log_b, t_b, ph_b = run_sby(
         unit_dir, "vtop_bmc", unit, "bmc", 8, [*rtl_files, *bmc_formal], slang_plugin,
-        extra_files=bmc_hdrs, extra_binds=[tag_env_bind], engine="smtbmc bitwuzla",
+        extra_files=bmc_hdrs, engine="smtbmc bitwuzla",
     )
     if not ok_b:
         print(log_b[-4000:])
@@ -766,7 +717,7 @@ def run_vtop(work: Path, vtop_rtl: Path, rtl_gen_s: float, slang_plugin: str) ->
 
     ok_c, log_c, t_c, ph_c = run_sby(
         unit_dir, "vtop_cover", unit, "cover", 12, [*rtl_files, *cover_formal], slang_plugin,
-        extra_files=cover_hdrs, extra_binds=[tag_env_bind], engine="smtbmc bitwuzla",
+        extra_files=cover_hdrs, engine="smtbmc bitwuzla",
     )
     if not ok_c:
         print(log_c[-4000:])
@@ -780,6 +731,14 @@ def run_vtop(work: Path, vtop_rtl: Path, rtl_gen_s: float, slang_plugin: str) ->
         "vec_fp_traps_on_reserved_frm",
         "vec_perm_direct_ready_respects_vrf_grant",
         "vec_zvfbfmin_requires_ext_sew16_lmul_lt8",
+        "vec_int_wv_src_overlap_legal",
+        "vec_int_wmac_hi_vd_overlap_legal",
+        "vec_fp_wv_src_overlap_legal",
+        "vec_fp_wmac_hi_vd_overlap_legal",
+        "vec_perm_rgatherei16_src_overlap_legal",
+        "vec_lsu_indexed_masked_v0_src_legal",
+        "vec_lsu_masked_store_v0_src_legal",
+        "vec_lsu_masked_load_v0_dest_illegal",
     )
     neg_results: list[dict] = []
     for label in neg_labels:
@@ -790,7 +749,7 @@ def run_vtop(work: Path, vtop_rtl: Path, rtl_gen_s: float, slang_plugin: str) ->
         mut_formal = [mut_sv if p.name == safety_sv.name else p for p in bmc_formal]
         ok_n, _, t_n, ph_n = run_sby(
             neg_dir, f"vtop_neg_{label}", unit, "bmc", 4, [*rtl_files, *mut_formal], slang_plugin,
-            extra_files=bmc_hdrs, extra_binds=[tag_env_bind], engine="smtbmc bitwuzla", expect_pass=False,
+            extra_files=bmc_hdrs, engine="smtbmc bitwuzla", expect_pass=False,
         )
         if ok_n:
             raise RuntimeError(f"Negative control {label} for {unit} unexpectedly PASSED")

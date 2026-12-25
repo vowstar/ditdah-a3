@@ -948,6 +948,89 @@ object DitDahA3VectorTop extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     DitDahA3VectorFormal.vectorTopFpExtLegality(
       parameter, d1Valid, isBf16Cvt, isBf16Wma, cOldSew === 1.U(3), cOldLmul === 3.U(3), fpLegal
     )
+    if parameter.enableFormalLayers then
+      val fMixedVs = (cVs1 === cVs2) | (lmulGe1 & (vs1_6 === vs2End6))
+      val fVs1InVs2 = (vs1_6 >= vs2_6) & (vs1_6 < vs2End6)
+      val fIndexDataOv = (vs2_6 < vs1E16End6) & (vs1_6 < vs2End6)
+      val fVs1HighVd = lmulGe1 & (vs1_6 === vdEnd6)
+      val fVs2HighVd = lmulGe1 & (vs2_6 === vdEnd6)
+      val fIntBaseOk = balancedAnd(Seq(
+        d0IntValid, !cOldVill, d0VstartZero,
+        !(intWidReg | intNarReg) | d0WideEmulOk,
+        muxTreeBool(intExtShiftReg, Seq(true.B, d0ExtOk0, d0ExtOk1, d0ExtOk2)),
+        intMaskDestReg | intWidReg.?(vdAlW, vdAlL),
+        !intNeedsVs2Reg | (intWideVs2Reg | intNarReg).?(vs2AlW, (intExtShiftReg =/= 0.U(2)).?(true.B, vs2AlL)),
+        !intNeedsVs1Reg | vs1AlL,
+        cVm | intMaskDestReg | (cVd =/= 0.U(5)),
+        !(intWidReg & !intWideVs2Reg & intNeedsVs2Reg & (cVs2 === cVd)),
+        !(intWidReg & intNeedsVs1Reg & (cVs1 === cVd)),
+        !(intNarReg & lmulGe1 & (cVd === ((cVs2 + nRegs5).asBits.bits(4, 0).asUInt))),
+        !(intMaskDestReg & lmulGt1 & (cVd > cVs2) & (vd6 < vs2End6)),
+        !(intMaskDestReg & intNeedsVs1Reg & lmulGt1 & (cVd > cVs1) & (vd6 < vs1End6))
+      ))
+      val fFpBaseOk = balancedAnd(Seq(
+        d0FpHitSew, disp.csr.fpEnabled, !cOldVill, disp.csr.frm <= 4.U(3), d0VstartZero,
+        !(fpWidReg | fpNarReg) | (cOldLmul =/= 3.U(3)),
+        fpIsRed | fpIsMvFS | fpIsMvSF | fpWrMaskReg | fpWidReg.?(vdAlWFp, vdAlL),
+        !fpRdVs2Reg | fpIsMvFS | (fpWideVs2Reg | fpNarReg).?(vs2AlWFp, vs2AlL),
+        !fpRdVs1Reg | fpIsRed | vs1AlL,
+        !(!cVm & !fpWrMaskReg & !fpIsRed & (cVd === 0.U(5))),
+        !(fpIsSl1U & (cVd === cVs2)),
+        !(fpWidReg & !fpWideVs2Reg & fpRdVs2Reg & lmulGe1.?((vs2_6 >= vd6) & (vs2_6 < vdEnd6), cVs2 === cVd)),
+        !(fpWidReg & fpRdVs1Reg & lmulGe1.?((vs1_6 >= vd6) & (vs1_6 < vdEnd6), cVs1 === cVd)),
+        !(fpNarReg & lmulGe1 & (vd6 >= vs2End6) & (vd6 < vs2WideEnd6)),
+        !(fpWrMaskReg & lmulGt1 & (vd6 > vs2_6) & (vd6 < vs2End6)),
+        !(fpWrMaskReg & fpRdVs1Reg & lmulGt1 & (vd6 > vs1_6) & (vd6 < vs1End6))
+      ))
+      val fIntWvSrcOvPre   = fIntBaseOk & (intWideVs2Reg | intNarReg) & intNeedsVs1Reg & fMixedVs
+      val fIntMaskV0SrcPre = fIntBaseOk & !cVm & ((intNeedsVs1Reg & (cVs1 === 0.U(5))) | (intNeedsVs2Reg & (cVs2 === 0.U(5))))
+      val fIntNarDestHiBad = d0IntValid & !cOldVill & d0VstartZero & intNarReg & lmulGe1 & (cVd === ((cVs2 + nRegs5).asBits.bits(4, 0).asUInt))
+      val fIntMaskV0DestBad = d0IntValid & !cVm & !intMaskDestReg & (cVd === 0.U(5))
+      val fIntWmacHiVdPre  = fIntBaseOk & intWideVdReg & (fVs2HighVd | (intNeedsVs1Reg & fVs1HighVd))
+      val fIntWmacLoVdBad  = d0IntValid & !cOldVill & d0VstartZero & intWideVdReg & ((intNeedsVs2Reg & (cVs2 === cVd)) | (intNeedsVs1Reg & (cVs1 === cVd)))
+      val fFpWvSrcOvPre    = fFpBaseOk & fpWideVs2Reg & fpRdVs1Reg & fMixedVs
+      val fFpWredSrcOvPre  = fFpBaseOk & fpWidenRedReg & fVs1InVs2
+      val fFpMaskV0SrcPre  = fFpBaseOk & !cVm & ((fpRdVs1Reg & (cVs1 === 0.U(5))) | (fpRdVs2Reg & (cVs2 === 0.U(5))))
+      val fFpDestOvBad     = d0FpHitSew & (
+        (fpWidReg & !fpWideVs2Reg & fpRdVs2Reg & lmulGe1.?((vs2_6 >= vd6) & (vs2_6 < vdEnd6), cVs2 === cVd)) |
+        (fpWidReg & fpRdVs1Reg & lmulGe1.?((vs1_6 >= vd6) & (vs1_6 < vdEnd6), cVs1 === cVd)) |
+        (fpNarReg & lmulGe1 & (vd6 >= vs2End6) & (vd6 < vs2WideEnd6))
+      )
+      val fFpWmacHiVdPre   = fFpBaseOk & fpWidReg & fpRdVdReg & (fVs2HighVd | (fpRdVs1Reg & fVs1HighVd))
+      val fFpWmacLoVdBad   = d0FpHitSew & disp.csr.fpEnabled & !cOldVill & (disp.csr.frm <= 4.U(3)) & d0VstartZero &
+        fpWidReg & fpRdVdReg & (
+          lmulGe1.?(((vs2_6 >= vd6) & (vs2_6 < vdEnd6)) | (fpRdVs1Reg & (vs1_6 >= vd6) & (vs1_6 < vdEnd6)),
+            (cVs2 === cVd) | (fpRdVs1Reg & (cVs1 === cVd)))
+        )
+      val fPermRg16SrcOvPre = d0PermMatched & !cOldVill & d0VstartZero & (d0PermCat === 11.U(4)) &
+        d0Emul16Ok & vdAlL & vs2AlL & regGroupAligned(cVs1, d0Emul16U3) & (cVd =/= cVs2) & !vdVs1E16Ov & maskDestOk &
+        fIndexDataOv & (cSew =/= 1.U(2))
+      val fPermCompSrcOvPre = d0PermMatched & !cOldVill & d0VstartZero & (d0PermCat === 12.U(4)) &
+        cVm & vdAlL & vs2AlL & (cVd =/= cVs2) & !vs1InVd & fVs1InVs2
+      val fPermWredSrcOvPre = d0PermMatched & !cOldVill & d0VstartZero & (d0PermCat === 14.U(4)) &
+        (cSew < 3.U(2)) & vs2AlL & fVs1InVs2
+      val fPermMaskV0SrcPre = d0PermMatched & !cOldVill & d0VstartZero & !cVm & (cVd =/= 0.U(5)) & (
+        ((d0PermCat === 10.U(4)) & vdAlL & vs2AlL & vs1AlL & (cVd =/= cVs2) & (cVd =/= cVs1) & ((cVs1 === 0.U(5)) | (cVs2 === 0.U(5)))) |
+        ((d0PermCat === 13.U(4)) & vs2AlL & ((cVs1 === 0.U(5)) | (cVs2 === 0.U(5))))
+      )
+      val fPermDestOvBad = d0PermMatched & (
+        ((d0PermCat === 11.U(4)) & ((cVd === cVs2) | vdVs1E16Ov)) |
+        ((d0PermCat === 12.U(4)) & ((cVd === cVs2) | vs1InVd))
+      )
+      val fLsuIdxMaskV0SrcPre = d0LsuIsOp & d0LsuIsIndexed & lsuCommonOk &
+        regGroupAligned2(cVs2, d0LsuEmulEncLog2) & idxOvLegal & !cVm & (cVs2 === 0.U(5))
+      val fLsuIdxMaskV0DestBad = d0LsuIsOp & d0LsuIsIndexed & !lsuIsStoreReg & !cVm & (cVd === 0.U(5))
+      val fLsuMaskStoreV0SrcPre = d0LsuIsOp & lsuIsStoreReg & !cVm & (cVd === 0.U(5)) & lsuCommonOk & (
+        d0LsuIsUnitNorm | lsuStrideS2Reg | (d0LsuIsIndexed & regGroupAligned2(cVs2, d0LsuEmulEncLog2) & idxOvLegal)
+      )
+      val fLsuMaskLoadV0DestBad = d0LsuIsOp & !lsuIsStoreReg & !lsuWholeReg & !lsuMaskMemReg & !cVm & (cVd === 0.U(5))
+      DitDahA3VectorFormal.vectorTopSrcOverlapLegality(
+        parameter, d1Valid,
+        fIntWvSrcOvPre, fIntMaskV0SrcPre, fIntNarDestHiBad, fIntMaskV0DestBad, fIntWmacHiVdPre, fIntWmacLoVdBad, intLegal,
+        fFpWvSrcOvPre, fFpWredSrcOvPre, fFpMaskV0SrcPre, fFpDestOvBad, fFpWmacHiVdPre, fFpWmacLoVdBad, fpLegal,
+        fPermRg16SrcOvPre, fPermCompSrcOvPre, fPermWredSrcOvPre, fPermMaskV0SrcPre, fPermDestOvBad, permLegal,
+        fLsuIdxMaskV0SrcPre, fLsuIdxMaskV0DestBad, fLsuMaskStoreV0SrcPre, fLsuMaskLoadV0DestBad, indexedLegal, lsuLegal
+      )
 
     val vecEn = disp.csr.vectorEnabled
     val selVset = vecEn & d0IsVset
@@ -1489,6 +1572,11 @@ object DitDahA3VectorTop extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     val io = summon[Interface[DitDahA3VectorTopIO]]
     given ClockScope = ClockScope.posedge(io.clock)
     given ResetScope = ResetScope.syncActiveHigh(io.reset)
+
+    DitDahA3VectorFormal.vectorTopDispatchTagAssume(
+      parameter, io.flush, io.dispatch.valid, io.dispatch.ready, io.dispatch.bits.tag,
+      io.commit.valid, io.commit.ready
+    )
 
     val lanes = parameter.vectorLanes
     val wordsPerReg = parameter.vectorWordsPerRegPerLane

@@ -1300,7 +1300,7 @@ private object DitDahA3CoreWiring:
     debugCsrAddr: Referable[UInt],
     debugCsrWdata: Referable[UInt],
     coreFlush: Referable[Bool]
-  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope): Referable[SysExecOut] =
+  )(using Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree]): Referable[SysExecOut] =
     val physN = parameter.intPrfEntries
     val pb    = parameter.physRegBits
 
@@ -1518,6 +1518,89 @@ private object DitDahA3CoreWiring:
     out.pending     := pendingReg
     out.execPriv    := execPrivReg
     out.wfiSleeping := wfiSleeping
+
+    DitDahA3Formal.safety(parameter) {
+      val inVirtMode = csrIo.virtualMode & (csrIo.privilege <= 1.U(2))
+      val isRoAddr   = csrAddr.asBits.bits(11, 10) === 3.B(2)
+      val roWrStart  = csrStageStart & inVirtMode & headSys.isCsr & csrWrIntent & isRoAddr
+      val roRdVirt   = csrStageStart & inVirtMode & headSys.isCsr & !csrWrIntent & isRoAddr & !csrIo.legal & csrIo.csrVirtual
+      val fRoWrReg   = RegInit(false.B)
+      val fRoRdReg   = RegInit(false.B)
+      when(csrStageAbort) {
+        fRoWrReg := false.B
+        fRoRdReg := false.B
+      }.otherwise {
+        fRoWrReg := roWrStart
+        fRoRdReg := roRdVirt
+      }
+      DitDahA3Formal.assertActive(!roWrStart | (!csrOk & csrRoTrap & !csrVirtTrap), "csr_vu_vs_ro_write_beats_virtual_stage")
+      DitDahA3Formal.assertActive(
+        !(csrStageFire & fRoWrReg) | (out.fire & out.trap & (out.cause === DitDahA3Op.CauseIllegalInsn.U(6)) & !doCsrWrite),
+        "csr_vu_vs_ro_write_mcause2_not_22"
+      )
+      DitDahA3Formal.assertActive(
+        !(csrStageFire & fRoRdReg) | (out.fire & out.trap & (out.cause === DitDahA3Op.CauseVirtualInsn.U(6))),
+        "csr_vu_vs_ro_read_allows_mcause22"
+      )
+      val onlySfence   = headSys.isSfence & !headSys.isMret & !headSys.isSret & !headSys.isMnret & !headSys.isDret & !headSys.isWfi
+      val hfenceInVirt = nonCsrExec & onlySfence & isHfence & inVirtMode
+      DitDahA3Formal.assertActive(
+        !hfenceInVirt | (out.fire & out.trap & (out.cause === DitDahA3Op.CauseVirtualInsn.U(6))),
+        "hfence_vu_vs_raises_mcause22"
+      )
+      DitDahA3Formal.assertActive(
+        !(hfenceInVirt & (csrIo.privilege === 0.U(2))) | (out.fire & out.trap & (out.cause === DitDahA3Op.CauseVirtualInsn.U(6))),
+        "hfence_vu_raises_mcause22"
+      )
+      DitDahA3Formal.assertActive(
+        !(nonCsrExec & onlySfence & isHfence & !csrIo.virtualMode & (csrIo.privilege === 0.U(2))) |
+          (out.fire & out.trap & (out.cause === DitDahA3Op.CauseIllegalInsn.U(6))),
+        "hfence_nonvirt_u_raises_mcause2"
+      )
+    }
+
+    DitDahA3Formal.cover(parameter) {
+      val inVirtMode = csrIo.virtualMode & (csrIo.privilege <= 1.U(2))
+      val isRoAddr   = csrAddr.asBits.bits(11, 10) === 3.B(2)
+      val roWrStart  = csrStageStart & inVirtMode & headSys.isCsr & csrWrIntent & isRoAddr
+      val roRdVirt   = csrStageStart & inVirtMode & headSys.isCsr & !csrWrIntent & isRoAddr & !csrIo.legal & csrIo.csrVirtual
+      val fRoWrCov   = RegInit(false.B)
+      val fRoVirtCov = RegInit(false.B)
+      val fRoRdCov   = RegInit(false.B)
+      when(csrStageAbort) {
+        fRoWrCov   := false.B
+        fRoVirtCov := false.B
+        fRoRdCov   := false.B
+      }.otherwise {
+        fRoWrCov   := roWrStart
+        fRoVirtCov := csrIo.csrVirtual
+        fRoRdCov   := roRdVirt
+      }
+      DitDahA3Formal.coverActive(roWrStart & csrIo.csrVirtual, "cov_csr_vu_vs_ro_write_with_virtual")
+      DitDahA3Formal.coverActive(
+        csrStageFire & fRoWrCov & fRoVirtCov & out.trap & (out.cause === DitDahA3Op.CauseIllegalInsn.U(6)),
+        "cov_csr_vu_vs_ro_write_mcause2"
+      )
+      DitDahA3Formal.coverActive(
+        csrStageFire & fRoRdCov & out.trap & (out.cause === DitDahA3Op.CauseVirtualInsn.U(6)),
+        "cov_csr_vu_vs_ro_read_mcause22"
+      )
+      DitDahA3Formal.coverActive(
+        nonCsrExec & headSys.isSfence & isHfence & csrIo.virtualMode & (csrIo.privilege === 0.U(2)) &
+          out.trap & (out.cause === DitDahA3Op.CauseVirtualInsn.U(6)),
+        "cov_hfence_vu_raises_mcause22"
+      )
+      DitDahA3Formal.coverActive(
+        nonCsrExec & headSys.isSfence & isHfence & csrIo.virtualMode & (csrIo.privilege === 1.U(2)) &
+          out.trap & (out.cause === DitDahA3Op.CauseVirtualInsn.U(6)),
+        "cov_hfence_vs_raises_mcause22"
+      )
+      DitDahA3Formal.coverActive(
+        nonCsrExec & headSys.isSfence & isHfence & !csrIo.virtualMode & (csrIo.privilege === 0.U(2)) &
+          out.trap & (out.cause === DitDahA3Op.CauseIllegalInsn.U(6)),
+        "cov_hfence_nonvirt_u_raises_mcause2"
+      )
+    }
     out
 
   private def captureLane(
@@ -3454,6 +3537,45 @@ object DitDahA3Module extends Generator[DitDahA3Parameter, DitDahA3Layers, DitDa
         )
       DitDahA3Formal.assertActive(
         !((irqTake | rnmiTake) & rob.io.headIsFence), "async_irq_deferred_at_fence"
+      )
+      DitDahA3Formal.assertActive(
+        !(rob.io.headIsFenceI & csr.io.interruptPending & !debugHaltFlush) | !robAsyncFlush,
+        "fence_i_no_async_flush_under_irq"
+      )
+      val fPrevFenceIFlushed = RegInit(false.B)
+      fPrevFenceIFlushed := rob.io.headIsFenceI & fenceIFlushed & !debugHaltFlush & !rob.io.replayFlush & !rob.io.retire(0).valid
+      DitDahA3Formal.assertActive(!fPrevFenceIFlushed | fenceIFlushed, "fence_i_flush_preserved_under_irq")
+      val fenceIReadyWithIrq = rob.io.headIsFenceI & rob.io.headDone & fenceIFlushed & lsq.io.memIdle &
+        !dcache.io.busy & vecSub.idle & csr.io.interruptPending & !debugHaltFlush & !rob.io.replayFlush & !trigFire
+      DitDahA3Formal.assertActive(
+        !fenceIReadyWithIrq | (!irqTake & rob.io.fenceCanRetire & rob.io.retire(0).valid & !rob.io.retire(0).trap & frontend.io.icacheInvalidate),
+        "fence_i_retires_when_flushed_with_irq"
+      )
+      val fStepMaskIrq = dbgOut.stepPending & !csr.io.dcsrStepIe.getOrElse(false.B)
+      val irqEligible  = csr.io.interruptPending & !rnmiTake & !debugHalted & !debugHaltFlush & !fStepMaskIrq &
+        !rob.io.empty & !rob.io.headTrap & !rob.io.replayFlush &
+        !atomic.io.busy & !rob.io.headAtomicDone & !lsq.io.headUncachedActive &
+        !rob.io.headSys.valid & !sysExecOut.pending & !vecSub.anySent & !rob.io.headIsFence
+      DitDahA3Formal.assertActive(
+        !irqEligible | (irqTake & csr.io.trap & (csr.io.trapCause === csr.io.interruptCause)),
+        "irq_not_dropped_after_fence_retires"
+      )
+      DitDahA3Formal.assertActive(
+        !(rob.io.retireTrap & !irqTake & !ebreakDebug) | (csr.io.trap & (csr.io.trapValue === rob.io.retire(0).trapTval)),
+        "sync_fetch_fault_tval_to_csr"
+      )
+    }
+    DitDahA3Formal.cover(parameter) {
+      val fenceIRetireNow = rob.io.headIsFenceI & rob.io.retire(0).valid & !rob.io.retire(0).trap
+      val fSawFenceIRet   = RegInit(false.B)
+      fSawFenceIRet := (fSawFenceIRet | fenceIRetireNow) & !irqTake
+      DitDahA3Formal.coverActive(rob.io.headIsFenceI & csr.io.interruptPending & !irqTake, "cov_async_irq_deferred_at_fence_i")
+      DitDahA3Formal.coverActive(fenceIRetireNow & csr.io.interruptPending & !irqTake, "cov_fence_i_retires_under_pending_irq")
+      DitDahA3Formal.coverActive(fSawFenceIRet & irqTake & csr.io.trap, "cov_irq_taken_after_fence_retire")
+      val retPcPlus2 = (rob.io.retire(0).pc + 2.U(64)).asBits.bits(63, 0).asUInt
+      DitDahA3Formal.coverActive(
+        rob.io.retireTrap & !irqTake & !ebreakDebug & (rob.io.retire(0).trapTval === retPcPlus2),
+        "cov_sync_fetch_fault_tval_pc_plus_2_to_csr"
       )
     }
     val intWbDatas = Seq(

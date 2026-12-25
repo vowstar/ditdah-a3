@@ -231,6 +231,118 @@ object DitDahA3VectorFormal:
       if parameter.enableZvfbfwma then
         DitDahA3Formal.coverActive(d1Valid & isBf16Wma & fpLegal, "vec_cover_zvfbfwma_legal")
 
+  def vectorTopDispatchTagAssume(
+    parameter: DitDahA3Parameter,
+    flush: Referable[Bool],
+    dispatchValid: Referable[Bool],
+    dispatchReady: Referable[Bool],
+    dispatchTag: Referable[UInt],
+    commitValid: Referable[Bool],
+    commitReady: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    DitDahA3Formal.assume(parameter):
+      val qDepth   = parameter.vectorQueueEntries
+      val tagW     = parameter.vectorQueueIdBits
+      val cntW     = tagW + 1
+      val nextTag  = RegInit(0.U(tagW))
+      val inflight = RegInit(0.U(cntW))
+      val dispFire = dispatchValid & dispatchReady & !flush
+      val commFire = commitValid & commitReady & !flush
+      val dispAdd  = dispFire.?(1.U(cntW), 0.U(cntW))
+      val commSub  = commFire.?(1.U(cntW), 0.U(cntW))
+      DitDahA3Formal.assumeActive(!dispatchValid | (dispatchTag === nextTag), "vtop_assume_dispatch_tag_seq")
+      DitDahA3Formal.assumeActive(!dispatchValid | (inflight < qDepth.U(cntW)), "vtop_assume_inflight_bounded")
+      when(flush) {
+        nextTag  := 0.U(tagW)
+        inflight := 0.U(cntW)
+      }.otherwise {
+        when(dispFire) {
+          nextTag := (if qDepth == 1 then 0.U(tagW) else (nextTag + 1.U(tagW)).asBits.bits(tagW - 1, 0).asUInt)
+        }
+        inflight := ((inflight + dispAdd).asBits.bits(cntW - 1, 0).asUInt - commSub).asBits.bits(cntW - 1, 0).asUInt
+      }
+
+  def vectorTopSrcOverlapLegality(
+    parameter: DitDahA3Parameter,
+    d1Valid: Referable[Bool],
+    intWvSrcOvPre: Referable[Bool],
+    intMaskV0SrcPre: Referable[Bool],
+    intNarDestHiBad: Referable[Bool],
+    intMaskV0DestBad: Referable[Bool],
+    intWmacHiVdPre: Referable[Bool],
+    intWmacLoVdBad: Referable[Bool],
+    intLegal: Referable[Bool],
+    fpWvSrcOvPre: Referable[Bool],
+    fpWredSrcOvPre: Referable[Bool],
+    fpMaskV0SrcPre: Referable[Bool],
+    fpDestOvBad: Referable[Bool],
+    fpWmacHiVdPre: Referable[Bool],
+    fpWmacLoVdBad: Referable[Bool],
+    fpLegal: Referable[Bool],
+    permRg16SrcOvPre: Referable[Bool],
+    permCompSrcOvPre: Referable[Bool],
+    permWredSrcOvPre: Referable[Bool],
+    permMaskV0SrcPre: Referable[Bool],
+    permDestOvBad: Referable[Bool],
+    permLegal: Referable[Bool],
+    lsuIdxMaskV0SrcPre: Referable[Bool],
+    lsuIdxMaskV0DestBad: Referable[Bool],
+    lsuMaskStoreV0SrcPre: Referable[Bool],
+    lsuMaskLoadV0DestBad: Referable[Bool],
+    lsuIndexedLegal: Referable[Bool],
+    lsuLegal: Referable[Bool]
+  )(using
+    Arena, Context, Block, InstanceContext, ClockScope, ResetScope, Seq[LayerTree],
+    sourcecode.File, sourcecode.Line, sourcecode.Name.Machine
+  ): Unit =
+    DitDahA3Formal.safety(parameter):
+      DitDahA3Formal.assertActive(!(d1Valid & intWvSrcOvPre) | intLegal, "vec_int_wv_src_overlap_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & intMaskV0SrcPre) | intLegal, "vec_int_masked_v0_src_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & intNarDestHiBad) | !intLegal, "vec_int_nar_dest_hi_overlap_illegal")
+      DitDahA3Formal.assertActive(!(d1Valid & intMaskV0DestBad) | !intLegal, "vec_int_masked_v0_dest_illegal")
+      DitDahA3Formal.assertActive(!(d1Valid & intWmacHiVdPre) | intLegal, "vec_int_wmac_hi_vd_overlap_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & intWmacLoVdBad) | !intLegal, "vec_int_wmac_lo_vd_overlap_illegal")
+      DitDahA3Formal.assertActive(!(d1Valid & fpWvSrcOvPre) | fpLegal, "vec_fp_wv_src_overlap_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & fpWredSrcOvPre) | fpLegal, "vec_fp_wred_src_overlap_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & fpMaskV0SrcPre) | fpLegal, "vec_fp_masked_v0_src_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & fpDestOvBad) | !fpLegal, "vec_fp_dest_overlap_illegal")
+      DitDahA3Formal.assertActive(!(d1Valid & fpWmacHiVdPre) | fpLegal, "vec_fp_wmac_hi_vd_overlap_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & fpWmacLoVdBad) | !fpLegal, "vec_fp_wmac_lo_vd_overlap_illegal")
+      DitDahA3Formal.assertActive(!(d1Valid & permRg16SrcOvPre) | permLegal, "vec_perm_rgatherei16_src_overlap_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & permCompSrcOvPre) | permLegal, "vec_perm_compress_src_overlap_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & permWredSrcOvPre) | permLegal, "vec_perm_wred_src_overlap_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & permMaskV0SrcPre) | permLegal, "vec_perm_masked_v0_src_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & permDestOvBad) | !permLegal, "vec_perm_dest_overlap_illegal")
+      DitDahA3Formal.assertActive(!(d1Valid & lsuIdxMaskV0SrcPre) | (lsuIndexedLegal & lsuLegal), "vec_lsu_indexed_masked_v0_src_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & lsuIdxMaskV0DestBad) | !lsuIndexedLegal, "vec_lsu_masked_v0_dest_illegal")
+      DitDahA3Formal.assertActive(!(d1Valid & lsuMaskStoreV0SrcPre) | lsuLegal, "vec_lsu_masked_store_v0_src_legal")
+      DitDahA3Formal.assertActive(!(d1Valid & lsuMaskLoadV0DestBad) | !lsuLegal, "vec_lsu_masked_load_v0_dest_illegal")
+
+    DitDahA3Formal.cover(parameter):
+      DitDahA3Formal.coverActive(d1Valid & intWvSrcOvPre & intLegal, "vec_cover_int_wv_src_overlap_legal")
+      DitDahA3Formal.coverActive(d1Valid & intMaskV0SrcPre & intLegal, "vec_cover_int_masked_v0_src_legal")
+      DitDahA3Formal.coverActive(d1Valid & intNarDestHiBad & !intLegal, "vec_cover_int_nar_dest_hi_overlap_illegal")
+      DitDahA3Formal.coverActive(d1Valid & intWmacHiVdPre & intLegal, "vec_cover_int_wmac_hi_vd_overlap_legal")
+      DitDahA3Formal.coverActive(d1Valid & intWmacLoVdBad & !intLegal, "vec_cover_int_wmac_lo_vd_overlap_illegal")
+      DitDahA3Formal.coverActive(d1Valid & fpWvSrcOvPre & fpLegal, "vec_cover_fp_wv_src_overlap_legal")
+      DitDahA3Formal.coverActive(d1Valid & fpWredSrcOvPre & fpLegal, "vec_cover_fp_wred_src_overlap_legal")
+      DitDahA3Formal.coverActive(d1Valid & fpMaskV0SrcPre & fpLegal, "vec_cover_fp_masked_v0_src_legal")
+      DitDahA3Formal.coverActive(d1Valid & fpDestOvBad & !fpLegal, "vec_cover_fp_dest_overlap_illegal")
+      DitDahA3Formal.coverActive(d1Valid & fpWmacHiVdPre & fpLegal, "vec_cover_fp_wmac_hi_vd_overlap_legal")
+      DitDahA3Formal.coverActive(d1Valid & fpWmacLoVdBad & !fpLegal, "vec_cover_fp_wmac_lo_vd_overlap_illegal")
+      DitDahA3Formal.coverActive(d1Valid & permRg16SrcOvPre & permLegal, "vec_cover_perm_rgatherei16_src_overlap_legal")
+      DitDahA3Formal.coverActive(d1Valid & permCompSrcOvPre & permLegal, "vec_cover_perm_compress_src_overlap_legal")
+      DitDahA3Formal.coverActive(d1Valid & permWredSrcOvPre & permLegal, "vec_cover_perm_wred_src_overlap_legal")
+      DitDahA3Formal.coverActive(d1Valid & permMaskV0SrcPre & permLegal, "vec_cover_perm_masked_v0_src_legal")
+      DitDahA3Formal.coverActive(d1Valid & permDestOvBad & !permLegal, "vec_cover_perm_dest_overlap_illegal")
+      DitDahA3Formal.coverActive(d1Valid & lsuIdxMaskV0SrcPre & lsuIndexedLegal, "vec_cover_lsu_indexed_masked_v0_src_legal")
+      DitDahA3Formal.coverActive(d1Valid & lsuIdxMaskV0DestBad & !lsuIndexedLegal, "vec_cover_lsu_masked_v0_dest_illegal")
+      DitDahA3Formal.coverActive(d1Valid & lsuMaskStoreV0SrcPre & lsuLegal, "vec_cover_lsu_masked_store_v0_src_legal")
+      DitDahA3Formal.coverActive(d1Valid & lsuMaskLoadV0DestBad & !lsuLegal, "vec_cover_lsu_masked_load_v0_dest_illegal")
+
   def vectorFpTiming(
     parameter: DitDahA3Parameter,
     io: Interface[DitDahA3VectorFpIO]
