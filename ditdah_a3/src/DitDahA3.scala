@@ -1418,9 +1418,9 @@ private object DitDahA3CoreWiring:
         (isRealWfi & !csrIo.wfiLegal & csrIo.wfiVirtual) |
         (isWrsNto & wrsTrapNow & csrIo.wrsVirtual) |
         (headSys.isSfence & (
-          (!isHfence & (csrIo.privilege === 0.U(2))) |
-          (isHfence & (csrIo.privilege === 1.U(2))) |
-          (!isSvinvalBar & !isHfence & (csrIo.privilege === 1.U(2)) & csrIo.vtvm)
+          isHfence |
+          (csrIo.privilege === 0.U(2)) |
+          (!isSvinvalBar & (csrIo.privilege === 1.U(2)) & csrIo.vtvm)
         ))
       ))
 

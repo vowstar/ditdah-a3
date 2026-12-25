@@ -218,7 +218,7 @@ object DitDahA3VectorLsu extends Generator[DitDahA3Parameter, DitDahA3UnitLayers
     val vdNoWrap = vdEnd <= 32.U(7)
     val vdAligned = regGroupAligned(vd, dataEmulLog2)
     val vs2Aligned = regGroupAligned(vs2, emulEncLog2)
-    val maskNoOverlap = vm | (vd =/= 0.U(5))
+    val maskNoOverlap = isStore | vm | (vd =/= 0.U(5))
 
     val vs2End = ((0.B(2) ## vs2.asBits).asUInt + (0.B(3) ## idxEmulRegs.asBits).asUInt).asBits.bits(6, 0).asUInt
     val vdExt = (0.B(2) ## vd.asBits).asUInt

@@ -308,7 +308,6 @@ object VectorFpDecode:
 
     val vdWideHi6   = (vd6 + nRegs6).asBits.bits(5, 0).asUInt
     val vs2WideHi6 = (vs2_6 + nRegs6).asBits.bits(5, 0).asUInt
-    val mixedAcc = wid & readsVd & lmulGe1 & ((vs2_6 === vdWideHi6) | (readsVs1 & (vs1_6 === vdWideHi6)))
     val wVs2Bad     = wid & !wideVs2 & readsVs2 & lmulGe1.?((vs2_6 >= vd6) & (vs2_6 < vdWideHi6), vs2 === vd)
     val wVs1Bad     = wid & readsVs1 & lmulGe1.?((vs1_6 >= vd6) & (vs1_6 < vdWideHi6), vs1 === vd)
     val vs2WideEnd6 = (vs2WideHi6 + nRegs6).asBits.bits(5, 0).asUInt
@@ -318,7 +317,7 @@ object VectorFpDecode:
     val maskVs1Bad  = writesMask & readsVs1 & lmulGt1 & (vd6 > vs1_6) & (vd6 < (vs1_6 + nRegs6).asBits.bits(5, 0).asUInt)
 
     emulOk & vdAlignOk & vs2AlignOk & vs1AlignOk &
-      !mixedAcc & !maskOverlapBad & !slideOverlapBad & !vstartBad &
+      !maskOverlapBad & !slideOverlapBad & !vstartBad &
       !wVs2Bad & !wVs1Bad & !nVs2Bad & !maskVs2Bad & !maskVs1Bad
 
   def decode(parameter: DitDahA3Parameter, insn: Referable[UInt],

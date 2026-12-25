@@ -2242,6 +2242,10 @@ def build_vu_ro_csr_illegal_suite() -> bytes:
         pp.csrrw(6, CSR_HGEIP, 10),                # RO write -> Illegal (2)
         pp.csrrs(6, CSR_HGEIP, 0),                 # read HS CSR in VU -> Virtual (22)
         cbo_zero(8),                               # senvcfg=0 in VU -> Virtual (22)
+        0x62000073,                                # hfence.gvma in VU -> Virtual (22)
+        0x22000073,                                # hfence.vvma in VU -> Virtual (22)
+        0x66000073,                                # hinval.gvma in VU -> Virtual (22)
+        0x26000073,                                # hinval.vvma in VU -> Virtual (22)
         rv.ECALL(),                                # VU ECALL (8) -> switch to VS
     ]
     img.write_words(vu_body_pa, vu)
@@ -2251,6 +2255,8 @@ def build_vu_ro_csr_illegal_suite() -> bytes:
         pp.csrrw(6, CSR_CYCLE, 10),                # RO write -> Illegal (2)
         pp.csrrs(6, CSR_CYCLE, 0),                 # read with hcounteren=0 -> Virtual (22)
         pp.csrrw(6, CSR_HGEIP, 10),                # RO write -> Illegal (2)
+        0x62000073,                                # hfence.gvma in VS -> Virtual (22)
+        0x26000073,                                # hinval.vvma in VS -> Virtual (22)
         rv.ECALL(),                                # VS ECALL (10) -> HALT
     ]
     img.write_words(vs_body_pa, vs_code)

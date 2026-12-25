@@ -2220,6 +2220,229 @@ ill_handler:
     return assemble_rvv(asm)
 
 
+def build_rvv_wmac_upper_half_overlap() -> bytes:
+    """Legal RVV 1.0 widening MAC upper-half overlap (vs1/vs2 == vd+LMUL) across m1/m2/m4 and e8/e16/e32 vs Spike."""
+    # Integer widening MAC (OPMVV=2, OPMVX=6):
+    # vwmaccu.vv=0x3c, vwmacc.vv=0x3d, vwmaccsu.vv=0x3f, vwmacc.vx=0x3d, vwmaccus.vx=0x3e
+    w_vwmacc_m1_s1 = _opv(0x3D, 1, 10, 9, 2, 8)     # e8/e16/e32 m1: vwmacc.vv v8, v9, v10 (vs1=v9=vd+1)
+    w_vwmacc_m1_s2 = _opv(0x3D, 1, 9, 10, 2, 8)     # e8/e16/e32 m1: vwmacc.vv v8, v10, v9 (vs2=v9=vd+1)
+    w_vwmacc_m1_both = _opv(0x3D, 1, 9, 9, 2, 8)    # e8/e16/e32 m1: vwmacc.vv v8, v9, v9 (vs1=vs2=v9=vd+1)
+    w_vwmaccu_m1_s1 = _opv(0x3C, 1, 10, 9, 2, 8)    # vwmaccu.vv v8, v9, v10
+    w_vwmaccsu_m1_s2 = _opv(0x3F, 1, 9, 10, 2, 8)   # vwmaccsu.vv v8, v10, v9
+    w_vwmaccus_m1_vx = _opv(0x3E, 1, 9, 6, 6, 8)    # vwmaccus.vx v8, t1(x6), v9 (vs2=v9=vd+1)
+    w_vwmacc_m2_s1 = _opv(0x3D, 1, 12, 10, 2, 8)    # m2: dst v8..v11, vs1=v10=vd+2
+    w_vwmacc_m2_s2 = _opv(0x3D, 1, 10, 12, 2, 8)    # m2: dst v8..v11, vs2=v10=vd+2
+    w_vwmacc_m2_both = _opv(0x3D, 1, 10, 10, 2, 8)  # m2: dst v8..v11, vs1=vs2=v10=vd+2
+    w_vwmacc_m4_s1 = _opv(0x3D, 1, 16, 12, 2, 8)    # m4: dst v8..v15, vs1=v12=vd+4
+    w_vwmacc_m4_s2 = _opv(0x3D, 1, 12, 16, 2, 8)    # m4: dst v8..v15, vs2=v12=vd+4
+    w_vwmacc_m4_both = _opv(0x3D, 1, 12, 12, 2, 8)  # m4: dst v8..v15, vs1=vs2=v12=vd+4
+    # Lower-half overlap negative controls (MUST trap mcause=2):
+    w_vwmacc_bad_s1 = _opv(0x3D, 1, 10, 8, 2, 8)    # vwmacc.vv v8, v8, v10 (vs1==vd -> illegal)
+    w_vwmacc_bad_s2 = _opv(0x3D, 1, 8, 10, 2, 8)    # vwmacc.vv v8, v10, v8 (vs2==vd -> illegal)
+
+    # FP widening MAC (OPFVV=1, OPFVF=5):
+    # vfwmacc=0x3c, vfwnmacc=0x3d, vfwmsac=0x3e, vfwnmsac=0x3f, vfwmaccbf16=0x3b
+    w_vfwmacc_m1_s1 = _opv(0x3C, 1, 10, 9, 1, 8)    # vfwmacc.vv v8, v9, v10
+    w_vfwmacc_m1_s2 = _opv(0x3C, 1, 9, 10, 1, 8)    # vfwmacc.vv v8, v10, v9
+    w_vfwmacc_m1_both = _opv(0x3C, 1, 9, 9, 1, 8)   # vfwmacc.vv v8, v9, v9
+    w_vfwnmacc_m1_s1 = _opv(0x3D, 1, 10, 9, 1, 8)   # vfwnmacc.vv v8, v9, v10
+    w_vfwmsac_m1_s2 = _opv(0x3E, 1, 9, 10, 1, 8)    # vfwmsac.vv v8, v10, v9
+    w_vfwnmsac_m1_both = _opv(0x3F, 1, 9, 9, 1, 8)  # vfwnmsac.vv v8, v9, v9
+    w_vfwmacc_m1_vf = _opv(0x3C, 1, 9, 1, 5, 8)     # vfwmacc.vf v8, f1, v9
+    w_vfwmacc_m2_both = _opv(0x3C, 1, 10, 10, 1, 8) # m2: dst v8..v11, vs1=vs2=v10=vd+2
+    w_vfwmacc_m4_s2 = _opv(0x3C, 1, 12, 16, 1, 8)   # m4: dst v8..v15, vs2=v12=vd+4
+    w_vfwmaccbf16_s1 = _opv(0x3B, 1, 10, 9, 1, 8)   # e16 m1: vfwmaccbf16.vv v8, v9, v10
+    w_vfwmaccbf16_s2 = _opv(0x3B, 1, 9, 10, 1, 8)   # e16 m1: vfwmaccbf16.vv v8, v10, v9
+    w_vfwmaccbf16_both = _opv(0x3B, 1, 9, 9, 1, 8)  # e16 m1: vfwmaccbf16.vv v8, v9, v9
+    w_vfwmaccbf16_vf = _opv(0x3B, 1, 9, 1, 5, 8)    # e16 m1: vfwmaccbf16.vf v8, f1, v9
+    w_vfwmacc_bad_s1 = _opv(0x3C, 1, 10, 8, 1, 8)   # vfwmacc.vv v8, v8, v10 (illegal)
+    w_vfwmacc_bad_s2 = _opv(0x3C, 1, 8, 10, 1, 8)   # vfwmacc.vv v8, v10, v8 (illegal)
+    w_vfwmaccbf16_bad = _opv(0x3B, 1, 10, 8, 1, 8)  # vfwmaccbf16.vv v8, v8, v10 (illegal)
+    # Masked vector stores with vs3 == v0 (RVV 1.0 §5.3 legal; store has no dest) vs masked load vd == v0 (illegal):
+    w_vse8_v0_m = _vlsu(True, 1, 0, 0, 0, 0, 8, 0, 0)       # vse8.v v0, (s0), v0.t
+    w_vsseg2e8_v0_m = _vlsu(True, 2, 0, 0, 0, 0, 8, 0, 0)   # vsseg2e8.v v0, (s0), v0.t
+    w_vsse8_v0_m = _vlsu(True, 1, 0, 2, 0, 6, 8, 0, 0)      # vsse8.v v0, (s0), t1(x6), v0.t
+    w_vsuxei8_v0_m = _vlsu(True, 1, 0, 1, 0, 20, 8, 0, 0)   # vsuxei8.v v0, (s0), v20, v0.t
+    w_vle8_v0_m_bad = _vlsu(False, 1, 0, 0, 0, 0, 8, 0, 0)  # vle8.v v0, (s0), v0.t (illegal)
+
+    asm = PROLOGUE + f"""\
+  li s0, 0x80010000
+  li s1, 0
+  li s2, 0
+  la t0, ill_handler
+  csrw mtvec, t0
+
+  # 1. Integer widening MAC upper-half overlap at e8/m1, e16/m1, e32/m1.
+  vsetivli x0, 16, e8, m1, ta, ma
+  vid.v v8
+  vadd.vi v8, v8, 1
+  vid.v v9
+  vadd.vi v9, v9, 3
+  vid.v v10
+  vadd.vi v10, v10, 5
+  li t1, 7
+  {w_vwmacc_m1_s1}
+  {w_vwmacc_m1_s2}
+  {w_vwmacc_m1_both}
+  {w_vwmaccu_m1_s1}
+  {w_vwmaccsu_m1_s2}
+  {w_vwmaccus_m1_vx}
+  vsetivli x0, 16, e16, m2, ta, ma
+  vse16.v v8, (s0); ld a0, 0(s0); ld a1, 8(s0); ld a2, 16(s0); ld a3, 24(s0)
+
+  vsetivli x0, 8, e16, m1, ta, ma
+  vid.v v8; vadd.vi v8, v8, 2
+  vid.v v9; vadd.vi v9, v9, 4
+  vid.v v10; vadd.vi v10, v10, 6
+  {w_vwmacc_m1_s1}
+  {w_vwmacc_m1_s2}
+  {w_vwmacc_m1_both}
+  vsetivli x0, 8, e32, m2, ta, ma
+  vse32.v v8, (s0); ld a4, 0(s0); ld a5, 8(s0); ld a6, 16(s0); ld a7, 24(s0)
+
+  vsetivli x0, 4, e32, m1, ta, ma
+  vid.v v8; vadd.vi v8, v8, 11
+  vid.v v9; vadd.vi v9, v9, 13
+  vid.v v10; vadd.vi v10, v10, 15
+  {w_vwmacc_m1_s1}
+  {w_vwmacc_m1_both}
+  vsetivli x0, 4, e64, m2, ta, ma
+  vse64.v v8, (s0); ld t2, 0(s0); ld t3, 8(s0); ld t4, 16(s0); ld t5, 24(s0)
+
+  # 2. Integer widening MAC upper-half overlap at e16/m2 and e8/m4 (multi-register LMUL).
+  vsetivli x0, 16, e16, m2, ta, ma
+  vid.v v8; vadd.vi v8, v8, 1
+  vid.v v10; vadd.vi v10, v10, 3
+  vid.v v12; vadd.vi v12, v12, 5
+  {w_vwmacc_m2_s1}
+  {w_vwmacc_m2_s2}
+  {w_vwmacc_m2_both}
+  vsetivli x0, 16, e32, m4, ta, ma
+  vse32.v v8, (s0); ld a0, 0(s0); ld a1, 16(s0); ld a2, 32(s0); ld a3, 48(s0)
+
+  li t0, 64
+  vsetvli x0, t0, e8, m4, ta, ma
+  vid.v v8; vadd.vi v8, v8, 2
+  vid.v v12; vadd.vi v12, v12, 4
+  vid.v v16; vadd.vi v16, v16, 6
+  {w_vwmacc_m4_s1}
+  {w_vwmacc_m4_s2}
+  {w_vwmacc_m4_both}
+  vsetvli x0, t0, e16, m8, ta, ma
+  vse16.v v8, (s0); ld a4, 0(s0); ld a5, 32(s0); ld a6, 64(s0); ld a7, 96(s0)
+
+  # 3. FP widening MAC upper-half overlap at e16/m1, e32/m1, e32/m2, e16/m4.
+  li t0, 0x3fc00000               # 1.5f
+  fmv.w.x f1, t0
+  vsetivli x0, 4, e64, m2, ta, ma
+  li t1, 0x3ff4000000000000       # 1.25d
+  vmv.v.x v8, t1
+  vsetivli x0, 4, e32, m1, ta, ma
+  li t0, 0x40000000               # 2.0f
+  vmv.v.x v9, t0
+  li t0, 0x40400000               # 3.0f
+  vmv.v.x v10, t0
+  {w_vfwmacc_m1_s1}
+  {w_vfwmacc_m1_s2}
+  {w_vfwmacc_m1_both}
+  {w_vfwnmacc_m1_s1}
+  {w_vfwmsac_m1_s2}
+  {w_vfwnmsac_m1_both}
+  {w_vfwmacc_m1_vf}
+  vsetivli x0, 4, e64, m2, ta, ma
+  vse64.v v8, (s0); ld a0, 0(s0); ld a1, 8(s0); ld a2, 16(s0); ld a3, 24(s0)
+
+  vsetivli x0, 8, e64, m4, ta, ma
+  li t1, 0x3ff0000000000000       # 1.0d
+  vmv.v.x v8, t1
+  vsetivli x0, 8, e32, m2, ta, ma
+  li t0, 0x3fc00000               # 1.5f
+  vmv.v.x v10, t0
+  {w_vfwmacc_m2_both}
+  vsetivli x0, 8, e64, m4, ta, ma
+  vse64.v v8, (s0); ld a4, 0(s0); ld a5, 16(s0); ld a6, 32(s0); ld a7, 48(s0)
+
+  li t0, 32
+  vsetvli x0, t0, e32, m8, ta, ma
+  li t0, 0x3f800000               # 1.0f
+  vmv.v.x v8, t0
+  li t0, 32
+  vsetvli x0, t0, e16, m4, ta, ma
+  li t1, 0x3c00                   # 1.0h
+  vmv.v.x v12, t1
+  li t1, 0x4000                   # 2.0h
+  vmv.v.x v16, t1
+  {w_vfwmacc_m4_s2}
+  vsetvli x0, t0, e32, m8, ta, ma
+  vse32.v v8, (s0); ld t2, 0(s0); ld t3, 32(s0); ld t4, 64(s0); ld t5, 96(s0)
+
+  # 4. BF16 widening MAC (vfwmaccbf16.vv / .vf) upper-half overlap at e16/m1.
+  vsetivli x0, 8, e32, m2, ta, ma
+  li t0, 0x3f800000               # 1.0f
+  vmv.v.x v8, t0
+  vsetivli x0, 8, e16, m1, ta, ma
+  li t1, 0x3fc0                   # 1.5bf16
+  vmv.v.x v9, t1
+  li t1, 0x4000                   # 2.0bf16
+  vmv.v.x v10, t1
+  li t1, 0xffff3fc0               # NaN-boxed 1.5bf16 in f1
+  fmv.w.x f1, t1
+  {w_vfwmaccbf16_s1}
+  {w_vfwmaccbf16_s2}
+  {w_vfwmaccbf16_both}
+  {w_vfwmaccbf16_vf}
+  vsetivli x0, 8, e32, m2, ta, ma
+  vse32.v v8, (s0); ld a0, 0(s0); ld a1, 8(s0); ld a2, 16(s0); ld a3, 24(s0)
+
+  # 5. Masked vector stores with vs3 == v0 (vse8, vsseg2e8, vsse8, vsuxei8 under v0.t) MUST execute.
+  vsetivli x0, 16, e8, m1, ta, ma
+  vmv.v.i v0, 15                  # mask bits for elems 0..3, 8..11; data bytes = 0x0f
+  vmv.v.i v1, 3                   # segment-1 data bytes = 0x03
+  vid.v v20                       # indexed byte offsets 0..15
+  li t1, 1
+  sd x0, 0(s0); sd x0, 8(s0); sd x0, 16(s0); sd x0, 24(s0)
+  {w_vse8_v0_m}
+  ld a4, 0(s0); ld a5, 8(s0)
+  sd x0, 0(s0); sd x0, 8(s0); sd x0, 16(s0); sd x0, 24(s0)
+  {w_vsseg2e8_v0_m}
+  ld a6, 0(s0); ld a7, 8(s0)
+  sd x0, 0(s0); sd x0, 8(s0)
+  {w_vsse8_v0_m}
+  ld t2, 0(s0)
+  sd x0, 0(s0); sd x0, 8(s0)
+  {w_vsuxei8_v0_m}
+  ld t3, 0(s0)
+  mv s3, s1                       # expect 0 traps for all legal overlaps and masked v0 stores
+
+  # 6. Lower-half WMAC overlap & masked load into v0 negative controls MUST trap mcause=2 (s1 == 6).
+  vsetivli x0, 4, e32, m1, ta, ma
+  {w_vwmacc_bad_s1}
+  {w_vwmacc_bad_s2}
+  {w_vfwmacc_bad_s1}
+  {w_vfwmacc_bad_s2}
+  vsetivli x0, 8, e16, m1, ta, ma
+  {w_vfwmaccbf16_bad}
+  vsetivli x0, 16, e8, m1, ta, ma
+  {w_vle8_v0_m_bad}
+  mv s4, s1                       # expect 6
+
+  la t0, halt
+  csrw mtvec, t0
+  ecall
+
+.balign 4
+ill_handler:
+  csrr t0, mcause
+  mv s2, t0
+  addi s1, s1, 1
+  csrr t0, mepc
+  addi t0, t0, 4
+  csrw mepc, t0
+  mret
+"""
+    return assemble_rvv(asm)
+
+
 RVV_SPIKE_SUITES = [
     ("spike_rvv_int_zvbb_perm", build_rvv_int_zvbb_perm, 11),
     ("spike_rvv_fp_zvfh_zvfbfmin", build_rvv_fp_zvfh_zvfbfmin, 11),
@@ -2230,4 +2453,5 @@ RVV_SPIKE_SUITES = [
     ("spike_rvv_illegal_decode_matrix", build_rvv_illegal_decode_matrix, 11),
     ("spike_rvv_h_gstage_vstart", build_rvv_h_gstage_vstart, 3),
     ("spike_rvv_src_overlap", build_rvv_src_overlap, 11),
+    ("spike_rvv_wmac_upper_half_overlap", build_rvv_wmac_upper_half_overlap, 11),
 ]
